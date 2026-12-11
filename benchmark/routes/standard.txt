@@ -1,0 +1,2 @@
+# The pinned single-route benchmark. Needs the Town12 additional map.
+2091  # Town12

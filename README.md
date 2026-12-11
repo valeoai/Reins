@@ -1,0 +1,148 @@
+# Reins: Agentic Autonomous Driving
+
+Reins runs a general-purpose frontier agent, **used as is**, on existing closed-loop driving
+benchmarks (Bench2Drive, Fail2Drive). The simulator pauses while the agent thinks. The agent
+looks at the cameras, calls perception tools, writes its own code, and commits to a driving
+plan that the car executes for as long as the agent chooses. Then the simulator pauses again.
+
+There is no special sauce. Every agent family (Claude Code, Codex, Antigravity, ...) drives
+through the same MCP server, with the same prompt and the same operator guide.
+
+| Bench2Drive (220 routes) | Driving score | Success rate |
+|---|---|---|
+| Reins + Gemini 4 Neon | 94.52 | 83.18 |
+| Reins + GPT-6.2 Sol | 87.10 | 69.55 |
+| Reins + Claude Opus 5.5 | 82.94 | 56.36 |
+
+All three use the `bev` configuration, one attempt per route. Paper: *link to come*.
+
+---
+
+## Quickstart
+
+You need Linux, an NVIDIA GPU (CARLA renders on it), ~40 GB of disk, [uv](https://docs.astral.sh/uv/),
+and the CLI of at least one agent family, logged in.
+
+```bash
+git clone https://github.com/valeoai/Reins && cd Reins
+bash scripts/setup.sh                 # CARLA 0.9.15, Bench2Drive (pinned + patched), the Python env
+.venv/bin/reins doctor                # what is installed, what is missing, how to fix it
+
+# 1. Check the simulator stack, without an LLM: a route follower drives one route.
+.venv/bin/reins run 25378 --agent none --config cam
+
+# 2. Check your agent CLI, without CARLA: the isolation preflight on a fake simulator (costs cents).
+.venv/bin/reins check-agent claude --model claude-haiku-5-5
+
+# 3. Drive.
+.venv/bin/reins run 25378 --agent claude --model claude-opus-5-5 --config cam
+.venv/bin/reins batch benchmark/routes/dev10.txt --agent codex --model gpt-6.2-sol --config cam
+.venv/bin/reins summarize sessions/*
+```
+
+Every route writes a session directory under `sessions/`. It holds the leaderboard's
+`result.json`, the agent's full transcript, every command with the agent's stated reason
+(`decisions.txt`), the frames it looked at, the code it wrote (`driver_code/`), and a debrief
+in the agent's own words.
+
+## Configurations
+
+The paper's perception ladder. Every configuration has the code tool: the agent writes Python
+that reads the camera frames and calls the perception tools of its configuration.
+
+| `--config` | The agent gets | Extra setup |
+|---|---|---|
+| `cam` | the cameras | none |
+| `depseg` | + metric depth (Depth Pro 2) and instance segmentation (SAM 3), as a service its scripts call | `bash scripts/setup.sh --perception`, then `bash scripts/run_perception_server.sh` |
+| `bev` | + a BEV segmentation tool (TransFuser v6, vision only): road users as 3D boxes and a bird's-eye map, plus a small perception library | `bash scripts/setup.sh --bev`, then `BEV=1 bash scripts/run_perception_server.sh` |
+| `gt` | the simulator's ground truth (privileged track: every actor, lane, light and sign), as a reference | none |
+
+Add `--benchmark fail2drive` for Fail2Drive (after `bash scripts/setup.sh --fail2drive`).
+Fail2Drive is scored in pairs. See `benchmark/FAIL2DRIVE.md`.
+
+## Agent families
+
+| `--agent` | CLI | Auth |
+|---|---|---|
+| `claude` | [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`) | your `claude` login, or `ANTHROPIC_API_KEY` |
+| `codex` | [Codex CLI](https://github.com/openai/codex) (`codex`) | `~/.codex/auth.json`, or `OPENAI_API_KEY` |
+| `gemini` | Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli`, or `GEMINI_API_KEY` |
+
+**How it works for any family.** The agent's CLI starts with **all of its built-in tools
+disabled** (no shell, no file access, no web) and one MCP server, `carla`
+(`reins/mcp_server.py`), with four tools:
+
+- `probe`: one command to the paused simulator (`status`, `percept`, `apply_plan`, ...).
+- `read`: the three driver documents, or an image the probe returned.
+- `write_script` and `run_script`: Python in a private code directory, run confined to the
+  session's frames and the configuration's perception service.
+
+Before every drive, an isolation preflight runs the agent's real CLI against the same server.
+The agent must connect, read the protocol and call `status`, and use nothing else. During the
+drive, any tool outside `carla` ends the run.
+
+**Adding a family** means writing one adapter of about 60 lines in `reins/agents/`. It
+answers four questions:
+
+1. How is the CLI launched headless with only this MCP server?
+2. What environment (auth) does it need?
+3. How do its streamed events name tool calls?
+4. What does it call the four tools?
+
+Use `claude.py` as the template, register it in `reins/agents/__init__.py`, and check it with
+`reins check-agent <name> --model <model>`.
+
+## Rules for comparable results
+
+- **Same prompt and documents.** The prompt (`reins/prompt.py`) and the three documents in
+  `prompts/` are what the agent knows. Changing them makes results non-comparable: record any
+  change next to the result.
+- **One attempt per route.** Driving failures are never rerun. Infrastructure failures (CARLA
+  crash, the route never loaded) are rerun.
+- **Do not tune on the benchmark.** Bench2Drive and Fail2Drive routes are evaluation data.
+
+## What is in this repository
+
+```
+reins/            the daemon (agent.py runs inside the leaderboard and pauses the simulation),
+                  the probe client, the MCP server, the code runner, the perception services
+reins/agents/     one adapter per agent family
+reins/driver_lib/ the perception library given to the agent in the bev configuration
+prompts/          what the agent reads: driving_loop.md, operator_guide.md, protocol.md
+benchmark/        route lists (dev10, smoke, Fail2Drive sets) and Fail2Drive scoring notes
+scripts/          setup and launch scripts
+third_party/      the vendored Fail2Drive leaderboard (MIT); everything else is fetched at setup
+tools/            scoring and summaries
+```
+
+CARLA and Bench2Drive are not vendored. CARLA is a ~20 GB binary, and Bench2Drive's license
+(CC BY-NC-ND 4.0) does not allow redistributing a modified copy. `scripts/setup_bench2drive.sh`
+clones a pinned commit and applies `patches/bench2drive-0.0.4-probe.patch`.
+
+## Licenses of what setup fetches
+
+| Component | License | Notes |
+|---|---|---|
+| CARLA 0.9.15 | MIT (code), CC-BY (assets) | |
+| Bench2Drive | CC BY-NC-ND 4.0 | fetched and patched locally, never redistributed |
+| Fail2Drive | MIT | vendored in `third_party/fail2drive` |
+| Depth Pro 2 | research use only (model weights) | config `depseg` |
+| SAM 3 | gated on Hugging Face | needs a token with access to `facebook/sam3` |
+| TransFuser v6 (LEAD) | see upstream | config `bev` |
+
+## Known gaps (before release)
+
+- `reins/tfv6_server.py` imports the module layout of the LEAD revision used for the paper,
+  which predates LEAD's public restructuring. It needs porting to a public LEAD commit, pinned
+  in `scripts/setup_bev.sh`.
+- Docker image: not yet.
+
+## Citation
+
+```bibtex
+@article{reins2026,
+  title  = {Reins: Agentic Autonomous Driving},
+  year   = {2026},
+  note   = {to appear}
+}
+```

@@ -1,0 +1,290 @@
+# CARLA probe daemon configuration.
+# Every key is REQUIRED: the agent reads cfg["key"] with no code-side defaults, so a missing key
+# fails at launch rather than mid-session. run_session.sh snapshots this file into the session
+# directory and passes the snapshot to the leaderboard as --agent-config (override the source file
+# with PROBE_CONFIG=/path/to/your.yaml).
+
+# What the driver may see, enforced by the daemon (docs/OPERATOR_GUIDE.md §3):
+#   privileged  ground-truth scene: actors, lanes, traffic lights, stop signs, speed limit, live score
+#   sensors     Bench2Drive SENSORS-track inputs only: cameras, speedometer, IMU, GNSS and the
+#               leaderboard's route plan; ego pose is estimated from GNSS + compass
+#   dense       the sensors view, plus ground-truth depth + instance segmentation arrays per camera
+#               (gt_dense below). Not Bench2Drive-eligible: the perfect-pixels upper bound
+# run_session.sh ACCESS=sensors|privileged|dense rewrites this key in the session's config snapshot.
+access: privileged
+
+# Command socket. PROBE_HOST / PROBE_PORT env vars override (run_session.sh forwards them).
+# The protocol has NO authentication: keep 127.0.0.1 unless the network is trusted.
+host: 127.0.0.1
+port: 8790
+
+# Session artifacts (commands.jsonl, trajectory.jsonl, frames/, camera_log/, probe_done.json).
+# Relative paths resolve against the evaluator's CWD, which run_session.sh sets to the session dir.
+output_dir: .
+
+# get_state / observe: actors, lights and signs within this radius of the ego (m).
+state_radius_m: 80.0
+# observe: how many nearest actors / parked vehicles to list.
+observe_nearest_actors: 12
+# nav.route_points_ego: route points at these arclengths ahead of the ego (m).
+route_lookahead_m: [5.0, 10.0, 20.0, 40.0]
+# Route projection searches this many route segments ahead of the last match each query, so a
+# route passing near itself never snaps the ego to the other pass.
+route_search_window: 300
+
+# run_until_event event=stopped: CONSECUTIVE ticks below the speed threshold (20 ticks = 1 s).
+stopped_speed_mps: 0.1
+stopped_min_ticks: 20
+
+# Own collision sensor on the ego (run_until_event collision, stop_on_collision, collision_contacts).
+# Independent of leaderboard scoring; it counts CONTACTS, so sustained contact counts many times.
+# Privileged access only: it is never attached with access: sensors.
+collision_sensor: true
+
+# Sensors access: complementary filter on the GNSS position (noise ~0.5 m per sample). Each tick the
+# estimate is dead-reckoned with speed + compass, then pulled toward the GNSS fix by this gain.
+# 1.0 = raw GNSS. Read ONLY by `gnss_filter: blend` below; the dr_* filters ignore it.
+gnss_position_gain: 0.2
+
+# Sensors access: how the GNSS fix and the dead reckoning are combined.
+#   blend      the complementary filter above. Its steady-state position error has a floor of
+#              sigma*sqrt(gain/(2-gain)) -- ~19 cm at gain 0.2 -- no matter how long it runs.
+#   dr_offset  dead-reckon the path and use GNSS only for its constant OFFSET, fitted over
+#              gnss_offset_window_s. The compass and speedometer carry no leaderboard noise, so the
+#              path's shape is already right and GNSS has two numbers to supply rather than two per
+#              tick; the error falls as 1/sqrt(N) instead (~6 cm over a 5 s window). Uses exactly
+#              the same three sensors -- it just stops throwing the older fixes away.
+#   dr_trend   the same, fitting a LINE rather than a constant and reading it at the current sample.
+#              The speedometer reports the FORWARD speed, so dead reckoning is exact along track but
+#              slides sideways at v*sin(slip) through a turn; a constant fit lags that by about
+#              rate*window/2, a line fit removes it. Costs 2x the noise of dr_offset at equal window.
+gnss_filter: blend
+# dr_offset / dr_trend: how far back the fit reaches. Longer = less GNSS noise, but more room for
+# dead-reckoning drift -- which dr_offset lags and dr_trend corrects.
+gnss_offset_window_s: 5.0
+
+# Sensors access: how an ACTIVE plan is tracked between re-plans. Tracking means converting the
+# driver's ego-frame waypoints to world with the pose believed when the plan was issued, then back
+# to the ego frame with the pose believed now.
+#   gnss         both of those are GNSS-blended estimates, so the estimator's wander between the
+#                two instants arrives at the controller as tracked lateral error -- and since the
+#                loop closes on the estimate, the car steers that wander into the road
+#   dead_reckon  carry the anchor forward with the speedometer and the compass, neither of which the
+#                leaderboard adds noise to, so no GNSS noise reaches the controller within a plan.
+#                GNSS still fixes the anchor at every re-plan, so this cannot drift; it uses
+#                strictly less than `gnss`, not more.
+# Ignored under privileged access: there the pose is ground truth and the round trip is exact.
+plan_tracking: gnss
+
+# Driving commands (apply_plan, set_control, hold, tick, run_until_*, shutdown) must carry why="..."
+# (what the driver observed and why this command follows). Accepted ones are logged with their outcome
+# to decisions.jsonl / decisions.txt, for reviewing whether decisions fit the scene. Both tracks.
+require_justification: true
+
+# apply_plan without target_speed: waypoints are this many seconds apart, so spacing encodes speed.
+plan_interval_s: 0.5
+
+# Plan-tracking PID (reins/pid.py), ported from dynamo_nav123d/eval_carla/team_code with the
+# lateral gains its run configs converged on (turn 2.0/0.5/1.0 over a 15-sample window, aim_dist 7).
+# Their note on aim_dist: "was 12: shorter look-ahead -> track sharp turns instead of cutting them".
+pid:
+  turn_kp: 2.0
+  turn_ki: 0.5
+  turn_kd: 1.0
+  turn_n: 15
+  speed_kp: 5.0
+  speed_ki: 0.5
+  speed_kd: 1.0
+  speed_n: 40
+  max_throttle: 0.75
+  # Launch boost (pid.py): launch_throttle while more than launch_margin m/s below the target.
+  # 0.75 = off (the stock controller). 1.0 roughly doubles the 1 s launch speed without changing cruise.
+  launch_throttle: 0.75
+  launch_margin: 1.0
+  # Over-speed at cruise (pid.py): coast between brake_ratio and cruise_brake_ratio x target, then
+  # brake at cruise_brake. 1.1 / 1.0 = stock (full brake at 10% over).
+  cruise_brake_ratio: 1.1
+  cruise_brake: 1.0
+  # Hold a gear at cruise instead of letting the automatic gearbox hunt (pid.py gear()). false = stock.
+  cruise_gear_hold: false    # has no effect in a leaderboard run: it forces manual_gear_shift = False
+  # Cruise targets inside this band (m/s) are held at its nearer edge: the automatic gearbox hunts
+  # there (pid.py cruise_target). [] = off (stock).
+  avoid_speed_band: []
+  clip_delta: 0.25
+  brake_speed: 0.4
+  brake_ratio: 1.1
+  aim_dist: 7.0
+  # Hard cap on the desired speed (m/s); 1e9 = off. NOTE this silently clamps a driver's explicit
+  # target_speed, unlike the reference project where it capped a learned model's noisy speed output.
+  max_speed: 1.0e9
+
+  # Steering aim point. `fixed` is the TransFuser rule the gains above were tuned against: it snaps
+  # to a WAYPOINT, so the real lookahead is the driver's spacing, not aim_dist -- 4 m on a 4 m-spaced
+  # plan, 15 m on a 15 m-spaced one -- and it can degenerate to aiming at the ego itself once the
+  # ego reaches a waypoint. `adaptive` and `lead` interpolate along the plan instead, so the
+  # lookahead means what it says and scales with speed: close when slow, far when fast.
+  # Switching away from `fixed` changes the plant the gains above were fitted to -- re-validate.
+  steer_mode: adaptive       # fixed | adaptive | lead | pursuit
+  # pursuit only (pid.py _pursuit): lookahead from the rear axle = gain * speed + offset, clipped
+  pursuit_gain: 0.5
+  pursuit_offset: 3.0
+  pursuit_min: 3.0
+  pursuit_max: 15.0
+  wheelbase_m: 2.86          # vehicle.lincoln.mkz_2020, measured from its physics control
+  rear_axle_m: 1.389         # rear axle behind the vehicle origin
+  max_steer_deg: 70.0
+  steering_curve: [[0.0, 1.0], [20.0, 0.9], [60.0, 0.8], [120.0, 0.7]]   # km/h -> steer scale, from its physics control
+  lookahead_min: 2.5         # adaptive only: arc-length clip (m)
+  lookahead_max: 10.5
+  speed_scale: 0.9755321901954155    # adaptive + lead: lookahead = speed_scale*v + speed_offset
+  speed_offset: 1.9152884533402488
+  curvature_gain: 3.5        # lead only: look up to +2 m farther through bends; 0 = off
+  brake_zero_steer: false    # hold steering error at 0 while braking, so the turn integral drains
+  # Cap on how far steer may move in one tick (20 Hz). >= 1.0 = off (the full range in one tick).
+  # Symptom-level: it cannot tell controller chatter from a genuine swerve, and it delays every real
+  # correction equally -- prefer fixing the noise that is driving the chatter (see plan_tracking).
+  steer_rate_limit: 1.0
+
+  # Longitudinal. `pid` is the speed PID above; `lead` is an expert-tuned regression map with no
+  # integral state, so launches are crisp and a ~zero target is a hard stop.
+  long_mode: pid             # pid | lead
+
+# render_bev: ego-centred extent (m) and resolution. draw_lanes expands the lane graph around the
+# ego (lane_step_m sample spacing, capped at lane_max_nodes samples).
+bev:
+  forward_m: 50.0
+  back_m: 20.0
+  side_m: 35.0
+  px_per_m: 8.0
+  draw_lanes: true
+  lane_step_m: 2.0
+  lane_max_nodes: 6000
+
+# route_truth: the dense route ahead in the ego frame, in `get_state` on the PRIVILEGED track only.
+# Not a driving input -- it is the label for scoring whether a driver saw the road's geometry, which
+# the sparse nav.route_points_ego it actually reasons from cannot tell you. Sampled every step_m out
+# to reach_m. The sensors track has no dense route at all (only the downsampled GPS plan), so the
+# field is absent there rather than approximated.
+route_truth:
+  step_m: 2.0
+  reach_m: 40.0
+
+# percept: the driver's only view of the sim -- the access-appropriate driving state plus JPGs for the
+# current tick. It is the only command that returns camera images: `cams` and `scale` are the
+# defaults when the command does not name its own; percept=true on a driving command attaches the
+# same payload to the reply that reports the advance's outcome.
+percept:
+  # Empty = every camera in `cameras` below, which is the default because a view the percept does
+  # not offer is effectively invisible: the driver can only ask for what it knows to ask for. This
+  # is free -- the reply carries PATHS, so the cost of a view is paid only when the driver opens it.
+  # Naming a subset here hides the rest; do that only to deliberately restrict what a driver can see.
+  cams: []
+  # Resolution of the JPGs a percept writes, as a fraction of the `cameras` sizes below. The
+  # harness's control, not the driver's: a `scale` argument on the command is ignored, so this can
+  # be varied experimentally. Image tokens go as the PIXEL COUNT, so 0.5 is a quarter of the tokens.
+  scale: 0.5
+  # Attach a percept to every driving command's reply (percept=true on the command does it for one).
+  # OFF by default: a percept the driver did not want is ~470 tokens it cannot evict, and deciding
+  # when to look is part of what the sensors track measures. Turn it on only to take that decision
+  # away deliberately.
+  on_advance: false
+
+# code: what a percept writes for the driver's code tool (run_eval.sh CODE_TOOL=on,
+# reins/code_runner.py). The JPGs above are scaled for the driver's EYES; a script measuring
+# pixels wants every pixel there is. Native-resolution <cam>_full.jpg (quality 95) alongside them.
+# frames/cameras.json (always written) gives the mounts and pinhole intrinsics of every image size.
+code:
+  full_res_frames: false
+
+# gt_dense: ground-truth depth + instance segmentation, cloned from every RGB mount
+# (reins/gt_dense.py). Always on for access: dense (that is what the track IS); opt-in for
+# privileged; never on sensors. NOT Bench2Drive-eligible. Every clone renders every tick, so this
+# doubles the camera load -- `scale` (of the RGB size) keeps it affordable; intrinsics scale with it.
+gt_dense:
+  enabled: false
+  scale: 0.5
+
+# privileged_extras: what the privileged driver is told beyond positions (reins/privileged_extras.py):
+# every actor's type, role, emergency flag, scenario and how it treats you; the scorer's rules with the
+# live stop-sign state; the scenarios ahead on the route; and the predict / plan_check commands built on
+# the measured controller model. Privileged access only. Off by default so a stock privileged run is
+# the run the 2026-11-18 corpus was scored with; run_session.sh PRIV_EXTRAS=1 turns it on.
+privileged_extras:
+  enabled: false
+  scenario_lookahead_m: 150.0
+  # tools/characterize_controller.py output; the row used is chosen from pid.long_mode / max_throttle
+  controller_model: tools/controller_model.json
+
+# info_extras: the Privileged+ information that needs no ground-truth perception, for the camera tracks
+# (sensors, dense): the scorer's rules as text, the route's scenarios, and predict / plan_check against
+# obstacles the driver supplies. Uses privileged_extras' scenario_lookahead_m and controller_model.
+info_extras:
+  enabled: false
+
+# vla: a learned driving policy (SimLingo, served by reins/vla_server.py; scripts/setup_vla.sh)
+# that turns the driver's SENTENCE into motion at every tick -- the `drive` command. The driver
+# supervises in language; the policy closes the loop between the driver's decisions. Both tracks:
+# the policy sees only one camera, the speedometer and two route points, all Bench2Drive-eligible.
+vla:
+  # `drive` is refused when off, and the camera restriction below is not applied.
+  enabled: false
+  addr: 127.0.0.1:8791
+  # The ONE camera the policy sees. While enabled, percept writes ONLY this camera too: driver and
+  # policy must reason from the same image, or a difference between them is a difference in views.
+  camera: CAM_FRONT
+  # Query the policy every N ticks and hold its control in between (a query is ~150 ms on a
+  # 2080 Ti). 1 = every tick, as SimLingo's own agent runs.
+  every_n_ticks: 2
+  # Who turns the policy's route + speed profile into pedals: `simlingo`, its own controllers,
+  # run inside the service (the paper's numbers); `probe_pid`, this daemon's plan tracker (pid:).
+  control: simlingo
+  # The two route points handed to the policy, as arclengths ahead (m). SimLingo's planner hands
+  # it the next two sparse route NODES beyond 7.5 m; fixed distances in that range are the closest
+  # analogue on an interpolated route.
+  target_points_at_m: [10.0, 20.0]
+  # Cap on the ticks one `drive` may run: the driver must come back and look.
+  max_ticks: 200
+
+# blue_oracle: BLUE's stock agent with the LLM as its commentary module (reins/
+# blue_oracle_agent.py, run by scripts/run_blue_eval.sh AGENT=oracle). Read by that agent, not the
+# daemon. When BLUE's gate fires, the model's commentary is replaced by `model`'s sentence about
+# the same frame, re-encoded with SimLingo's tokenizer and embeddings.
+blue_oracle:
+  model: claude-opus-5
+  # Reuse the last sentence when the gate fires again within this many frames (0 = ask every time;
+  # the gate tends to fire on runs of consecutive frames, ~20 Hz).
+  reuse_frames: 0
+  timeout_s: 180.0
+  # Also generate what SimLingo would have said, for the log (and as the fallback).
+  log_native: true
+
+record:
+  trajectory: true            # per-tick pose + control to trajectory.jsonl (cheap)
+  camera_id: CAM_FRONT        # camera logged to camera_log/ when frame recording is on
+  camera_every_n_ticks: 0     # 0 = off at launch; toggle at runtime with `record on=true every=2`
+
+# The ego's own body, in metres from the ego ORIGIN -- the point every ego-frame quantity in a
+# reply is measured from. This is the car the driver is sitting in, not world state, so it is
+# reported at BOTH access levels; a driver that is not told it reads a distance off a camera and
+# spends the whole of it, which is what 22 of the first corpus's 49 collisions were.
+#
+# Measured, not assumed: Bench2Drive's hero is a Lincoln MKZ 2020 on every session recorded so far,
+# whose CARLA bounding box is extent (2.4462, 0.9184) at location x=-0.0063. Watch the width -- the
+# hardcoded 1.05 this replaced was the MKZ *2017*'s, 0.13 m per side too wide, and it had been
+# drawing the ego oversized in every sensors-only BEV. agent.py re-checks these against the real
+# bounding box on a privileged run and warns to the session log if they have drifted.
+ego:
+  front_m: 2.44
+  rear_m: 2.45
+  half_width_m: 0.92
+
+# RGB cameras. CARLA vehicle frame: x forward, y RIGHT, z up (m); yaw in degrees, + = to the right.
+# The leaderboard rejects mounts more than 3 m from the vehicle origin and more than 8 cameras.
+# Every camera renders every tick, so fewer / smaller cameras = a faster simulation.
+# CAM_FRONT is SimLingo's mount (x -1.5, z 2.0, 1024x512, fov 110): the vla policy was trained on
+# exactly this view and the driver sees the same image, so keep them identical.
+cameras:
+  - {id: CAM_FRONT,       x: -1.5, y: 0.0,  z: 2.0, roll: 0.0, pitch: 0.0, yaw: 0.0,   width: 1024, height: 512, fov: 110}
+  - {id: CAM_FRONT_LEFT,  x: 0.5,  y: -0.5, z: 1.7, roll: 0.0, pitch: 0.0, yaw: -60.0, width: 800,  height: 450, fov: 90}
+  - {id: CAM_FRONT_RIGHT, x: 0.5,  y: 0.5,  z: 1.7, roll: 0.0, pitch: 0.0, yaw: 60.0,  width: 800,  height: 450, fov: 90}
+  - {id: CAM_BACK,        x: -1.5, y: 0.0,  z: 1.7, roll: 0.0, pitch: 0.0, yaw: 180.0, width: 800,  height: 450, fov: 110}
