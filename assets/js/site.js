@@ -66,7 +66,10 @@
     const vid = data.video ? h("video", { class: "frame", muted: "", playsinline: "", preload: opts.autoplay ? "auto" : "metadata", loop: "" }) : null;
     if (vid) vid.muted = true;
     const pausedFlash = h("span", { class: "paused-flash", hidden: "" });
-    const stage = h("div", { class: "stage" }, img, vid, inset, bL, bR, bC, pausedFlash);
+    const lbImg = h("img", { alt: "" }), lbCap = h("span", { class: "lb-cap" });
+    const lightbox = h("div", { class: "lightbox", hidden: "", onclick: () => (lightbox.hidden = true) }, lbImg, lbCap,
+      h("button", { class: "lb-close", "aria-label": "Close" }, "×"));
+    const stage = h("div", { class: "stage" }, img, vid, inset, bL, bR, bC, pausedFlash, lightbox);
     let view = vid ? (opts.view || "chase") : "frames";
     const views = vid ? h("div", { class: "views" }, [["chase", "Chase camera"], ["front", "Driver's view"], ["frames", "What it saw"]].map(([v, t]) =>
       h("button", { class: "view", "data-v": v, onclick: () => setView(v) }, t))) : null;
@@ -83,7 +86,7 @@
     const cmd = h("div", { class: "cmdline" });
     const chips = h("div", { class: "chips" });
     const box = h("div", { class: "codebox", hidden: "" });
-    const side = h("div", { class: "side" }, meta, qs, why, cmd, h("div", { class: "tools" }, h("h4", {}, "Tools it used before deciding"), chips, box));
+    const side = h("div", { class: "side" }, meta, qs, why, cmd, h("div", { class: "tools" }, h("h4", {}, "What it looked at before deciding"), chips, box));
     root.append(left, side);
 
     const ok = data.ds >= 90;
@@ -128,26 +131,37 @@
       if (w.qs) w.qs.forEach((y, j) => qs.append(h("span", { class: "q" + (y ? " y" : ""), title: QS[j] }, `Q${j + 1} ${QS[j]}`)));
       why.textContent = w.text;
       cmd.textContent = `${d.cmd}(target_speed=${d.target ?? "-"}, ticks=${d.ticks ?? "-"})` + (d.speed_after != null ? `  →  ${d.speed_after.toFixed(1)} m/s after` : "");
-      renderTools(d.tools);
+      renderTools(d);
       if (view === "frames" || !vid) { cur.setAttribute("x1", X(d.t)); cur.setAttribute("x2", X(d.t)); }
       count.textContent = `decision ${k + 1} of ${D.length}` + (d.think_s ? ` · thought ${d.think_s.toFixed(0)} s` : "");
     }
-    function renderTools(tools) {
-      chips.innerHTML = ""; box.hidden = true;
-      if (!tools.length) { chips.append(h("span", { class: "chip" }, "none: it decided from the reply")); return; }
-      const looks = tools.filter((t) => t.tool === "look").length;
-      if (looks) chips.append(h("span", { class: "chip look" }, `looked at ${looks} image${looks > 1 ? "s" : ""}`));
-      tools.filter((t) => t.tool === "write" || t.tool === "run").forEach((t) => {
-        const label = t.tool === "write" ? `wrote ${t.what} (${t.lines} lines)` : `ran ${t.what}`;
-        const chip = h("span", { class: "chip " + t.tool, onclick: () => {
-          box.hidden = false;
-          box.innerHTML = "";
-          box.append(h("span", { class: "h" }, t.tool === "write" ? t.what : `$ python ${t.what}`), t.tool === "write" ? t.src : (t.out || "(no output)"));
-        } }, label);
-        chips.append(chip);
+    const KIND = { camera: "camera", generated: "its own code", tool: "perception tool" };
+    function renderTools(d) {
+      chips.innerHTML = ""; box.hidden = true; lightbox.hidden = true;
+      const tools = d.tools || [];
+      const outs = tools.filter((t) => t.tool === "run").map((t) => t.out || "(no output)");
+      if (!d.looks) {  // older data: chips only
+        if (!tools.length) chips.append(h("span", { class: "chip" }, "nothing: it decided from the reply"));
+        return;
+      }
+      if (!d.looks.length) { chips.append(h("span", { class: "chip" }, "nothing new: it decided from the reply")); return; }
+      let r = 0;
+      const strip = h("div", { class: "looks" });
+      d.looks.forEach((l) => {
+        if (l.kind === "run") {
+          const out = outs[r++] || "(no output)";
+          strip.append(h("button", { class: "look-run", onclick: () => {
+            box.hidden = false; box.innerHTML = ""; box.append(h("span", { class: "h" }, `$ python ${l.label}`), out); } },
+            h("span", {}, `ran ${l.label}`), h("b", {}, (l.uses || []).join(" · "))));
+        } else {
+          strip.append(h("button", { class: `look ${l.kind}`, title: `${l.label} (${l.file})`, onclick: () => {
+            lbImg.src = l.src; lbCap.textContent = `${l.label}: ${KIND[l.kind] || ""}` + (l.kind === "tool" && !l.opened ? ", which the agent read as text, not as this picture" : ""); lightbox.hidden = false; stop(); } },
+            h("img", { src: l.src, alt: l.label, loading: "lazy" }), h("span", {}, l.label + (l.kind === "tool" ? (l.opened ? " (opened)" : " (read as text)") : ""))));
+        }
       });
-      const probes = tools.filter((t) => t.tool === "probe").map((t) => t.what);
-      if (probes.length) chips.append(h("span", { class: "chip" }, probes.join(", ")));
+      chips.append(strip,
+        h("div", { class: "look-legend" }, h("i", { class: "camera" }), "camera image ", h("i", { class: "tool" }, ""), "perception tool output ",
+          h("i", { class: "generated" }), "made by its own code"));
     }
     function play() {
       playBtn.innerHTML = ""; playBtn.append(icon("pause"));

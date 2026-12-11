@@ -211,3 +211,21 @@ footer img { height: 40px; margin: 0 auto 8px; opacity: .8; }
 .vcontrols { grid-column: 1 / -1; }
 .stage .unseen { bottom: 16px; }
 .blind > div { min-width: 0; }
+
+.looks { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; }
+.look { display: flex; flex-direction: column; gap: 3px; width: 92px; padding: 3px; border-radius: 9px; border: 2px solid var(--line);
+  background: var(--card); cursor: zoom-in; font: 500 11px var(--sans); color: var(--ink-2); text-align: left; }
+.look img { width: 100%; height: 52px; object-fit: cover; border-radius: 5px; background: #0c1620; }
+.look.camera { border-color: color-mix(in srgb, var(--navy) 55%, var(--line)); }
+.look.tool { border-color: var(--gold); }
+.look.generated { border-color: color-mix(in srgb, var(--green) 60%, var(--line)); }
+.look-run { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 9px; border-radius: 9px; border: 1px dashed var(--line);
+  background: var(--bg-2); font: 500 11.5px var(--mono); color: var(--ink-2); cursor: pointer; text-align: left; max-width: 190px; }
+.look-run b { font: 600 11px var(--sans); color: var(--ink); }
+.look-legend { margin-top: 8px; font-size: 11.5px; color: var(--ink-3); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.look-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; border: 2px solid; margin-left: 4px; }
+.look-legend i.camera { border-color: var(--navy); } .look-legend i.tool { border-color: var(--gold); } .look-legend i.generated { border-color: var(--green); }
+.lightbox { position: absolute; inset: 0; background: rgba(8, 14, 20, .92); display: grid; place-items: center; z-index: 5; cursor: zoom-out; }
+.lightbox img { max-width: 94%; max-height: 82%; object-fit: contain; border-radius: 6px; }
+.lb-cap { position: absolute; left: 12px; bottom: 10px; color: #fff; font: 600 13px var(--sans); }
+.lb-close { position: absolute; right: 10px; top: 8px; border: 0; background: transparent; color: #fff; font-size: 26px; cursor: pointer; }
