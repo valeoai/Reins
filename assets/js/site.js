@@ -387,10 +387,10 @@
     navigator.clipboard.writeText(b.dataset.copy).then(() => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); });
   }));
 
-  load("pigs").then((d) => Player($("#hero-player"), d, { start: firstMatch(d, EXAMPLES.pigs.find, 3), autoplay: true, interval: 3400 }));
+  load("horse").then((d) => Player($("#hero-player"), d, { start: firstMatch(d, EXAMPLES.horse.find, 2), autoplay: true, interval: 3400 }));
 
   const tabsEl = $("#watch-tabs"), watchEl = $("#watch-player");
-  const order = ["horse", "ambulance_g", "left_turn", "wall_seen", "wall_fooled"];
+  const order = ["pigs", "ambulance_g", "left_turn", "wall_seen", "wall_fooled"];
   Promise.all(order.map(load)).then((datas) => {
     let current = null;
     const pick = (i) => {
