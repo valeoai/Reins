@@ -8,7 +8,7 @@ documents. An adapter only answers four questions about its command-line harness
   3. How do its streamed events name tool calls and their results?                  -> events()
   4. What does it call the four tools, so the prompt can name them?                 -> tool_names
 
-To add a family, subclass Agent in a new module and register it in reins/agents/__init__.py.
+To add a family, subclass Agent in a new module and register it in reins/adapters/__init__.py.
 """
 
 from __future__ import annotations

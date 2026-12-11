@@ -58,7 +58,7 @@ parallel only with distinct ports: `--carla-port` (stride ≥ 10), `--probe-port
 
 | To change | Edit |
 |---|---|
-| support a new agent CLI | add `reins/agents/<name>.py` (copy `claude.py`), register it in `reins/agents/__init__.py`, then `reins check-agent` |
+| support a new agent CLI | add `reins/adapters/<name>.py` (copy `claude.py`), register it in `reins/adapters/__init__.py`, then `reins check-agent` |
 | the tools the agent sees | `reins/mcp_server.py` (all families at once) |
 | the configurations | `CONFIGS` in `reins/run.py` |
 | simulator-side commands | `reins/agent.py` (runs inside the leaderboard process; `help` lists commands) |

@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from reins.agents.base import Agent, Event
+from reins.adapters.base import Agent, Event
 from reins.mcp_server import REPO
 
 PREFIX = "mcp__carla__"

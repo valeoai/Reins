@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 from reins import mcp_server
-from reins.agents.base import Agent
+from reins.adapters.base import Agent
 
 CHECK_PROMPT = ("This is an isolation preflight; the simulator must remain paused. "
                 "Use {read} with path='protocol' and {probe} with command='status'. "

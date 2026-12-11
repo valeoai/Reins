@@ -25,7 +25,7 @@ def ok(flag, what, fix=""):
 
 
 def doctor(args):
-    from reins import agents
+    from reins import adapters as agents
     from reins.run import healthy, has_scene
     print("Reins doctor")
     good = True
@@ -57,7 +57,7 @@ def doctor(args):
 
 
 def check_agent(args):
-    from reins import agents
+    from reins import adapters as agents
     from reins.drive import IsolationError, check_agent as run_check
     agent = agents.get(args.agent)
     if not agent.available():

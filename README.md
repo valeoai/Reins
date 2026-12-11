@@ -81,7 +81,7 @@ Before every drive, an isolation preflight runs the agent's real CLI against the
 The agent must connect, read the protocol and call `status`, and use nothing else. During the
 drive, any tool outside `carla` ends the run.
 
-**Adding a family** means writing one adapter of about 60 lines in `reins/agents/`. It
+**Adding a family** means writing one adapter of about 60 lines in `reins/adapters/`. It
 answers four questions:
 
 1. How is the CLI launched headless with only this MCP server?
@@ -89,7 +89,7 @@ answers four questions:
 3. How do its streamed events name tool calls?
 4. What does it call the four tools?
 
-Use `claude.py` as the template, register it in `reins/agents/__init__.py`, and check it with
+Use `claude.py` as the template, register it in `reins/adapters/__init__.py`, and check it with
 `reins check-agent <name> --model <model>`.
 
 ## Rules for comparable results
@@ -106,7 +106,7 @@ Use `claude.py` as the template, register it in `reins/agents/__init__.py`, and 
 ```
 reins/            the daemon (agent.py runs inside the leaderboard and pauses the simulation),
                   the probe client, the MCP server, the code runner, the perception services
-reins/agents/     one adapter per agent family
+reins/adapters/     one adapter per agent family
 reins/driver_lib/ the perception library given to the agent in the bev configuration
 prompts/          what the agent reads: driving_loop.md, operator_guide.md, protocol.md
 benchmark/        route lists (dev10, smoke, Fail2Drive sets) and Fail2Drive scoring notes
@@ -128,13 +128,10 @@ clones a pinned commit and applies `patches/bench2drive-0.0.4-probe.patch`.
 | Fail2Drive | MIT | vendored in `third_party/fail2drive` |
 | Depth Pro 2 | research use only (model weights) | config `depseg` |
 | SAM 3 | gated on Hugging Face | needs a token with access to `facebook/sam3` |
-| TransFuser v6 (LEAD) | see upstream | config `bev` |
+| TransFuser v6 ([LEAD](https://github.com/kesai-labs/lead), branch `cvpr2026`) | see upstream | config `bev`; pinned commit and checkpoint in `scripts/setup_bev.sh` |
 
 ## Known gaps (before release)
 
-- `reins/tfv6_server.py` imports the module layout of the LEAD revision used for the paper,
-  which predates LEAD's public restructuring. It needs porting to a public LEAD commit, pinned
-  in `scripts/setup_bev.sh`.
 - Docker image: not yet.
 
 ## Citation

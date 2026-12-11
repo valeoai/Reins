@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from reins import agents, prompt
+from reins import adapters as agents, prompt
 from reins.client import ProbeClient
 from reins.drive import IsolationError, drive
 

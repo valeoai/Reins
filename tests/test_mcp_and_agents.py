@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from reins import agents, prompt
+from reins import adapters as agents, prompt
 from reins.drive import IsolationError, verify_preflight
-from reins.agents.base import Event
+from reins.adapters.base import Event
 from reins.fake_probe import FakeProbe
 from reins.mcp_server import DriverTools, verify_denials
 
