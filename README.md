@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/reins_logo.png" alt="Reins" width="420"></p>
+
 # Reins: Agentic Autonomous Driving
 
 Reins runs a general-purpose frontier agent, **used as is**, on existing closed-loop driving
