@@ -34,7 +34,7 @@ models was ever trained to drive.
 
 ## How it works
 
-<p align="center"><img src="assets/how_it_works.png" alt="The Reins loop: look, think while the simulator is paused, act" width="100%"></p>
+<p align="center"><img src="assets/how_it_works.png" alt="Overview of Reins: sensors, the driving agent and its tools, and the plan it commits to" width="100%"></p>
 
 The simulator **pauses** while the agent thinks. The agent looks at the cameras, calls
 perception tools, and writes Python to turn pixels into distances. Then it commits to a short
