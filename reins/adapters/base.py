@@ -52,6 +52,10 @@ class Agent:
         except (OSError, subprocess.SubprocessError):
             return "unknown"
 
+    def logged_in(self) -> bool:
+        """Whether credentials for the CLI are present (a person must log in otherwise)."""
+        return True
+
     def environment(self, home: Path) -> Dict[str, str]:
         raise NotImplementedError
 

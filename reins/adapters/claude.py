@@ -21,6 +21,9 @@ class Claude(Agent):
     def __init__(self):
         self._calls = {}
 
+    def logged_in(self):
+        return bool(os.environ.get("ANTHROPIC_API_KEY")) or (Path.home() / ".claude").is_dir()
+
     def environment(self, home):
         # Claude Code keeps its login under the real HOME; isolation comes from the flags in command():
         # no built-in tools, no settings, CLAUDE.md or memory from anywhere, and only this MCP server.
@@ -37,7 +40,7 @@ class Claude(Agent):
 
     def command(self, home, prompt, model, effort):
         # --setting-sources "" is load-bearing: it also stops CLAUDE.md and memory from being loaded.
-        cmd = [self.cli, "-p", prompt, "--model", model, "--output-format", "stream-json", "--verbose",
+        cmd = [self.cli, "-p", prompt, *(["--model", model] if model else []), "--output-format", "stream-json", "--verbose",
                "--mcp-config", str(home / "mcp.json"), "--strict-mcp-config",
                "--setting-sources", "", "--tools", "",
                "--allowedTools", ",".join(self._allowed), "--permission-mode", "dontAsk",

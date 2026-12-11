@@ -65,6 +65,10 @@ class Gemini(Agent):
         "Use only the mcp_carla_* tools plus read_file on offloaded .system_generated/steps/ outputs "
         "(all other built-in shell, file, web, and subagent tools are denied).")
 
+    def logged_in(self):
+        source = Path(os.environ.get("AGY_HOME", Path.home() / ".gemini/antigravity-cli"))
+        return bool(os.environ.get("GEMINI_API_KEY")) or any((source / n).is_file() for n in AUTH_FILES)
+
     def environment(self, home):
         agy = home / ".gemini/antigravity-cli"
         agy.mkdir(parents=True, exist_ok=True)
@@ -109,7 +113,7 @@ class Gemini(Agent):
             "tools": {name: {"eager": True} for name in allowed}}}}, indent=2))
 
     def command(self, home, prompt, model, effort):
-        cmd = [self.cli, "-p", prompt, "--model", model, "--output-format", "stream-json",
+        cmd = [self.cli, "-p", prompt, *(["--model", model] if model else []), "--output-format", "stream-json",
                "--disable-slash-commands", "--settings", str(home / "settings.json")]
         if effort:
             cmd.extend(["--effort", effort])

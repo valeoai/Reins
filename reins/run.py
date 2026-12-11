@@ -72,7 +72,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("route", help="Bench2Drive route id, or Fail2Drive route name or id")
     p.add_argument("--agent", required=True, help=f"{', '.join(agents.AGENTS)}, or none (route follower)")
-    p.add_argument("--model", default="", help="the agent's model id (required unless --agent none)")
+    p.add_argument("--model", default="", help="the agent's model id (default: the agent CLI's own default model)")
     p.add_argument("--effort", default="", help="reasoning effort, if the agent CLI supports it")
     p.add_argument("--config", choices=CONFIGS, default="bev")
     p.add_argument("--benchmark", choices=LEADERBOARD, default="bench2drive")
@@ -84,8 +84,6 @@ def main(argv=None):
     p.add_argument("--load-timeout", type=int, default=900)
     a = p.parse_args(argv)
     cfg = CONFIGS[a.config]
-    if a.agent != "none" and not a.model:
-        p.error("--model is required")
 
     session = (a.session or REPO / "sessions" /
                f"{datetime.datetime.now():%Y%m%d_%H%M%S}_route_{a.route}_{a.config}").resolve()

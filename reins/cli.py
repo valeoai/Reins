@@ -49,9 +49,17 @@ def doctor(args):
     ok(up, f"perception service at {addr} (configs depseg, bev)", "bash scripts/run_perception_server.sh")
     if up:
         ok(has_scene(addr), "  with the BEV segmentation service (config bev)", "start it with --tfv6-addr")
+    token = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "token"
+    ok(bool(os.environ.get("HF_TOKEN")) or token.is_file(), "Hugging Face token (SAM 3 is gated; configs depseg, bev)",
+       "a person must request access to facebook/sam3 on huggingface.co, then `hf auth login`")
+    usable = []
     for name, cls in agents.AGENTS.items():
         a = cls()
-        ok(bool(a.available()), f"agent CLI {name} ({a.cli})", f"install {a.cli} to use --agent {name}")
+        if ok(bool(a.available()), f"agent CLI {name} ({a.cli})", f"install {a.cli} to use --agent {name}"):
+            if ok(a.logged_in(), f"  {name} credentials", f"a person must log in to {a.cli} (or set its API key)"):
+                usable.append(name)
+    good &= ok(bool(usable), "at least one agent family usable: " + (", ".join(usable) or "none"),
+               "install and log in to claude, codex or agy")
     print("Ready to drive." if good else "Fix the items marked !! first.")
     return 0 if good else 1
 
@@ -97,7 +105,7 @@ def main():
     if cmd == "check-agent":
         p = argparse.ArgumentParser(prog="reins check-agent")
         p.add_argument("agent")
-        p.add_argument("--model", required=True)
+        p.add_argument("--model", default="", help="default: the CLI's own default model")
         p.add_argument("--effort", default="")
         return check_agent(p.parse_args(rest))
     if cmd == "run":

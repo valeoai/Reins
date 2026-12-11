@@ -1,64 +1,135 @@
-# AGENTS.md: setting up and running Reins (for coding agents and people)
+# AGENTS.md: set up Reins and drive
 
-You are probably here to install Reins and drive a route with some agent. Follow these steps in
-order. Each step has a check; do not go on until it passes.
+If you were asked to "set up this repo", this file is the whole procedure. Do the steps in order.
+Each step has a check. Do not go on until it passes. At the end, report in the format of
+[step 7](#7-report).
+
+**Ground rules**
+
+- **Do not edit this repository** (code, prompts, scripts) to get past a failure. Stop and
+  report the failure and the fix you would make. The prompt and the documents in `prompts/`
+  define the benchmark, and patches made on the fly make results incomparable.
+- **Ask a person, do not work around it**, when a step needs one:
+  - an agent CLI login;
+  - a Hugging Face token with access to the gated `facebook/sam3`;
+  - GPU or disk you do not have;
+  - sudo.
+- **Never read a running session's private files** (`session.json`, `config.yaml`,
+  `evaluator.log`, route XMLs), and never pass them to a driving agent.
+- **Infrastructure failures are rerun; driving failures never are.** A crash or a route that
+  never loads is infrastructure. A collision, timeout or bad decision is the agent's result.
+
+## 0. Requirements (check before installing)
+
+Check these with `nvidia-smi`, `df -h` and `command -v`:
+
+- Linux x86-64.
+- An NVIDIA GPU with ≥ 24 GB, or two smaller GPUs.
+- ~40 GB of free disk.
+- `git`, `wget`, `curl` and `uv`. If `uv` is missing, install it with
+  `curl -LsSf https://astral.sh/uv/install.sh | sh`.
+- At least one agent CLI, installed and logged in: `claude`, `codex` or `agy`. Missing logins
+  are reported in step 2. Only a person can fix them.
 
 ## 1. Install
 
 ```bash
-bash scripts/setup.sh          # add --perception, --bev or --fail2drive for those configurations
+bash scripts/setup.sh --bev
+```
+
+This installs everything: CARLA 0.9.15, Bench2Drive (pinned and patched), the daemon's
+environment, Depth Pro 2 + SAM 3, and the BEV segmentation service (TransFuser v6 from LEAD).
+
+- An existing CARLA 0.9.15 is reused if one is found, or if `CARLA_ROOT` points to it.
+  Otherwise it is downloaded to `~/carla`.
+- **Export the `CARLA_ROOT` it prints** in every shell that runs `reins`.
+- Add `--fail2drive` only if Fail2Drive was asked for.
+- If you have too little GPU memory for the perception tools, use plain `bash scripts/setup.sh`.
+  Only the `cam` and `gt` configurations will then be available. Say so in the report.
+
+Check: the script ends with `==> done`.
+
+## 2. Doctor
+
+```bash
 .venv/bin/reins doctor
 ```
 
-`doctor` prints `[ok]` or `[!!]` with the fix for each item. CARLA needs an NVIDIA GPU and
-~30 GB. If `setup_carla.sh` fails on the download, set `CARLA_DOWNLOAD_BASE` to a mirror.
+Check:
 
-## 2. Check the simulator, without an LLM
+- Every line is `[ok]`, except the optional Fail2Drive line and the perception service, which
+  starts in step 4.
+- Each `[!!]` line prints its fix.
+- Lines about a login or a Hugging Face token need a person: report them and continue with what
+  works.
+
+## 3. The simulator, without an LLM
 
 ```bash
 .venv/bin/reins run 25378 --agent none --config cam
 ```
 
-Route 25378 is a short Town03 route (no large map). This takes 2–5 minutes. It passes when `sessions/<...>/result.json` exists and the summary
-prints a driving score. A route follower that ignores traffic is expected to score below 100. If
-the route never loads, read `sessions/<...>/evaluator.log` and `carla.log`, run
-`bash scripts/clean_carla.sh`, and retry.
+A route follower drives a short Town03 route in 2–5 minutes.
 
-## 3. Check the agent CLI, without CARLA
+Check: the summary prints a driving score, and `sessions/<...>/result.json` exists. The score
+is not expected to be 100: the follower ignores traffic.
 
-```bash
-.venv/bin/reins check-agent <claude|codex|gemini> --model <model id>
-```
+If the route never loads, read `sessions/<...>/evaluator.log` and `carla.log`, run
+`bash scripts/clean_carla.sh`, and retry once.
 
-It passes when it prints `PASSED`. A failure names the tool the agent tried to use, or the
-missing evidence. The transcript path is printed.
-
-## 4. Drive
+## 4. Perception tools
 
 ```bash
-.venv/bin/reins run <route> --agent <family> --model <model id> --config <cam|depseg|bev|gt>
+bash scripts/start_perception.sh
 ```
 
-A Bench2Drive route takes 5–30 minutes and 2–20 M tokens depending on the model. Run routes in
-parallel only with distinct ports: `--carla-port` (stride ≥ 10), `--probe-port` and `--gpu`.
+Check: it prints `perception service up`, and `reins doctor` now shows the perception service and
+the BEV segmentation service as `[ok]`. Skip this step if step 1 installed without perception.
 
-## Rules you must keep
+## 5. Each agent CLI, without CARLA
 
-- **Never read a session's private files while it runs** (`session.json`, `config.yaml`,
-  `evaluator.log`, the route XML). The driving agent is isolated from them, and you must not
-  pass them to it.
-- **Do not edit `prompts/` or `reins/prompt.py`** to make a run work. They define the
-  benchmark condition. If you change them, say so next to every result.
-- **Rerun infrastructure failures, never driving failures.** A crash before the route loaded is
-  infrastructure. A collision, timeout or bad decision is the agent's result.
-- **Bench2Drive and Fail2Drive are evaluation sets.** Do not tune prompts, tools or libraries
-  on their routes.
+For every family that `doctor` lists as usable:
 
-## Layout and where to change what
+```bash
+.venv/bin/reins check-agent <claude|codex|gemini>
+```
+
+This runs the isolation preflight against a fake simulator, with the CLI's default model. It
+costs a few cents. Add `--model <id>` only if a model was asked for.
+
+Check: `PASSED`. A failure names the tool the agent tried to use, or the evidence that was
+missing.
+
+## 6. One real drive per usable family
+
+```bash
+.venv/bin/reins run 25378 --agent <family> --config cam
+.venv/bin/reins run 25381 --agent <family> --config bev      # if step 4 passed
+```
+
+Each route takes 5–30 minutes and 2–20 M tokens.
+
+Check: `result.json` exists, and the summary prints DS, RC and infractions. Any score is a
+valid result. Only a crash or a route that never loads is a failure.
+
+To run more, list routes in a file and use `.venv/bin/reins batch <file> --agent ... --config ...`.
+`benchmark/routes/dev10.txt` holds the paper's ten development routes. If you run in parallel,
+give each run its own `--carla-port` (stride ≥ 10), `--probe-port` and `--gpu`.
+
+## 7. Report
+
+```
+Machine:      GPU(s), CARLA_ROOT, which configurations are installed
+Steps 1-6:    passed / failed (exact error, and the fix you would make) / skipped (why)
+Drives:       route, agent, model (from sessions/<...>/driver.json), config, DS, RC, tokens if known
+Needs a person: logins, tokens, hardware
+```
+
+## Where to change what (only when asked to develop Reins)
 
 | To change | Edit |
 |---|---|
-| support a new agent CLI | add `reins/adapters/<name>.py` (copy `claude.py`), register it in `reins/adapters/__init__.py`, then `reins check-agent` |
+| support a new agent CLI | add `reins/adapters/<name>.py` (copy `claude.py`), register it in `reins/adapters/__init__.py`, then `reins check-agent <name>` |
 | the tools the agent sees | `reins/mcp_server.py` (all families at once) |
 | the configurations | `CONFIGS` in `reins/run.py` |
 | simulator-side commands | `reins/agent.py` (runs inside the leaderboard process; `help` lists commands) |

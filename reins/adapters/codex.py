@@ -17,6 +17,10 @@ class Codex(Agent):
     cli = "codex"
     tool_names = {t: "carla." + t for t in ("probe", "read", "write_script", "run_script")}
 
+    def logged_in(self):
+        home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+        return bool(os.environ.get("OPENAI_API_KEY")) or (home / "auth.json").is_file()
+
     def environment(self, home):
         codex_home = home / ".codex"
         codex_home.mkdir(exist_ok=True)
@@ -63,7 +67,7 @@ PYTHONDONTWRITEBYTECODE = "1"
     def command(self, home, prompt, model, effort):
         cmd = [shutil.which(self.cli) or self.cli, "-a", "never", "exec", "--sandbox", "read-only",
                "--ephemeral", "--skip-git-repo-check", "--ignore-rules", "--strict-config",
-               "--cd", str(home / "work"), "--model", model, "--json", "-"]
+               "--cd", str(home / "work"), *(["--model", model] if model else []), "--json", "-"]
         if effort:
             cmd[1:1] = ["-c", f"model_reasoning_effort={json.dumps(effort)}"]
         return cmd

@@ -20,21 +20,25 @@ All three use the `bev` configuration, one attempt per route. Paper: *link to co
 
 ## Quickstart
 
+**Setting this up with a coding agent?** Tell it to set up this repo: [`AGENTS.md`](AGENTS.md) is the full
+procedure, with a check at each step and a report at the end.
+
 You need Linux, an NVIDIA GPU (CARLA renders on it), ~40 GB of disk, [uv](https://docs.astral.sh/uv/),
 and the CLI of at least one agent family, logged in.
 
 ```bash
 git clone https://github.com/valeoai/Reins && cd Reins
-bash scripts/setup.sh                 # CARLA 0.9.15, Bench2Drive (pinned + patched), the Python env
+bash scripts/setup.sh --bev           # CARLA 0.9.15 (reused if found), Bench2Drive (pinned + patched), perception tools
 .venv/bin/reins doctor                # what is installed, what is missing, how to fix it
 
 # 1. Check the simulator stack, without an LLM: a route follower drives one route.
 .venv/bin/reins run 25378 --agent none --config cam
 
 # 2. Check your agent CLI, without CARLA: the isolation preflight on a fake simulator (costs cents).
-.venv/bin/reins check-agent claude --model claude-haiku-5-5
+.venv/bin/reins check-agent claude     # the CLI's default model; --model to choose one
 
-# 3. Drive.
+# 3. Start the perception tools in the background (configs depseg, bev), then drive.
+bash scripts/start_perception.sh
 .venv/bin/reins run 25378 --agent claude --model claude-opus-5-5 --config cam
 .venv/bin/reins batch benchmark/routes/dev10.txt --agent codex --model gpt-6.2-sol --config cam
 .venv/bin/reins summarize sessions/*
@@ -53,8 +57,8 @@ that reads the camera frames and calls the perception tools of its configuration
 | `--config` | The agent gets | Extra setup |
 |---|---|---|
 | `cam` | the cameras | none |
-| `depseg` | + metric depth (Depth Pro 2) and instance segmentation (SAM 3), as a service its scripts call | `bash scripts/setup.sh --perception`, then `bash scripts/run_perception_server.sh` |
-| `bev` | + a BEV segmentation tool (TransFuser v6, vision only): road users as 3D boxes and a bird's-eye map, plus a small perception library | `bash scripts/setup.sh --bev`, then `BEV=1 bash scripts/run_perception_server.sh` |
+| `depseg` | + metric depth (Depth Pro 2) and instance segmentation (SAM 3), as a service its scripts call | `bash scripts/setup.sh --perception`, then `bash scripts/start_perception.sh` |
+| `bev` | + a BEV segmentation tool (TransFuser v6, vision only): road users as 3D boxes and a bird's-eye map, plus a small perception library | `bash scripts/setup.sh --bev`, then `bash scripts/start_perception.sh` |
 | `gt` | the simulator's ground truth (privileged track: every actor, lane, light and sign), as a reference | none |
 
 Add `--benchmark fail2drive` for Fail2Drive (after `bash scripts/setup.sh --fail2drive`).

@@ -10,6 +10,13 @@
 # git, wget, ~40 GB of disk. Then: `reins doctor`.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+is_carla() { [ -x "$1/CarlaUE4.sh" ] && ls "$1"/PythonAPI/carla/dist/carla-0.9.15-*.whl >/dev/null 2>&1; }
+if [ -z "${CARLA_ROOT:-}" ] || ! is_carla "$CARLA_ROOT"; then
+    # Reuse an existing CARLA 0.9.15 rather than downloading another 20 GB.
+    for c in $(find "$HOME" /opt /workspace /data -maxdepth 4 -name CarlaUE4.sh 2>/dev/null); do
+        if is_carla "$(dirname "$c")"; then CARLA_ROOT="$(dirname "$c")"; echo "==> found CARLA 0.9.15 at $CARLA_ROOT"; break; fi
+    done
+fi
 export CARLA_ROOT="${CARLA_ROOT:-$HOME/carla}"
 command -v uv >/dev/null || { echo "ERROR: install uv first: curl -LsSf https://astral.sh/uv/install.sh | sh" >&2; exit 1; }
 
@@ -30,4 +37,4 @@ for arg in "$@"; do
         *) echo "unknown option $arg" >&2; exit 1 ;;
     esac
 done
-echo "==> done. Check the install with: $REPO_ROOT/.venv/bin/reins doctor"
+echo "==> done (CARLA_ROOT=$CARLA_ROOT: export it in the shells that run reins). Next: $REPO_ROOT/.venv/bin/reins doctor"

@@ -112,9 +112,25 @@ def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, m
         rc, _, final = run_agent(agent, agent.command(home, prompt, model, effort), env, work,
                                  session / "driver_transcript.jsonl", session / "driver_stderr.log",
                                  agent.stdin(prompt), set(mcp_server.TOOLS))
+        if not model:  # the CLI's default model: record the one it reports, if it does
+            meta["model"] = served_model(session / "driver_transcript.jsonl") or "cli-default"
+            meta_path.write_text(json.dumps(meta, indent=1))
         if final and "## Outcome" in final:
             (session / "debrief.md").write_text(final[final.find("## Outcome"):].strip() + "\n")
         return rc
+
+
+def served_model(transcript: Path):
+    try:
+        for line in transcript.open():
+            if '"model"' in line:
+                row = json.loads(line)
+                model = row.get("model") or (row.get("message") or {}).get("model")
+                if isinstance(model, str):
+                    return model
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def check_agent(agent: Agent, model: str, effort: str = "", keep: Path = None) -> Path:
