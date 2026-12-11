@@ -3,7 +3,7 @@
     python -m reins.code_runner SCRIPT.py [ARGS...]
 
 Why it exists: the driver is good at writing code, and most of what it gets wrong is metric
-(docs/JOURNAL.md 2026-09-18: it reads a distance off a camera and spends the whole of it). A script
+(it reads a distance off a camera and spends the whole of it). A script
 can do the arithmetic -- measure pixels, project through the camera model, threshold a depth map --
 and hand back a few numbers instead of an image the driver has to eyeball.
 

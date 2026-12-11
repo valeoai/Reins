@@ -84,7 +84,7 @@ require_justification: true
 # apply_plan without target_speed: waypoints are this many seconds apart, so spacing encodes speed.
 plan_interval_s: 0.5
 
-# Plan-tracking PID (reins/pid.py), ported from dynamo_nav123d/eval_carla/team_code with the
+# Plan-tracking PID (reins/pid.py), adapted from an internal CARLA driving codebase, with the
 # lateral gains its run configs converged on (turn 2.0/0.5/1.0 over a 15-sample window, aim_dist 7).
 # Their note on aim_dist: "was 12: shorter look-ahead -> track sharp turns instead of cutting them".
 pid:

@@ -14,7 +14,7 @@
 # Blocks until the route ends. Artifacts land in SESSION_DIR (default sessions/<stamp>_route<id>/):
 #   result.json (leaderboard scores), RouteScenario_<id>_rep0.log (CARLA recorder), commands.jsonl,
 #   decisions.jsonl/.txt, score_events.jsonl, trajectory.jsonl, evaluator.log, carla.log, frames/,
-#   camera_log/, config.yaml (snapshot), session.json (launch metadata). See docs/HANDOFF.md §5.
+#   camera_log/, config.yaml (snapshot), session.json (launch metadata).
 #
 # Env: BENCHMARK (bench2drive | fail2drive) selects the leaderboard, the CARLA build and where
 #        routes are resolved from. The two are different benchmarks with different route budgets

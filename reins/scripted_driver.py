@@ -10,7 +10,7 @@ the B5 arm's tool, read through the service at $CARLA_PROBE_PERCEPTION_ADDR. It 
 sensors-track driver may not: the percept replies and the frames they name.
 
 What it does on each look, in the order of the guide's five questions (§6a), with the numbers the
-drivers actually used (tools/mine_decisions.py on 1,000+ sessions; ops/DISTILLED_DRIVER.md):
+drivers actually used (mined from 1,000+ sessions):
 
   path   route points for where to go, the lane markings for exactly where (near points from the lane
          centre, far ones from the route); a lateral target that only moves on a real change
@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from reins.client import ProbeClient  # noqa: E402
 from reins.driver_lib import scene as scene_lib  # noqa: E402
 
-# ---- parameters (evidence: ops/DISTILLED_DRIVER.md) -------------------------------------------
+# ---- parameters -------------------------------------------
 DT = 0.05
 BODY_FRONT, BODY_BACK, BODY_HALF_W = 2.44, 2.45, 0.92
 CRUISE = 6.8            # camera-track open-road median 7.0 (IQR 6.8-8.0); 6.8 sits outside the gearbox band

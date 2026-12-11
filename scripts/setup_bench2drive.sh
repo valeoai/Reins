@@ -6,7 +6,7 @@
 # Result: third_party/Bench2Drive (patched) and routes/bench2drive220/route_<id>.xml.
 # Idempotent. Bench2Drive is fetched rather than vendored because its top-level license
 # (CC BY-NC-ND 4.0) does not allow redistributing modified copies. The patch only touches the
-# MIT-licensed leaderboard/ and scenario_runner/ trees; see docs/DESIGN.md for what it changes.
+# MIT-licensed leaderboard/ and scenario_runner/ trees; patches/ holds what it changes.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

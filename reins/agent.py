@@ -253,7 +253,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         # GNSS + compass pose estimate), the same fields `get_state` returns, so a driver's scripts can
         # relate one look to the next (ego motion between frames). Sensors-eligible: nothing privileged.
         self._ego_state_file = os.environ.get("EGO_STATE", "0") == "1"
-        # TRUTH_LOG=1 (training drives, ops/TRAIN_EVAL_SPEC.md): with every percept, write the ground
+        # TRUTH_LOG=1 (training drives): with every percept, write the ground
         # truth to <session>/truth/frame_<step>/ (truth.json: true ego pose, lane, lights, stop signs,
         # actors and parked cars in the TRUE ego frame, the dense route; plus exact depth and instance
         # arrays per camera unless TRUTH_DENSE=0), and every tick a line of truth/trajectory_true.jsonl.
@@ -293,7 +293,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         assert any(c["id"] == self._vla_cam for c in self._cameras), f"vla.camera {self._vla_cam!r} is not in cameras"
         self.pid = PIDController(cfg["pid"])
         # The route's tick budget, for `status.ticks_left` only. AGENT_MAX_TICKS is the analysis
-        # override the leaderboard itself reads (docs/DESIGN.md); PROBE_TICK_BUDGET is the stock
+        # override the leaderboard itself reads; PROBE_TICK_BUDGET is the stock
         # budget of the benchmark being run, which run_session.sh knows and the agent does not
         # (Bench2Drive caps hard at 4000, Fail2Drive has NO tick cap). Neither set -> no budget,
         # and `ticks_left` is null rather than a 4000 that does not exist.
@@ -387,7 +387,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if self._sensors_only:
             # Only what a SENSORS-track agent is given: the base class's downsampled GPS plan --
             # a point at most every `sample_factor` metres, which is the benchmark's own choice
-            # (Bench2Drive 50 m, Fail2Drive 200 m: see docs/DESIGN.md). The
+            # (Bench2Drive 50 m, Fail2Drive 200 m). The
             # town geo reference comes from its first point, which the leaderboard provides in both
             # GPS and world form; the route is then projected through the SAME conversion as the
             # ego's GNSS so both live in one frame.

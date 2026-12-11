@@ -4,7 +4,7 @@
 #
 #   bash scripts/setup_perception.sh [VENV_DIR]        (default .venv-perception)
 #
-# Needs uv, a CUDA 12.8-capable driver (an older one, e.g. vai's 550: TORCH_INDEX=
+# Needs uv, a CUDA 12.8-capable driver (an older one, e.g. 550: TORCH_INDEX=
 # https://download.pytorch.org/whl/cu126), and for SAM 3 a Hugging Face token with access to
 # facebook/sam3 (gated) in ~/.cache/huggingface/token. Depth Pro 2 weights download from Apple's CDN
 # on first use into the torch hub cache; they are licensed for research use only (LICENSE_MODEL).

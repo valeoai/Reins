@@ -28,7 +28,7 @@
   ``long_mode="lead"`` uses LEAD's memoryless expert-tuned regression map instead: no integral to
   wind up, so launches are crisp and a ~zero target is a hard stop.
 
-Ported from dynamo_nav123d/eval_carla/team_code/pid_controller.py, which carries the tuning these
+Adapted from an internal CARLA PID controller, which carries the tuning these
 gains come from. That file works in a [right, forward] frame; this one keeps the probe's
 client-facing [forward, left] frame throughout, so only the aim SCHEDULES are shared, not the
 trigonometry.
