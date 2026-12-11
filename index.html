@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reins: Agentic Autonomous Driving</title>
+<meta name="description" content="Frontier agents, used as they are, drive competitively on closed-loop driving benchmarks. Reins is the simple harness that lets them.">
+<meta property="og:title" content="Reins: Agentic Autonomous Driving">
+<meta property="og:description" content="Hand the reins to a frontier agent. It drives.">
+<meta property="og:image" content="assets/img/how_it_works.png">
+<link rel="icon" href="assets/img/reins_logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,500;0,8..60,700;1,8..60,400&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/css/site.css">
+</head>
+<body>
+
+<nav class="topnav">
+  <a class="brand" href="#top"><img src="assets/img/reins_logo.png" alt=""> Reins</a>
+  <div class="links">
+    <a href="#how">How it works</a>
+    <a href="#results">Results</a>
+    <a href="#watch">Watch it think</a>
+    <a href="#wall">The painted wall</a>
+    <a href="#blind">Driving blind</a>
+    <a href="#lessons">Lessons</a>
+    <a href="#start">Get started</a>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <img class="hero-logo" src="assets/img/reins_logo.png" alt="Reins logo: a sleigh driver holding the reins of a reindeer">
+  <h1><span class="sc">Reins</span>: Agentic Autonomous Driving</h1>
+  <p class="tagline">Hand the reins to a frontier agent. It drives.</p>
+  <p class="authors">valeo.ai</p>
+  <div class="buttons">
+    <a class="btn" data-paper-gated href="#" aria-disabled="true"><svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6z M14 2v6h6" fill="none" stroke="currentColor" stroke-width="2"/></svg><span>Paper</span><small class="soon">soon</small></a>
+    <a class="btn" href="https://github.com/valeoai/Reins"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.6 22.4c.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.9 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.5 11.5 0 0 0 12 .5z"/></svg><span>Code</span></a>
+    <a class="btn" href="#start"><svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8" fill="none" stroke="currentColor" stroke-width="2"/></svg><span>Try it</span></a>
+    <a class="btn" data-paper-gated href="#citation" aria-disabled="true"><svg viewBox="0 0 24 24"><path d="M7 7h4v4H8v3H5v-3zM15 7h4v4h-3v3h-3v-3z" fill="currentColor"/></svg><span>Cite</span></a>
+  </div>
+
+  <div class="hero-player" id="hero-player" aria-label="GPT-6.2 Sol meets a hippo on a Fail2Drive route"></div>
+  <p class="caption">GPT-6.2 Sol, never trained to drive, meets a hippo on a Fail2Drive route it has never seen.
+    These are the frames it looked at, and its own words at each decision.</p>
+</header>
+
+<section class="tldr">
+  <div class="stat"><b>94.5</b><span>driving score on Bench2Drive: state of the art among camera-only methods</span></div>
+  <div class="stat"><b>0</b><span>driving demonstrations, fine-tuning steps or reward models</span></div>
+  <div class="stat"><b>3</b><span>agent families, used as they are: Claude Code, Codex, Antigravity</span></div>
+  <div class="stat"><b>&minus;4%</b><span>driving score on unseen Fail2Drive scenarios, against &minus;9 to &minus;14% for driving models trained on CARLA</span></div>
+</section>
+
+<main>
+
+<section id="intro" class="prose">
+  <p class="lead">Frontier agents write software, run experiments and prove theorems. They are criticized for
+    one thing they cannot do: operate in the physical world. We asked a simple question.
+    <em>What happens if you hand one of them the wheel?</em></p>
+  <p><b>Reins</b> puts a general-purpose agent in the driver's seat of the CARLA simulator, on the
+    standard closed-loop benchmarks, with no driving data and no fine-tuning. The agent looks at the
+    cameras, writes its own code to measure the scene, and tells the car where to go and for how long.
+    There is no special sauce: one prompt, one operator guide and one tool server, the same for every
+    agent.</p>
+</section>
+
+<section id="how">
+  <h2>How it works</h2>
+  <figure class="wide"><img src="assets/img/how_it_works.png" alt="Overview of Reins: sensors, the driving agent and its tools, and the plan it commits to"></figure>
+  <div class="steps">
+    <div class="step"><span class="n">1</span><h3>Look</h3>
+      <p>The simulator pauses. The agent gets what any camera-only car gets: the cameras, speed, IMU,
+        GNSS and the route's waypoints. Nothing privileged.</p></div>
+    <div class="step"><span class="n">2</span><h3>Think, with the world on hold</h3>
+      <p>The agent zooms into images, calls perception tools, and writes Python in a sandbox to turn
+        pixels into distances. An operator guide explains the rules of the road and, crucially, how
+        the car executes a plan.</p></div>
+    <div class="step"><span class="n">3</span><h3>Act</h3>
+      <p>It commits to a short plan, waypoints and a speed, and chooses how long the car drives it.
+        A low-level controller executes it, then the world pauses again. 20 to 40 decisions per
+        route.</p></div>
+  </div>
+</section>
+
+<section id="results">
+  <h2>Frontier agents drive competitively</h2>
+  <p class="prose">Bench2Drive: 220 closed-loop routes, 44 interactive scenarios. Camera-only methods,
+    one attempt per route. None of the agents was ever trained to drive.</p>
+  <div class="chart" id="chart-b2d"></div>
+  <h3 class="sub">And they generalize</h3>
+  <p class="prose">Fail2Drive shifts every scenario out of distribution: animals, painted walls,
+    unusual obstacles. Driving models trained on CARLA lose 9 to 14% of their driving score. The agents
+    lose about 4%.</p>
+  <div class="chart" id="chart-f2d"></div>
+</section>
+
+<section id="watch">
+  <h2>Watch it think</h2>
+  <p class="prose">Every route is a sequence of decisions. Below are real drives from our runs: the
+    frames the agent looked at, the tools it called, the code it wrote and its stated reason, at every
+    decision. Scrub the timeline, or press play.</p>
+  <div class="tabs" id="watch-tabs"></div>
+  <div class="player" id="watch-player"></div>
+</section>
+
+<section id="wall">
+  <h2>The painted wall</h2>
+  <p class="prose">One Fail2Drive scenario puts a wall across the road, painted with a photo of the road
+    continuing behind it. The BEV segmentation tool reports a clear lane; the depth network sees a road
+    receding into the distance. Only an agent that <em>looks</em> can catch it, and the agents do not
+    always look.</p>
+  <div class="versus" id="wall-versus"></div>
+</section>
+
+<section id="blind">
+  <h2>Driving blind</h2>
+  <p class="prose">In our first Gemini runs, a harness bug meant Gemini 4 Neon could not open a single
+    camera image, and most of the operator guide was cut off. It never complained. It drove all 220
+    Bench2Drive routes anyway, at <b>87.8</b> driving score, by writing a script that turns the BEV
+    segmentation tool's output into a map made of characters, and reading that.</p>
+  <div class="blind" id="blind-viewer"></div>
+  <p class="caption">Left: the front camera at that decision, which Gemini never saw. Right: the output of
+    its own script, verbatim. With the images restored, Gemini reaches 94.5.</p>
+</section>
+
+<section id="lessons">
+  <h2>What we learned</h2>
+  <div class="lesson">
+    <div class="lesson-text">
+      <h3>An agent must know its body</h3>
+      <p>A frontier model knows the rules of the road, but not the car it is placed in. Strip the
+        explanations of how the controller executes a plan from the guide, and the driving score halves,
+        <em>even with a perfect view of the world</em>. Three lines on how far apart to place waypoints
+        recover most of the loss. Advice on how to reason about traffic adds little: the model already
+        knows it.</p>
+    </div>
+    <div class="chart" id="chart-guide"></div>
+  </div>
+  <div class="lesson">
+    <div class="lesson-text">
+      <h3>Reasoning is within reach. Perception is the open question.</h3>
+      <p>Given the simulator's ground truth, every frontier agent drives our development routes almost
+        perfectly. From the cameras, they lose 14 to 18 points. Perception tools close part of this gap
+        for some models but not others.</p>
+    </div>
+    <div class="chart" id="chart-ladder"></div>
+  </div>
+  <div class="lesson">
+    <div class="lesson-text">
+      <h3>Agents build the tools they lack</h3>
+      <p>With a code sandbox, agents write object finders, zooms, range estimates and traffic-light readers,
+        route after route. Writing code is what separates the models that can use Reins from those that
+        cannot: Opus 5.5 runs about one script per decision; smaller models rarely write one, and stay
+        below 45.</p>
+    </div>
+    <div class="code-sample" id="code-sample"></div>
+  </div>
+</section>
+
+<section id="cost">
+  <h2>The price of a drive</h2>
+  <p class="prose">Driving with a frontier agent today is slow and expensive: seconds of thinking for
+    every second of driving, millions of tokens per route. Most of it is avoidable: nearly all the tokens
+    re-read the past conversation, while a decision needs only the latest observation. Real-time driving
+    remains orders of magnitude away, and that is the next frontier.</p>
+  <div class="table-wrap"><table class="cost" id="cost-table"></table></div>
+  <p class="caption">dev10 routes with depth and segmentation tools. Time: median wall-clock time per
+    decision, tool calls included. Tokens: mean per route.</p>
+</section>
+
+<section id="start">
+  <h2>Get started</h2>
+  <p class="prose">Reins is one command away for any agent family. Tell your coding agent:</p>
+  <div class="prompt-box"><code>Set up https://github.com/valeoai/Reins</code>
+    <button class="copy" data-copy="Set up https://github.com/valeoai/Reins">Copy</button></div>
+  <p class="prose">It follows <a href="https://github.com/valeoai/Reins/blob/main/AGENTS.md">AGENTS.md</a>:
+    installs CARLA and the benchmark, checks everything without spending tokens, drives a route with
+    every agent you have logged in, and reports back. You need Linux, an NVIDIA GPU and about 40 GB of
+    disk. Adding a new agent family takes one small adapter.</p>
+</section>
+
+<section id="citation" data-paper-gated hidden>
+  <h2>Citation</h2>
+  <pre class="bib">@article{reins2026,
+  title  = {Reins: Agentic Autonomous Driving},
+  year   = {2026}
+}</pre>
+</section>
+
+</main>
+
+<footer>
+  <img src="assets/img/reins_logo.png" alt="">
+  <p><a href="https://valeoai.github.io/">valeo.ai</a> · <a href="https://github.com/valeoai/Reins">Code</a> · MIT License</p>
+</footer>
+
+<script>window.PAPER_AVAILABLE = false; window.PAPER_URL = "";</script>
+<script src="assets/js/site.js"></script>
+</body>
+</html>

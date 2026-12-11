@@ -1,0 +1,50 @@
+[
+ {
+  "id": "hippo",
+  "agent": "GPT-6.2 Sol",
+  "bench": "Fail2Drive",
+  "route": "RouteScenario_1079_rep0",
+  "ds": 97.0,
+  "status": "Completed"
+ },
+ {
+  "id": "wall_seen",
+  "agent": "Gemini 4 Neon",
+  "bench": "Fail2Drive",
+  "route": "RouteScenario_1097_rep0",
+  "ds": 99.0,
+  "status": "Completed"
+ },
+ {
+  "id": "wall_fooled",
+  "agent": "GPT-6.2 Sol",
+  "bench": "Fail2Drive",
+  "route": "RouteScenario_1098_rep0",
+  "ds": 30.4,
+  "status": "Failed - Agent got blocked"
+ },
+ {
+  "id": "ambulance",
+  "agent": "GPT-6.2 Sol",
+  "bench": "Bench2Drive",
+  "route": "RouteScenario_3373_rep0",
+  "ds": 100.0,
+  "status": "Completed"
+ },
+ {
+  "id": "left_turn",
+  "agent": "Gemini 4 Neon",
+  "bench": "Bench2Drive",
+  "route": "RouteScenario_28087_rep0",
+  "ds": 100.0,
+  "status": "Completed"
+ },
+ {
+  "id": "blind",
+  "agent": "Gemini 4 Neon (blind)",
+  "bench": "Fail2Drive",
+  "route": "RouteScenario_0_rep0",
+  "ds": 100.0,
+  "status": "Perfect"
+ }
+]
