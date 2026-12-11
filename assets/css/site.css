@@ -196,3 +196,13 @@ footer img { height: 40px; margin: 0 auto 8px; opacity: .8; }
   body { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
+
+.stage video.frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.views { margin-left: auto; display: flex; gap: 4px; background: var(--bg-2); border-radius: 999px; padding: 3px; }
+.controls .views button.view { width: auto; height: auto; border-radius: 999px; padding: 5px 11px; background: transparent; color: var(--ink-2); font: 600 12.5px var(--sans); }
+.controls .views button.view[aria-pressed="true"] { background: var(--card); color: var(--ink); box-shadow: var(--shadow); }
+.paused-flash { position: absolute; left: 50%; top: 46%; transform: translate(-50%, -50%); padding: 8px 16px; border-radius: 999px;
+  background: rgba(12, 22, 32, .78); color: #fff; font: 600 14px var(--sans); opacity: 0; pointer-events: none; white-space: nowrap; }
+.paused-flash.on { animation: flash 1.6s ease-out; }
+@keyframes flash { 0% { opacity: 0; } 12% { opacity: 1; } 70% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .paused-flash.on { animation: none; opacity: 0; } }

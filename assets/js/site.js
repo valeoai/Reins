@@ -60,13 +60,19 @@
     const inset = ex.inset ? h("div", { class: "inset" }, h("img", { alt: "" }), h("span", {}, "rear camera")) : null;
     const bL = h("span", { class: "badge l" }), bR = h("span", { class: "badge r" }, data.agent);
     const bC = h("span", { class: "badge cmd", style: "top:auto;bottom:10px;left:10px" });
-    const stage = h("div", { class: "stage" }, img, inset, bL, bR, bC);
+    const vid = data.video ? h("video", { class: "frame", muted: "", playsinline: "", preload: opts.autoplay ? "auto" : "metadata", loop: "" }) : null;
+    if (vid) vid.muted = true;
+    const pausedFlash = h("span", { class: "paused-flash", hidden: "" });
+    const stage = h("div", { class: "stage" }, img, vid, inset, bL, bR, bC, pausedFlash);
+    let view = vid ? (opts.view || "chase") : "frames";
+    const views = vid ? h("div", { class: "views" }, [["chase", "Chase camera"], ["front", "Driver's view"], ["frames", "What it saw"]].map(([v, t]) =>
+      h("button", { class: "view", "data-v": v, onclick: () => setView(v) }, t))) : null;
     const tl = h("div", { class: "timeline" });
     const playBtn = h("button", { "aria-label": "Play", onclick: () => (timer ? stop() : play()) });
     const prev = h("button", { class: "ghost", "aria-label": "Previous decision", onclick: () => { stop(); show(k - 1); } }, icon("prev"));
     const next = h("button", { class: "ghost", "aria-label": "Next decision", onclick: () => { stop(); show(k + 1); } }, icon("next"));
     const count = h("span");
-    const left = h("div", {}, stage, tl, h("div", { class: "controls" }, prev, playBtn, next, count));
+    const left = h("div", {}, stage, tl, h("div", { class: "controls" }, prev, playBtn, next, count, views));
 
     const meta = h("div", { class: "meta" });
     const qs = h("div", { class: "qs" });
@@ -97,13 +103,16 @@
     svg.addEventListener("click", (e) => {
       const r = svg.getBoundingClientRect(), t = ((e.clientX - r.left) / r.width * W - P) / (W - 2 * P) * tMax;
       let best = 0; D.forEach((d, i) => { if (d.t <= t) best = i; });
-      stop(); show(best);
+      if (vid && view !== "frames") { vid.currentTime = Math.max(0, t - 0.05); show(best, true); } else { stop(); show(best); }
     });
     tl.append(svg);
 
-    function show(i) {
+    function show(i, fromVideo) {
       k = (i + D.length) % D.length;
       const d = D[k];
+      if (view !== "frames" && vid && !fromVideo) vid.currentTime = Math.max(0, d.t - 0.05);
+      if (fromVideo && d.think_s) { pausedFlash.hidden = false; pausedFlash.textContent = `world paused ${d.think_s.toFixed(0)} s while it thought`;
+        pausedFlash.classList.remove("on"); void pausedFlash.offsetWidth; pausedFlash.classList.add("on"); }
       const src = d.imgs.CAM_FRONT;
       if (src && img.getAttribute("src") !== src) { img.style.opacity = 0.35; img.onload = () => (img.style.opacity = 1); img.src = src; }
       if (inset) { const b = d.imgs[ex.inset]; inset.hidden = !b; if (b) inset.querySelector("img").src = b; }
@@ -117,8 +126,8 @@
       why.textContent = w.text;
       cmd.textContent = `${d.cmd}(target_speed=${d.target ?? "-"}, ticks=${d.ticks ?? "-"})` + (d.speed_after != null ? `  →  ${d.speed_after.toFixed(1)} m/s after` : "");
       renderTools(d.tools);
-      cur.setAttribute("x1", X(d.t)); cur.setAttribute("x2", X(d.t));
-      count.textContent = `decision ${k + 1} of ${D.length}`;
+      if (view === "frames" || !vid) { cur.setAttribute("x1", X(d.t)); cur.setAttribute("x2", X(d.t)); }
+      count.textContent = `decision ${k + 1} of ${D.length}` + (d.think_s ? ` · thought ${d.think_s.toFixed(0)} s` : "");
     }
     function renderTools(tools) {
       chips.innerHTML = ""; box.hidden = true;
@@ -137,8 +146,31 @@
       const probes = tools.filter((t) => t.tool === "probe").map((t) => t.what);
       if (probes.length) chips.append(h("span", { class: "chip" }, probes.join(", ")));
     }
-    function play() { playBtn.innerHTML = ""; playBtn.append(icon("pause")); timer = setInterval(() => show(k + 1), opts.interval || 3200); }
-    function stop() { clearInterval(timer); timer = null; playBtn.innerHTML = ""; playBtn.append(icon("play")); }
+    function play() {
+      playBtn.innerHTML = ""; playBtn.append(icon("pause"));
+      if (view !== "frames" && vid) { timer = 1; vid.play().catch(() => {}); }
+      else timer = setInterval(() => show(k + 1), opts.interval || 3200);
+    }
+    function stop() { if (timer !== 1) clearInterval(timer); if (vid) vid.pause(); timer = null; playBtn.innerHTML = ""; playBtn.append(icon("play")); }
+    function setView(v) {
+      const was = !!timer; stop(); view = v;
+      views.querySelectorAll(".view").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === v));
+      if (v === "frames") { vid.hidden = true; img.hidden = false; show(k); }
+      else { vid.hidden = false; img.hidden = true; const t = vid.currentTime; vid.src = data.video[v]; vid.currentTime = Math.max(0, D[k].t - 0.05) || t; }
+      if (inset) inset.hidden = v !== "frames" || !D[k].imgs[ex.inset];
+      if (was) play();
+    }
+    if (vid) {
+      vid.addEventListener("timeupdate", () => {
+        if (view === "frames") return;
+        const t = vid.currentTime + 0.05;
+        cur.setAttribute("x1", X(t)); cur.setAttribute("x2", X(t));
+        let j = 0; D.forEach((d, i) => { if (d.t <= t + 0.02) j = i; });
+        if (j !== k) show(j, true);
+      });
+      vid.addEventListener("ended", () => show(0));
+      setView(view);
+    }
     playBtn.append(icon("play"));
     show(k);
     if (opts.autoplay && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
