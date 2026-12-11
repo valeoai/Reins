@@ -22,6 +22,9 @@
   const load = (name) => fetch(`assets/data/${name}.json`).then((r) => r.json());
 
   const EXAMPLES = {
+    horse: { title: "A horse steps into the road", sub: "Gemini 4 Neon · Fail2Drive, unseen route", find: /horse/i },
+    pigs: { title: "Three pigs at a green light", sub: "Gemini 4 Neon · Fail2Drive, unseen route", find: /pig/i },
+    ambulance_g: { title: "Yielding to an ambulance", sub: "Gemini 4 Neon · Bench2Drive", find: /ambulance/i, inset: "CAM_BACK" },
     hippo: { title: "A hippo on the road", sub: "GPT-6.2 Sol · Fail2Drive, unseen route", find: /hippo/i },
     ambulance: { title: "Yielding to an ambulance", sub: "GPT-6.2 Sol · Bench2Drive", find: /ambulance/i, inset: "CAM_BACK" },
     left_turn: { title: "Unprotected left at a stop sign", sub: "Gemini 4 Neon · Bench2Drive", find: /stop sign/i },
@@ -342,10 +345,10 @@
     navigator.clipboard.writeText(b.dataset.copy).then(() => { b.textContent = "Copied"; setTimeout(() => (b.textContent = "Copy"), 1500); });
   }));
 
-  load("hippo").then((d) => Player($("#hero-player"), d, { start: firstMatch(d, EXAMPLES.hippo.find, 2), autoplay: true, interval: 3400 }));
+  load("pigs").then((d) => Player($("#hero-player"), d, { start: firstMatch(d, EXAMPLES.pigs.find, 3), autoplay: true, interval: 3400 }));
 
   const tabsEl = $("#watch-tabs"), watchEl = $("#watch-player");
-  const order = ["ambulance", "left_turn", "hippo", "wall_seen", "wall_fooled"];
+  const order = ["horse", "ambulance_g", "left_turn", "wall_seen", "wall_fooled"];
   Promise.all(order.map(load)).then((datas) => {
     let current = null;
     const pick = (i) => {
