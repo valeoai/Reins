@@ -154,7 +154,6 @@ figure.wide { margin: 18px 0 26px; }
 .blind { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-top: 16px; background: var(--card);
   border: 1px solid var(--line); border-radius: 18px; padding: 16px; box-shadow: var(--shadow); }
 .blind .stage img { filter: grayscale(.25); }
-.blind .stage::after { content: "Gemini never saw this image"; position: absolute; left: 10px; bottom: 10px; padding: 4px 10px; border-radius: 999px; background: rgba(192,57,43,.9); color: #fff; font: 600 12px var(--sans); }
 .ascii { background: #0f1b26; color: #cfe3d6; border-radius: 12px; padding: 12px 14px; font: 11.5px/1.25 var(--mono); white-space: pre; overflow: auto; max-height: 440px; margin: 0; }
 .ascii .ego { color: #f0b54a; font-weight: 700; }
 .ascii .obj { color: #ff7a6b; font-weight: 700; }
@@ -206,3 +205,9 @@ footer img { height: 40px; margin: 0 auto 8px; opacity: .8; }
 .paused-flash.on { animation: flash 1.6s ease-out; }
 @keyframes flash { 0% { opacity: 0; } 12% { opacity: 1; } 70% { opacity: 1; } 100% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .paused-flash.on { animation: none; opacity: 0; } }
+
+.vbar { position: absolute; left: 0; right: 0; bottom: 0; height: 6px; background: rgba(255,255,255,.18); cursor: pointer; }
+.vbar i { display: block; height: 100%; width: 0; background: var(--gold); }
+.vcontrols { grid-column: 1 / -1; }
+.stage .unseen { bottom: 16px; }
+.blind > div { min-width: 0; }

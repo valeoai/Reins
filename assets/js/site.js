@@ -22,7 +22,7 @@
   const load = (name) => fetch(`assets/data/${name}.json`).then((r) => r.json());
 
   const EXAMPLES = {
-    horse: { title: "A horse steps into the road", sub: "Gemini 4 Neon · Fail2Drive, unseen route", find: /horse/i },
+    horse: { title: "A zebra steps off the curb", sub: "Gemini 4 Neon · Fail2Drive, unseen route", find: /horse/i },
     pigs: { title: "Three pigs at a green light", sub: "Gemini 4 Neon · Fail2Drive, unseen route", find: /pig/i },
     ambulance_g: { title: "Yielding to an ambulance", sub: "Gemini 4 Neon · Bench2Drive", find: /ambulance/i, inset: "CAM_BACK" },
     hippo: { title: "A hippo on the road", sub: "GPT-6.2 Sol · Fail2Drive, unseen route", find: /hippo/i },
@@ -187,29 +187,73 @@
     const e = s("svg", { viewBox: "0 0 24 24" }); e.append(s("path", { d: p, fill: "currentColor" })); return e;
   }
 
-  /* ---------------------------------------------------------------- painted wall */
-  function Versus(root, datas) {
-    root.innerHTML = "";
-    datas.forEach((data) => {
-      const ex = EXAMPLES[data.id], D = data.decisions;
-      let k = firstMatch(data, ex.find, 1);
-      const img = h("img", { class: "frame", alt: "" });
-      const t = h("span", { class: "badge l" });
-      const stage = h("div", { class: "stage" }, img, t, h("span", { class: "badge r" }, data.agent));
-      const why = h("blockquote", { class: "why" });
-      const range = h("input", { type: "range", min: 0, max: D.length - 1, value: k, "aria-label": "Decision" });
-      const ok = data.ds >= 90;
-      const card = h("div", { class: "vcard" }, stage, h("div", { class: "body" },
-        h("p", { class: "verdict " + (ok ? "ok" : "bad") }, ok ? `Spotted it: drove around, ${data.ds} DS` : `Fooled: stuck against the wall, ${data.ds} DS`),
-        range, why));
-      const show = (i) => { k = +i; const d = D[k]; img.src = d.imgs.CAM_FRONT; t.textContent = `t = ${d.t.toFixed(1)} s`; why.textContent = splitWhy(d.why).text; };
-      range.addEventListener("input", (e) => show(e.target.value));
-      show(k);
-      root.append(card);
+  /* ---------------------------------------------------------------- shared video sync */
+  // A video of the drive, re-rendered at real time; t_video + 0.05 = simulation time of the decision log.
+  function decisionAt(D, t) { let j = 0; D.forEach((d, i) => { if (d.t <= t + 0.02) j = i; }); return j; }
+  function VideoBox(data, view, onDecision, opts = {}) {
+    const D = data.decisions;
+    const vid = h("video", { class: "frame", muted: "", playsinline: "", preload: "metadata", loop: "", src: data.video[view] });
+    vid.muted = true;
+    const t = h("span", { class: "badge l" }), who = h("span", { class: "badge r" }, data.agent);
+    const flash = h("span", { class: "paused-flash", hidden: "" });
+    const bar = h("div", { class: "vbar" }, h("i"));
+    const stage = h("div", { class: "stage" }, vid, t, who, flash, bar);
+    let k = -1;
+    vid.addEventListener("timeupdate", () => {
+      const tt = vid.currentTime + 0.05;
+      t.textContent = `t = ${tt.toFixed(1)} s`;
+      bar.firstChild.style.width = `${(vid.currentTime / (vid.duration || 1)) * 100}%`;
+      const j = decisionAt(D, tt);
+      if (j !== k) {
+        k = j; onDecision(D[j], j);
+        if (D[j].think_s && !vid.paused) { flash.hidden = false; flash.textContent = `world paused ${D[j].think_s.toFixed(0)} s while it thought`;
+          flash.classList.remove("on"); void flash.offsetWidth; flash.classList.add("on"); }
+      }
     });
+    bar.addEventListener("click", (e) => { const r = bar.getBoundingClientRect(); vid.currentTime = (e.clientX - r.left) / r.width * (vid.duration || 0); });
+    if (opts.start) vid.addEventListener("loadedmetadata", () => { vid.currentTime = Math.max(0, opts.start); }, { once: true });
+    return { stage, vid };
+  }
+  function autoplayWhenVisible(root, vids) {
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    new IntersectionObserver((es) => es.forEach((e) => vids.forEach((v) => (e.isIntersecting ? v.play().catch(() => {}) : v.pause()))), { threshold: 0.35 }).observe(root);
+  }
+  function playToggle(vids) {
+    const b = h("button", { class: "ghost", "aria-label": "Play or pause" }, icon("pause"));
+    b.addEventListener("click", () => { const go = vids[0].paused; vids.forEach((v) => (go ? v.play() : v.pause())); });
+    vids[0].addEventListener("play", () => { b.innerHTML = ""; b.append(icon("pause")); });
+    vids[0].addEventListener("pause", () => { b.innerHTML = ""; b.append(icon("play")); });
+    return b;
   }
 
-  /* ---------------------------------------------------------------- blind Gemini */
+  /* ---------------------------------------------------------------- painted wall: two drives side by side */
+  function Versus(root, datas) {
+    root.innerHTML = "";
+    const vids = [];
+    datas.forEach((data) => {
+      const ex = EXAMPLES[data.id];
+      const ok = data.ds >= 90;
+      const why = h("blockquote", { class: "why" });
+      const q = h("div", { class: "qs" });
+      const card = h("div", { class: "vcard" });
+      if (data.video) {
+        const start = Math.max(0, data.decisions[firstMatch(data, ex.find, 2)].t - 1);
+        const { stage, vid } = VideoBox(data, "front", (d) => { why.textContent = splitWhy(d.why).text; }, { start });
+        vids.push(vid); card.append(stage);
+      } else {
+        const img = h("img", { class: "frame", alt: "" }); const k = firstMatch(data, ex.find, 0);
+        img.src = data.decisions[k].imgs.CAM_FRONT; why.textContent = splitWhy(data.decisions[k].why).text;
+        card.append(h("div", { class: "stage" }, img, h("span", { class: "badge r" }, data.agent)));
+      }
+      card.append(h("div", { class: "body" },
+        h("p", { class: "verdict " + (ok ? "ok" : "bad") }, ok ? `${data.agent} spots it and drives around: ${data.ds} DS` : `${data.agent} is fooled and stops against it: ${data.ds} DS`),
+        q, why));
+      root.append(card);
+    });
+    if (vids.length) { root.append(h("div", { class: "controls vcontrols" }, playToggle(vids), h("span", {}, "Driver's view, real time. Both play together."))); autoplayWhenVisible(root, vids); }
+  }
+
+  /* ---------------------------------------------------------------- blind Gemini: the drive and its character map */
   function Blind(root, data) {
     const D = data.decisions;
     let last = "";
@@ -218,27 +262,25 @@
       if (outs.length) last = outs[outs.length - 1];
       return last;
     });
-    const firstMap = maps.findIndex((m) => m);
-    let k = Math.max(firstMap, firstMatch(data, /park|obstacle|block/i));
-    const img = h("img", { class: "frame", alt: "" });
-    const t = h("span", { class: "badge l" });
-    const stage = h("div", { class: "stage" }, img, t);
     const pre = h("pre", { class: "ascii" });
     const why = h("blockquote", { class: "why" });
-    const range = h("input", { type: "range", min: Math.max(0, firstMap), max: D.length - 1, value: k, "aria-label": "Decision" });
-    const lbl = h("span", { style: "font-size:13px;color:var(--ink-3);white-space:nowrap" });
-    root.append(h("div", {}, stage, why), pre, h("div", { class: "nav" }, h("span", { style: "font-size:13px;color:var(--ink-3)" }, "decision"), range, lbl));
     const esc = (x) => x.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    function show(i) {
-      k = +i; const d = D[k];
-      img.src = d.imgs.CAM_FRONT; t.textContent = `t = ${d.t.toFixed(1)} s`;
+    const showMap = (d, k) => {
       why.textContent = splitWhy(d.why).text;
-      const m = (maps[k] || "").split("\n").filter((l) => !/^Duration:/.test(l)).join("\n");
+      const m = (maps[k] || "(no map yet: the first decisions read the guide)").split("\n").filter((l) => !/^Duration:/.test(l)).join("\n");
       pre.innerHTML = esc(m).replace(/@/g, '<span class="ego">@</span>').replace(/(?<=\|[^\n]*?)([OXV]+)/g, '<span class="obj">$1</span>');
-      lbl.textContent = `${k + 1} / ${D.length}`;
+    };
+    if (data.video) {
+      const { stage, vid } = VideoBox(data, "chase", showMap);
+      stage.append(h("span", { class: "unseen" }, "Gemini never saw any image of this drive"));
+      root.append(h("div", {}, stage, h("div", { class: "controls" }, playToggle([vid]), h("span", {}, "Chase camera, real time")), why), pre);
+      autoplayWhenVisible(root, [vid]);
+      showMap(D[0], 0);
+    } else {
+      const img = h("img", { class: "frame", alt: "" }); const k = Math.max(0, maps.findIndex((m) => m));
+      img.src = D[k].imgs.CAM_FRONT;
+      root.append(h("div", {}, h("div", { class: "stage" }, img), why), pre); showMap(D[k], k);
     }
-    range.addEventListener("input", (e) => show(e.target.value));
-    show(k);
   }
 
   /* ---------------------------------------------------------------- charts */
