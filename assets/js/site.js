@@ -321,7 +321,7 @@
       h("p", { class: "note" }, "Bench2Drive driving score, 220 routes. Camera-only methods; methods with LiDAR or privileged inputs reach 95 to 97."));
   }
   function slopeF2D(root, rows) {
-    const W = 1000, H = 330, xa = 300, xb = 700, y0 = 68, y1 = 94;
+    const W = 1000, H = 360, xa = 320, xb = 680, y0 = 58, y1 = 96;
     const Y = (v) => 20 + (y1 - v) / (y1 - y0) * (H - 50);
     const svg = s("svg", { viewBox: `0 0 ${W} ${H}` });
     [["In-distribution", xa], ["Unseen scenarios", xb]].forEach(([t, x]) => {
@@ -337,9 +337,9 @@
       svg.append(s("circle", { cx: xa, cy: Y(r.in), r: 4.5, fill: c })); svg.append(s("circle", { cx: xb, cy: Y(r.gen), r: 4.5, fill: c }));
       const yl = place(placedL, Y(r.in) + 4), yr = place(placedR, Y(r.gen) + 4);
       svg.append(s("text", { x: xa - 12, y: yl, "text-anchor": "end", "font-size": 12.5, "font-weight": r.kind === "reins" ? 700 : 400, fill: css("--ink") }, `${r.name}  ${r.in}`));
-      svg.append(s("text", { x: xb + 12, y: yr, "font-size": 12.5, "font-weight": r.kind === "reins" ? 700 : 400, fill: r.kind === "reins" ? css("--gold-2") : css("--ink-2") }, `${r.gen}  (${drop}%)`));
+      svg.append(s("text", { x: xb + 12, y: yr, "font-size": 12.5, "font-weight": r.kind === "reins" ? 700 : 400, fill: r.kind === "reins" ? css("--gold-2") : css("--ink-2") }, `${r.gen}  (${drop > 0 ? "+" : ""}${drop}%)`));
     });
-    root.append(svg, h("p", { class: "note" }, "Fail2Drive driving score on in-distribution routes and on their shifted, unseen versions; in brackets, the relative drop. Reins numbers are preliminary."));
+    root.append(svg, h("p", { class: "note" }, "Fail2Drive harmonic mean of driving score and success rate, on the in-distribution routes and on their shifted, unseen twins; in brackets, the relative change. Every learned driver drops; Gemini rises. The privileged rule-based expert PDM-Lite (96.3 to 94.6) is not shown."));
   }
   function barsGuide(root, g) {
     const W = 1000, rowH = 46, L = 300, H = g.rows.length * rowH + 30;

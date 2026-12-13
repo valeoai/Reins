@@ -50,7 +50,7 @@
   <div class="stat"><b>94.5</b><span>driving score on Bench2Drive: state of the art among camera-only methods</span></div>
   <div class="stat"><b>0</b><span>driving demonstrations, fine-tuning steps or reward models</span></div>
   <div class="stat"><b>3</b><span>agent families, used as they are: Claude Code, Codex, Antigravity</span></div>
-  <div class="stat"><b>&minus;4%</b><span>driving score on unseen Fail2Drive scenarios, against &minus;9 to &minus;14% for driving models trained on CARLA</span></div>
+  <div class="stat"><b>89.4</b><span>on Fail2Drive's unseen scenarios: a new state of the art, and the only method that improves on them</span></div>
 </section>
 
 <main>
@@ -89,10 +89,12 @@
   <p class="prose">Bench2Drive: 220 closed-loop routes, 44 interactive scenarios. Camera-only methods,
     one attempt per route. None of the agents was ever trained to drive.</p>
   <div class="chart" id="chart-b2d"></div>
-  <h3 class="sub">And they generalize</h3>
-  <p class="prose">Fail2Drive shifts every scenario out of distribution: animals, painted walls,
-    unusual obstacles. Driving models trained on CARLA lose 9 to 14% of their driving score. The agents
-    lose about 4%.</p>
+  <h3 class="sub">And Gemini gets better on what it has never seen</h3>
+  <p class="prose">Fail2Drive pairs every scenario with a shifted, unseen twin: animals instead of pedestrians,
+    painted walls, unusual obstacles. Every driving model trained on CARLA loses 15 to 23% of its score on the
+    twins, LiDAR methods included. Gemini with Reins <b>improves</b> by 1.4%, and sets a new state of the art at
+    89.4, ahead of every method that drives from sensors. Only PDM-Lite, a rule-based expert that reads the
+    simulator's ground truth, scores higher.</p>
   <div class="chart" id="chart-f2d"></div>
 </section>
 
@@ -142,8 +144,8 @@
     <div class="lesson-text">
       <h3>Reasoning is within reach. Perception is the open question.</h3>
       <p>Given the simulator's ground truth, every frontier agent drives our development routes almost
-        perfectly. From the cameras, they lose 14 to 18 points. Perception tools close part of this gap
-        for some models but not others.</p>
+        perfectly. From the cameras, they lose 8 to 18 points. Perception tools close part of this gap
+        for Gemini and Sol, but not for Opus.</p>
     </div>
     <div class="chart" id="chart-ladder"></div>
   </div>

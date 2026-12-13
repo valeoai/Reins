@@ -1,44 +1,216 @@
 {
-  "_source": "Paper tables (B2D_scores.tex, F2D_scores.tex, abl_guide.tex, ana_turns_compact.tex, figures/data/perception_ladder.csv). Update here when the paper changes.",
-  "b2d": [
-    {"name": "ORION", "ds": 77.74, "sr": 54.62, "kind": "vla"},
-    {"name": "AutoVLA", "ds": 78.84, "sr": 57.73, "kind": "vla"},
-    {"name": "SimLingo", "ds": 85.07, "sr": 67.27, "kind": "vla"},
-    {"name": "TakeVLA", "ds": 89.72, "sr": 73.73, "kind": "vla"},
-    {"name": "AnchorVLA", "ds": 89.92, "sr": 77.28, "kind": "vla"},
-    {"name": "BLUE", "ds": 90.58, "sr": 76.18, "kind": "vla"},
-    {"name": "FIVE-VLA", "ds": 90.95, "sr": 77.27, "kind": "vla"},
-    {"name": "LinkVLA", "ds": 91.01, "sr": 74.55, "kind": "vla"},
-    {"name": "TransFuser v6 (cameras)", "ds": 91.60, "sr": null, "kind": "e2e"},
-    {"name": "Reins + Claude Opus 5.5", "ds": 82.94, "sr": 56.36, "kind": "reins"},
-    {"name": "Reins + GPT-6.2 Sol", "ds": 87.10, "sr": 69.55, "kind": "reins"},
-    {"name": "Reins + Gemini 4 Neon", "ds": 94.52, "sr": 83.18, "kind": "reins"}
-  ],
-  "f2d": [
-    {"name": "SimLingo", "in": 82.6, "gen": 71.7, "kind": "vla"},
-    {"name": "BLUE", "in": 85.7, "gen": 73.9, "kind": "vla"},
-    {"name": "SteerVLA", "in": 86.3, "gen": 76.5, "kind": "vla"},
-    {"name": "MCL-VLA", "in": 86.4, "gen": 78.5, "kind": "vla"},
-    {"name": "TransFuser v6", "in": 90.2, "gen": 79.5, "kind": "e2e"},
-    {"name": "BridgeDrive", "in": 91.6, "gen": 81.9, "kind": "e2e"},
-    {"name": "Reins + GPT-6.2 Sol", "in": 79.5, "gen": 75.9, "kind": "reins"},
-    {"name": "Reins + Gemini 4 Neon", "in": 80.2, "gen": 76.7, "kind": "reins"}
-  ],
-  "guide": {
-    "rows": ["Harness only", "+ five questions", "+ control (waypoints)", "+ control (full)", "+ control + five questions", "Full guide"],
-    "cam": [59.3, 59.3, 79.0, 86.0, 74.0, 79.8],
-    "gt": [55.0, 53.3, 92.7, 95.3, 96.0, 99.7]
+ "_source": "Paper tables (B2D_scores.tex, F2D_scores.tex, abl_guide.tex, ana_turns_compact.tex, figures/data/perception_ladder.csv). Update here when the paper changes.",
+ "b2d": [
+  {
+   "name": "ORION",
+   "ds": 77.74,
+   "sr": 54.62,
+   "kind": "vla"
   },
-  "ladder": {
-    "steps": ["Cameras", "Depth + segm.", "BEV segm.", "Ground truth"],
-    "Sol": [79.8, 84.9, 92.6, 97.6],
-    "Opus 5.5": [85.8, 81.4, 82.5, 100.0]
+  {
+   "name": "AutoVLA",
+   "ds": 78.84,
+   "sr": 57.73,
+   "kind": "vla"
   },
-  "cost": [
-    {"name": "GPT-6.2 Sol", "ds": 84.9, "decisions": 24, "sec": 7, "tokens": 2.4},
-    {"name": "Gemini 4 Neon", "ds": 93.5, "decisions": 22, "sec": 47, "tokens": 7.5},
-    {"name": "Claude Opus 5.5", "ds": 81.4, "decisions": 40, "sec": 19, "tokens": 18.4},
-    {"name": "Claude Sonnet 5", "ds": 44.5, "decisions": 31, "sec": 15, "tokens": 11.2},
-    {"name": "Claude Haiku 5.5", "ds": 38.8, "decisions": 28, "sec": 9, "tokens": 9.0}
+  {
+   "name": "SimLingo",
+   "ds": 85.07,
+   "sr": 67.27,
+   "kind": "vla"
+  },
+  {
+   "name": "TakeVLA",
+   "ds": 89.72,
+   "sr": 73.73,
+   "kind": "vla"
+  },
+  {
+   "name": "AnchorVLA",
+   "ds": 89.92,
+   "sr": 77.28,
+   "kind": "vla"
+  },
+  {
+   "name": "BLUE",
+   "ds": 90.58,
+   "sr": 76.18,
+   "kind": "vla"
+  },
+  {
+   "name": "FIVE-VLA",
+   "ds": 90.95,
+   "sr": 77.27,
+   "kind": "vla"
+  },
+  {
+   "name": "LinkVLA",
+   "ds": 91.01,
+   "sr": 74.55,
+   "kind": "vla"
+  },
+  {
+   "name": "TransFuser v6 (cameras)",
+   "ds": 91.6,
+   "sr": null,
+   "kind": "e2e"
+  },
+  {
+   "name": "Reins + Claude Opus 5.5",
+   "ds": 82.94,
+   "sr": 56.36,
+   "kind": "reins"
+  },
+  {
+   "name": "Reins + GPT-6.2 Sol",
+   "ds": 87.1,
+   "sr": 69.55,
+   "kind": "reins"
+  },
+  {
+   "name": "Reins + Gemini 4 Neon",
+   "ds": 94.52,
+   "sr": 83.18,
+   "kind": "reins"
+  }
+ ],
+ "f2d": [
+  {
+   "name": "SimLingo",
+   "in": 80.9,
+   "gen": 62.2,
+   "kind": "vla"
+  },
+  {
+   "name": "BLUE",
+   "in": 84.8,
+   "gen": 65.6,
+   "kind": "vla"
+  },
+  {
+   "name": "SteerVLA",
+   "in": 83.6,
+   "gen": 68.1,
+   "kind": "vla"
+  },
+  {
+   "name": "MCL-VLA",
+   "in": 84.7,
+   "gen": 72.3,
+   "kind": "vla"
+  },
+  {
+   "name": "TransFuser v6 (LiDAR)",
+   "in": 91.7,
+   "gen": 74.8,
+   "kind": "e2e"
+  },
+  {
+   "name": "BridgeDrive (LiDAR)",
+   "in": 93.3,
+   "gen": 78.3,
+   "kind": "e2e"
+  },
+  {
+   "name": "Reins + GPT-6.2 Sol",
+   "in": 79.2,
+   "gen": 72.3,
+   "kind": "reins"
+  },
+  {
+   "name": "Reins + Gemini 4 Neon",
+   "in": 88.2,
+   "gen": 89.4,
+   "kind": "reins"
+  }
+ ],
+ "guide": {
+  "rows": [
+   "Harness only",
+   "+ five questions",
+   "+ control (waypoints)",
+   "+ control (full)",
+   "+ control + five questions",
+   "Full guide"
+  ],
+  "cam": [
+   59.3,
+   59.3,
+   79.0,
+   86.0,
+   74.0,
+   79.8
+  ],
+  "gt": [
+   55.0,
+   53.3,
+   92.7,
+   95.3,
+   96.0,
+   99.7
   ]
+ },
+ "ladder": {
+  "steps": [
+   "Cameras",
+   "Depth + segm.",
+   "BEV segm.",
+   "Ground truth"
+  ],
+  "Gemini 4 Neon": [
+   91.7,
+   96.4,
+   95.0,
+   100.0
+  ],
+  "GPT-6.2 Sol": [
+   79.8,
+   84.9,
+   92.6,
+   97.6
+  ],
+  "Claude Opus 5.5": [
+   85.8,
+   81.4,
+   82.5,
+   100.0
+  ]
+ },
+ "cost": [
+  {
+   "name": "GPT-6.2 Sol",
+   "ds": 84.9,
+   "decisions": 24,
+   "sec": 7,
+   "tokens": 2.4
+  },
+  {
+   "name": "Gemini 4 Neon",
+   "ds": 96.4,
+   "decisions": 20.5,
+   "sec": 41,
+   "tokens": 15.5
+  },
+  {
+   "name": "Claude Opus 5.5",
+   "ds": 81.4,
+   "decisions": 40,
+   "sec": 19,
+   "tokens": 18.4
+  },
+  {
+   "name": "Claude Sonnet 5",
+   "ds": 44.5,
+   "decisions": 31,
+   "sec": 15,
+   "tokens": 11.2
+  },
+  {
+   "name": "Claude Haiku 5.5",
+   "ds": 38.8,
+   "decisions": 28,
+   "sec": 9,
+   "tokens": 9.0
+  }
+ ]
 }
