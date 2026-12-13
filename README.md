@@ -32,6 +32,21 @@ go and for how long.
 Gemini 4 Neon with Reins sets a new state of the art among camera-only methods. None of these
 models was ever trained to drive.
 
+## And it gets better on what it has never seen
+
+| Fail2Drive, harmonic mean | In distribution | Unseen scenarios | Change |
+|---|---:|---:|---:|
+| **Reins + Gemini 4 Neon** | 88.2 | **89.4** | **+1.4%** |
+| BridgeDrive (LiDAR) | 93.3 | 78.3 | −16.0% |
+| TransFuser v6 (LiDAR) | 91.7 | 74.8 | −18.4% |
+| Reins + GPT-6.2 Sol | 79.2 | 72.3 | −8.8% |
+| MCL-VLA (best VLA) | 84.7 | 72.3 | −14.6% |
+
+Fail2Drive pairs every scenario with a shifted, unseen twin. Every driving model trained on CARLA
+loses ground on the twins. Gemini with Reins improves, and sets a new state of the art ahead of
+every method that drives from sensors, LiDAR included. Only PDM-Lite, a rule-based expert that
+reads the simulator's ground truth, scores higher.
+
 ## How it works
 
 <p align="center"><img src="assets/how_it_works.png" alt="Overview of Reins: sensors, the driving agent and its tools, and the plan it commits to" width="100%"></p>
