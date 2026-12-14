@@ -52,8 +52,8 @@ Gemini 4 Neon with Reins sets a new state of the art among camera-only methods.
 
 Fail2Drive pairs every scenario with a shifted, long-tail twin. Every driving model trained on CARLA
 loses ground on the twins. Gemini with Reins improves, and sets a new state of the art ahead of every
-method that drives from sensors, LiDAR included. Opus and Sol lose less than half as much as the
-strongest VLAs. Only PDM-Lite, a rule-based expert that reads the simulator's ground truth, scores higher.
+method that drives from sensors, LiDAR included. Opus and Sol lose 4.2% and 8.8%,
+against about 15% for the best VLA. Only PDM-Lite, a rule-based expert that reads the simulator's ground truth, scores higher.
 
 ## How it works
 
