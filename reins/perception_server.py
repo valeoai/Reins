@@ -16,8 +16,8 @@ Models (both via transformers, loaded once):
            on Cityscapes -- a fixed label set (car, truck, bus, person, rider, bicycle, motorcycle,
            ...), and `prompts` only filters it. /health says which one is live.
 
-Runs in its OWN interpreter (torch + recent transformers): the daemon's venv must not grow torch,
-and the vla venv is Python 3.8. HTTP + JSON, bodies carry base64 .npy, so the client stays stdlib
+Runs in its OWN interpreter (torch + recent transformers): the daemon's venv must not grow torch.
+HTTP + JSON, bodies carry base64 .npy, so the client stays stdlib
 + numpy inside the code tool's confinement. It never reads a path: the client sends image bytes.
 
 POST /depth    {"image_b64"}                -> {"ok", "depth_npy_b64", "shape", "ms"}
