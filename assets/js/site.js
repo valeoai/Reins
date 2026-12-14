@@ -314,7 +314,7 @@
       svg.append(s("rect", { x: X(x0), y: y + 3, width: X(r.ds) - X(x0), height: rowH - 10, rx: 5, fill: col[r.kind] }));
       svg.append(s("text", { x: X(r.ds) + 8, y: y + 18, "font-size": 13.5, "font-weight": 700, fill: css("--ink") }, r.ds.toFixed(2)));
     });
-    root.append(legend([[col.reins, "Reins + frontier agent (ours, zero driving data)"], [col.e2e, "End-to-end driving model"], [col.vla, "Driving VLA (trained on CARLA)"]]), svg,
+    root.append(legend([[col.reins, "Reins + frontier agent (ours)"], [col.e2e, "End-to-end driving model"], [col.vla, "Driving VLA (trained on CARLA)"]]), svg,
       h("p", { class: "note" }, "Bench2Drive driving score, 220 routes. Camera-only methods."));
   }
   function scatterB2DF2D(root, pts) {
@@ -339,7 +339,7 @@
       svg.append(s("text", { x: cx + p.dx, y: cy + p.dy, "text-anchor": p.anchor, "font-size": big ? 16 : 14, "font-weight": big ? 700 : 500,
         fill: big ? css("--gold-2") : css("--ink-2") }, p.name));
     });
-    root.append(legend([[col.reins, "Reins + frontier agent (no driving data)"], [col.lidar, "end-to-end driver with LiDAR (hollow)"], [col.vla, "driving VLA, cameras"]]), svg,
+    root.append(legend([[col.reins, "Reins + frontier agent (ours)"], [col.lidar, "end-to-end driver with LiDAR (hollow)"], [col.vla, "driving VLA, cameras"]]), svg,
       h("p", { class: "note" }, "Methods reported on both benchmarks. Up and right is better: up means the method keeps its skill on Fail2Drive's unseen twins of each scenario. The privileged rule-based expert PDM-Lite, which reads the simulator's ground truth, is not shown."));
   }
   function barsGuide(root, g) {

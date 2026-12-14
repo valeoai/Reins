@@ -52,7 +52,7 @@
     one thing they cannot do: operate in the physical world. We asked a simple question:
     <em>what happens if you hand one of them the wheel?</em></p>
   <p><b>Reins</b> puts a general-purpose agent in the driver's seat of the CARLA simulator, on the
-    standard closed-loop benchmarks, with no driving data and no fine-tuning. The agent looks at the
+    standard closed-loop benchmarks, used as it is, without fine-tuning. The agent looks at the
     cameras, writes its own code to estimate where the road, the other cars and the obstacles are, and tells the car where to go and for how long.
     There is no special sauce: one prompt, one operator guide and one tool server, the same for every
     agent.</p>
@@ -84,8 +84,7 @@
 
 <section id="results">
   <h2>Frontier agents drive competitively</h2>
-  <p class="prose">Bench2Drive: 220 closed-loop routes, 44 interactive scenarios. Camera-only methods.
-    None of the agents was ever trained to drive.</p>
+  <p class="prose">Bench2Drive: 220 closed-loop routes, 44 interactive scenarios. Camera-only methods.</p>
   <div class="chart" id="chart-b2d"></div>
   <h3 class="sub">And Gemini does not degrade on long-tail driving</h3>
   <p class="prose">Fail2Drive pairs every scenario with a shifted, long-tail twin: animals instead of pedestrians,
