@@ -56,6 +56,12 @@
    "kind": "e2e"
   },
   {
+   "name": "MCL-VLA",
+   "ds": 92.59,
+   "sr": 80.76,
+   "kind": "vla"
+  },
+  {
    "name": "Reins + Claude Opus 5.5",
    "ds": 82.94,
    "sr": 56.36,
@@ -248,12 +254,30 @@
    "anchor": "start"
   },
   {
+   "name": "FIVE-VLA",
+   "b2d": 90.95,
+   "f2d": 71.9,
+   "kind": "vla",
+   "dx": 0,
+   "dy": 25,
+   "anchor": "middle"
+  },
+  {
+   "name": "MCL-VLA",
+   "b2d": 92.59,
+   "f2d": 72.3,
+   "kind": "vla",
+   "dx": 10,
+   "dy": 22,
+   "anchor": "start"
+  },
+  {
    "name": "TransFuser v6 (LiDAR)",
    "b2d": 95.2,
    "f2d": 74.8,
    "kind": "lidar",
    "dx": -10,
-   "dy": 16,
+   "dy": -10,
    "anchor": "end"
   },
   {
@@ -279,9 +303,9 @@
    "b2d": 87.1,
    "f2d": 72.3,
    "kind": "reins",
-   "dx": 14,
-   "dy": 24,
-   "anchor": "start"
+   "dx": -10,
+   "dy": 28,
+   "anchor": "end"
   },
   {
    "name": "Reins + Gemini 4 Neon",
