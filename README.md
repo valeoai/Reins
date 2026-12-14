@@ -13,7 +13,7 @@
 Frontier agents write software and prove theorems. Can they drive a car?
 
 **Reins** puts Claude Code, Codex or Antigravity, used as they are, in the driver's seat of
-CARLA, on the standard closed-loop benchmarks. There is no driving data and no fine-tuning. The
+CARLA, on the standard closed-loop benchmarks, without fine-tuning. The
 agent sees the cameras, writes its own code to measure the scene, and tells the car where to
 go and for how long.
 
@@ -29,8 +29,7 @@ go and for how long.
 | Reins + Claude Opus 5.5 | 82.94 | 56.36 |
 | TransFuser v6, camera only (best dedicated driver) | 91.60 | – |
 
-Gemini 4 Neon with Reins sets a new state of the art among camera-only methods. None of these
-models was ever trained to drive.
+Gemini 4 Neon with Reins sets a new state of the art among camera-only methods.
 
 ## And it gets better on what it has never seen
 
