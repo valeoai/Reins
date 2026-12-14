@@ -154,8 +154,8 @@
             h("span", {}, `ran ${l.label}`), h("b", {}, (l.uses || []).join(" · "))));
         } else {
           strip.append(h("button", { class: `look ${l.kind}`, title: `${l.label} (${l.file})`, onclick: () => {
-            lbImg.src = l.src; lbCap.textContent = `${l.label}: ${KIND[l.kind] || ""}` + (l.kind === "tool" && !l.opened ? ", which the agent read as text, not as this picture" : ""); lightbox.hidden = false; stop(); } },
-            h("img", { src: l.src, alt: l.label, loading: "lazy" }), h("span", {}, l.label + (l.kind === "tool" ? (l.opened ? " (opened)" : " (read as text)") : ""))));
+            lbImg.src = l.src; lbCap.textContent = `${l.label}: ${KIND[l.kind] || ""}` + (l.kind === "tool" && !l.opened ? ". The agent did not open this picture: its script printed what the tool returned as text, and it read that" : ""); lightbox.hidden = false; stop(); } },
+            h("img", { src: l.src, alt: l.label, loading: "lazy" }), h("span", {}, l.label + (l.kind === "tool" ? (l.opened ? " (opened as a picture)" : " (read as text, not opened)") : ""))));
         }
       });
       chips.append(strip,
