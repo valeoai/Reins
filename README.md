@@ -3,6 +3,13 @@
 <h1 align="center">Reins: Agentic Autonomous Driving</h1>
 
 <p align="center">
+  Ellington Kirby<sup>1*</sup> · Elias Ramzi<sup>1*</sup> · Éloi Zablocki<sup>1</sup> · Monika Wysoczańska<sup>1</sup><br>
+  Amaia Cardiel<sup>1,2</sup> · Andrei Bursuc<sup>1</sup> · Alexandre Boulch<sup>1</sup><br>
+  <sup>1</sup>valeo.ai, Paris, France · <sup>2</sup>APTIKAL, LIG, Université Grenoble Alpes, France<br>
+  <sup>*</sup>Equal contribution
+</p>
+
+<p align="center">
   <b>Hand the reins to a frontier agent. It drives.</b><br>
   <a href="#">Paper</a> ·
   <a href="AGENTS.md">Set up (for your coding agent)</a> ·
@@ -92,6 +99,8 @@ You need Linux, an NVIDIA GPU and ~40 GB of disk.
 ```bibtex
 @article{reins2026,
   title  = {Reins: Agentic Autonomous Driving},
+  author = {Kirby, Ellington and Ramzi, Elias and Zablocki, {\'E}loi and Wysocza{\'n}ska, Monika and
+            Cardiel, Amaia and Bursuc, Andrei and Boulch, Alexandre},
   year   = {2026},
   note   = {to appear}
 }
