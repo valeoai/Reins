@@ -35,6 +35,8 @@
 .hero-logo, .brand img, footer img { filter: var(--logo-filter); }
 figure.wide img { border-radius: var(--radius); background: #fbf8f2; padding: 8px; }
 * { box-sizing: border-box; }
+/* The hidden attribute must win over any display rule below (lightbox, frames, inset, citation). */
+[hidden] { display: none !important; }
 html { scroll-behavior: smooth; scroll-padding-top: 64px; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
 a { color: var(--navy); }
