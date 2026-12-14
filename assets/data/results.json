@@ -112,6 +112,12 @@
    "kind": "e2e"
   },
   {
+   "name": "Reins + Claude Opus 5.5",
+   "in": 76.5,
+   "gen": 73.3,
+   "kind": "reins"
+  },
+  {
    "name": "Reins + GPT-6.2 Sol",
    "in": 79.2,
    "gen": 72.3,
@@ -260,13 +266,22 @@
    "anchor": "end"
   },
   {
+   "name": "Reins + Claude Opus 5.5",
+   "b2d": 82.94,
+   "f2d": 73.3,
+   "kind": "reins",
+   "dx": -14,
+   "dy": 5,
+   "anchor": "end"
+  },
+  {
    "name": "Reins + GPT-6.2 Sol",
    "b2d": 87.1,
    "f2d": 72.3,
    "kind": "reins",
-   "dx": -12,
-   "dy": 4,
-   "anchor": "end"
+   "dx": 14,
+   "dy": 24,
+   "anchor": "start"
   },
   {
    "name": "Reins + Gemini 4 Neon",
