@@ -22,10 +22,10 @@
   const load = (name) => fetch(`assets/data/${name}.json`).then((r) => r.json());
 
   const EXAMPLES = {
-    horse: { title: "A zebra steps off the curb", sub: "Gemini 4 Neon · Fail2Drive, unseen route", find: /horse/i },
-    pigs: { title: "Three pigs at a green light", sub: "Gemini 4 Neon · Fail2Drive, unseen route", find: /pig/i },
+    horse: { title: "A zebra steps off the curb", sub: "Gemini 4 Neon · Fail2Drive, generalization route", find: /horse/i },
+    pigs: { title: "Three pigs at a green light", sub: "Gemini 4 Neon · Fail2Drive, generalization route", find: /pig/i },
     ambulance_g: { title: "Yielding to an ambulance", sub: "Gemini 4 Neon · Bench2Drive", find: /ambulance/i, inset: "CAM_BACK" },
-    hippo: { title: "A hippo on the road", sub: "GPT-6.2 Sol · Fail2Drive, unseen route", find: /hippo/i },
+    hippo: { title: "A hippo on the road", sub: "GPT-6.2 Sol · Fail2Drive, generalization route", find: /hippo/i },
     ambulance: { title: "Yielding to an ambulance", sub: "GPT-6.2 Sol · Bench2Drive", find: /ambulance/i, inset: "CAM_BACK" },
     left_turn: { title: "Unprotected left at a stop sign", sub: "Gemini 4 Neon · Bench2Drive", find: /stop sign/i },
     wall_seen: { title: "Spotting the painted wall", sub: "Gemini 4 Neon · Fail2Drive", find: /illusion|painted|wall/i },
@@ -330,7 +330,7 @@
       svg.append(s("text", { x: L - 12, y: Y(v) + 5, "text-anchor": "end", "font-size": 14, fill: css("--ink-3") }, v));
     }
     svg.append(s("text", { x: (L + W - R) / 2, y: H - 18, "text-anchor": "middle", "font-size": 15, "font-weight": 600, fill: css("--ink-2") }, "Bench2Drive driving score →"));
-    const yl = s("text", { x: 22, y: (T + H - B) / 2, "text-anchor": "middle", "font-size": 15, "font-weight": 600, fill: css("--ink-2"), transform: `rotate(-90 22 ${(T + H - B) / 2})` }, "Fail2Drive, unseen scenarios (HM) →");
+    const yl = s("text", { x: 22, y: (T + H - B) / 2, "text-anchor": "middle", "font-size": 15, "font-weight": 600, fill: css("--ink-2"), transform: `rotate(-90 22 ${(T + H - B) / 2})` }, "Fail2Drive generalization (HM) →");
     svg.append(yl);
     const col = { reins: css("--gold"), vla: "#9aa7b3", lidar: css("--navy") };
     pts.forEach((p) => {
@@ -340,7 +340,7 @@
         fill: big ? css("--gold-2") : css("--ink-2") }, p.name));
     });
     root.append(legend([[col.reins, "Reins + frontier agent (ours)"], [col.lidar, "end-to-end driver with LiDAR (hollow)"], [col.vla, "driving VLA, cameras"]]), svg,
-      h("p", { class: "note" }, "Methods reported on both benchmarks. Up and right is better: up means the method keeps its skill on Fail2Drive's unseen twins of each scenario. The privileged rule-based expert PDM-Lite, which reads the simulator's ground truth, is not shown."));
+      h("p", { class: "note" }, "Methods reported on both benchmarks. Up and right is better: up means the method keeps its skill on Fail2Drive's generalization routes. The privileged rule-based expert PDM-Lite, which reads the simulator's ground truth, is not shown."));
   }
   function barsGuide(root, g) {
     const W = 1000, rowH = 46, L = 300, H = g.rows.length * rowH + 30;
