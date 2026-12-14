@@ -118,8 +118,6 @@
       k = (i + D.length) % D.length;
       const d = D[k];
       if (view !== "frames" && vid && !fromVideo) vid.currentTime = Math.max(0, d.t - 0.05);
-      if (fromVideo && d.think_s) { pausedFlash.hidden = false; pausedFlash.textContent = `world paused ${d.think_s.toFixed(0)} s while it thought`;
-        pausedFlash.classList.remove("on"); void pausedFlash.offsetWidth; pausedFlash.classList.add("on"); }
       const src = d.imgs.CAM_FRONT;
       if (src && img.getAttribute("src") !== src) { img.style.opacity = 0.35; img.onload = () => (img.style.opacity = 1); img.src = src; }
       if (inset) { const b = d.imgs[ex.inset]; inset.hidden = !b; if (b) inset.querySelector("img").src = b; }
@@ -221,8 +219,6 @@
       const j = decisionAt(D, tt);
       if (j !== k) {
         k = j; onDecision(D[j], j);
-        if (D[j].think_s && !vid.paused) { flash.hidden = false; flash.textContent = `world paused ${D[j].think_s.toFixed(0)} s while it thought`;
-          flash.classList.remove("on"); void flash.offsetWidth; flash.classList.add("on"); }
       }
     });
     bar.addEventListener("click", (e) => { const r = bar.getBoundingClientRect(); vid.currentTime = (e.clientX - r.left) / r.width * (vid.duration || 0); });
@@ -319,7 +315,7 @@
       svg.append(s("text", { x: X(r.ds) + 8, y: y + 18, "font-size": 13.5, "font-weight": 700, fill: css("--ink") }, r.ds.toFixed(2)));
     });
     root.append(legend([[col.reins, "Reins + frontier agent (ours, zero driving data)"], [col.e2e, "End-to-end driving model"], [col.vla, "Driving VLA (trained on CARLA)"]]), svg,
-      h("p", { class: "note" }, "Bench2Drive driving score, 220 routes. Camera-only methods; methods with LiDAR or privileged inputs reach 95 to 97."));
+      h("p", { class: "note" }, "Bench2Drive driving score, 220 routes. Camera-only methods."));
   }
   function scatterB2DF2D(root, pts) {
     const W = 1000, H = 520, L = 80, R = 40, T = 30, B = 70, x0 = 76, x1 = 98, y0 = 45, y1 = 93;

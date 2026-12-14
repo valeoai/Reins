@@ -15,7 +15,6 @@
 <link rel="stylesheet" href="assets/css/site.css">
 </head>
 <body>
-
 <nav class="topnav">
   <a class="brand" href="#top"><img src="assets/img/reins_logo.png" alt=""> Reins</a>
   <div class="links">
@@ -41,59 +40,57 @@
     <a class="btn" data-paper-gated href="#citation" aria-disabled="true"><svg viewBox="0 0 24 24"><path d="M7 7h4v4H8v3H5v-3zM15 7h4v4h-3v3h-3v-3z" fill="currentColor"/></svg><span>Cite</span></a>
   </div>
 
+  <p class="caption">A real drive with Reins: the camera view the agent saw, and what it decided at each step.</p>
   <div class="hero-player" id="hero-player" aria-label="Gemini 4 Neon spots a wall painted to look like the road ahead"></div>
   <p class="caption">A wall across the road, painted with a photo of the road continuing behind it, on a Fail2Drive route
     Gemini 4 Neon has never seen. Its perception tools read it as open road. Gemini spots it in the camera from 65 m away, slows, and
     stops safely in front of it. These are the frames it looked at, and its own words at each decision.</p>
 </header>
 
-<section class="tldr">
-  <div class="stat"><b>94.5</b><span>driving score on Bench2Drive: state of the art among camera-only methods</span></div>
-  <div class="stat"><b>0</b><span>driving demonstrations, fine-tuning steps or reward models</span></div>
-  <div class="stat"><b>3</b><span>agent families, used as they are: Claude Code, Codex, Antigravity</span></div>
-  <div class="stat"><b>89.4</b><span>on Fail2Drive's unseen scenarios: a new state of the art, and the only method that improves on them</span></div>
-</section>
-
-<main>
-
 <section id="intro" class="prose">
   <p class="lead">Frontier agents write software, run experiments and prove theorems. They are criticized for
-    one thing they cannot do: operate in the physical world. We asked a simple question.
-    <em>What happens if you hand one of them the wheel?</em></p>
+    one thing they cannot do: operate in the physical world. We asked a simple question:
+    <em>what happens if you hand one of them the wheel?</em></p>
   <p><b>Reins</b> puts a general-purpose agent in the driver's seat of the CARLA simulator, on the
     standard closed-loop benchmarks, with no driving data and no fine-tuning. The agent looks at the
-    cameras, writes its own code to measure the scene, and tells the car where to go and for how long.
+    cameras, writes its own code to estimate where the road, the other cars and the obstacles are, and tells the car where to go and for how long.
     There is no special sauce: one prompt, one operator guide and one tool server, the same for every
     agent.</p>
 </section>
 
+<section class="tldr">
+  <div class="stat"><b>94.5</b><span>driving score on Bench2Drive: state of the art among camera-only methods</span></div>
+  <div class="stat"><b>89.4</b><span>on Fail2Drive's long-tail scenarios: a new state of the art, with no drop from the standard ones</span></div>
+</section>
+
+<main>
+
 <section id="how">
   <h2>How it works</h2>
-  <figure class="wide"><img src="assets/img/how_it_works.png" alt="Overview of Reins: sensors, the driving agent and its tools, and the plan it commits to"></figure>
   <div class="steps">
     <div class="step"><span class="n">1</span><h3>Look</h3>
-      <p>The simulator pauses. The agent gets what any camera-only car gets: the cameras, speed, IMU,
+      <p>The agent gets what any camera-only car gets: the cameras, speed, IMU,
         GNSS and the route's waypoints. Nothing privileged.</p></div>
-    <div class="step"><span class="n">2</span><h3>Think, with the world on hold</h3>
-      <p>The agent zooms into images, calls perception tools, and writes Python in a sandbox to turn
-        pixels into distances. An operator guide explains the rules of the road and, crucially, how
-        the car executes a plan.</p></div>
+    <div class="step"><span class="n">2</span><h3>Think</h3>
+      <p>The agent calls perception tools and writes Python in a sandbox to turn pixels into
+        distances, zooming into images when it needs a closer look. An operator guide explains the rules
+        of the road and, crucially, how the car follows a trajectory.</p></div>
     <div class="step"><span class="n">3</span><h3>Act</h3>
-      <p>It commits to a short plan, waypoints and a speed, and chooses how long the car drives it.
-        A low-level controller executes it, then the world pauses again. 20 to 40 decisions per
-        route.</p></div>
+      <p>It commits to a short trajectory and chooses how long the car follows it before deciding
+        again. 20 to 40 decisions per route.</p></div>
   </div>
+  <figure class="wide"><img src="assets/img/how_it_works.png" alt="Overview of Reins: sensors, the driving agent and its tools, and the trajectory it commits to"></figure>
 </section>
 
 <section id="results">
   <h2>Frontier agents drive competitively</h2>
-  <p class="prose">Bench2Drive: 220 closed-loop routes, 44 interactive scenarios. Camera-only methods,
-    one attempt per route. None of the agents was ever trained to drive.</p>
+  <p class="prose">Bench2Drive: 220 closed-loop routes, 44 interactive scenarios. Camera-only methods.
+    None of the agents was ever trained to drive.</p>
   <div class="chart" id="chart-b2d"></div>
-  <h3 class="sub">And Gemini gets better on what it has never seen</h3>
-  <p class="prose">Fail2Drive pairs every scenario with a shifted, unseen twin: animals instead of pedestrians,
+  <h3 class="sub">And Gemini does not degrade on long-tail driving</h3>
+  <p class="prose">Fail2Drive pairs every scenario with a shifted, long-tail twin: animals instead of pedestrians,
     painted walls, unusual obstacles. Every driving model trained on CARLA loses 15 to 23% of its score on the
-    twins, LiDAR methods included. Gemini with Reins <b>improves</b> by 1.4%, and sets a new state of the art at
+    twins, LiDAR methods included. Gemini with Reins <b>does not degrade</b> (+1.4%, within noise), and sets a new state of the art at
     89.4, ahead of every method that drives from sensors. Only PDM-Lite, a rule-based expert that reads the
     simulator's ground truth, scores higher.</p>
   <div class="chart" id="chart-f2d"></div>
