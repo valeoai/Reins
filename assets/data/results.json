@@ -212,5 +212,70 @@
    "sec": 9,
    "tokens": 9.0
   }
+ ],
+ "scatter": [
+  {
+   "name": "ORION",
+   "b2d": 77.74,
+   "f2d": 48.5,
+   "kind": "vla",
+   "dx": 8,
+   "dy": 4,
+   "anchor": "start"
+  },
+  {
+   "name": "SimLingo",
+   "b2d": 85.07,
+   "f2d": 62.2,
+   "kind": "vla",
+   "dx": 8,
+   "dy": 4,
+   "anchor": "start"
+  },
+  {
+   "name": "BLUE",
+   "b2d": 90.58,
+   "f2d": 65.6,
+   "kind": "vla",
+   "dx": 8,
+   "dy": 4,
+   "anchor": "start"
+  },
+  {
+   "name": "TransFuser v6 (LiDAR)",
+   "b2d": 95.2,
+   "f2d": 74.8,
+   "kind": "lidar",
+   "dx": -10,
+   "dy": 16,
+   "anchor": "end"
+  },
+  {
+   "name": "BridgeDrive (LiDAR)",
+   "b2d": 96.34,
+   "f2d": 78.3,
+   "kind": "lidar",
+   "dx": -10,
+   "dy": -8,
+   "anchor": "end"
+  },
+  {
+   "name": "Reins + GPT-6.2 Sol",
+   "b2d": 87.1,
+   "f2d": 72.3,
+   "kind": "reins",
+   "dx": -12,
+   "dy": 4,
+   "anchor": "end"
+  },
+  {
+   "name": "Reins + Gemini 4 Neon",
+   "b2d": 94.52,
+   "f2d": 89.4,
+   "kind": "reins",
+   "dx": -12,
+   "dy": 5,
+   "anchor": "end"
+  }
  ]
 }
