@@ -163,11 +163,11 @@
           h("i", { class: "generated" }), "made by its own code"));
     }
     function play() {
-      playBtn.innerHTML = ""; playBtn.append(icon("pause"));
+      playBtn.replaceChildren(icon("pause"));
       if (view !== "frames" && vid) { timer = 1; vid.play().catch(() => {}); }
       else timer = setInterval(() => show(k + 1), opts.interval || 3200);
     }
-    function stop() { if (timer !== 1) clearInterval(timer); if (vid) vid.pause(); timer = null; playBtn.innerHTML = ""; playBtn.append(icon("play")); }
+    function stop() { if (timer !== 1) clearInterval(timer); if (vid) vid.pause(); timer = null; playBtn.replaceChildren(icon("play")); }
     function setView(v) {
       const was = !!timer; stop(); view = v;
       views.querySelectorAll(".view").forEach((b) => b.setAttribute("aria-pressed", b.dataset.v === v));
@@ -187,7 +187,7 @@
       vid.addEventListener("ended", () => show(0));
       setView(view);
     }
-    playBtn.append(icon("play"));
+    playBtn.replaceChildren(icon("play"));
     show(k);
     if (opts.autoplay && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       const io = new IntersectionObserver((es) => es.forEach((e) => (e.isIntersecting ? (timer || play()) : stop())), { threshold: 0.4 });
@@ -232,8 +232,8 @@
   function playToggle(vids) {
     const b = h("button", { class: "ghost", "aria-label": "Play or pause" }, icon("pause"));
     b.addEventListener("click", () => { const go = vids[0].paused; vids.forEach((v) => (go ? v.play() : v.pause())); });
-    vids[0].addEventListener("play", () => { b.innerHTML = ""; b.append(icon("pause")); });
-    vids[0].addEventListener("pause", () => { b.innerHTML = ""; b.append(icon("play")); });
+    vids[0].addEventListener("play", () => b.replaceChildren(icon("pause")));
+    vids[0].addEventListener("pause", () => b.replaceChildren(icon("play")));
     return b;
   }
 
