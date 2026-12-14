@@ -39,7 +39,7 @@ Open script-generated PNG and JPEG files in your private code directory with {re
 """
 
 PERCEPTION = """Your scripts may also call the perception service at http://{addr} (metric depth and
-segmentation from a camera image; driving_guide §8c).
+segmentation from a camera image; OPERATOR_GUIDE.md §8c).
 """
 
 LIBRARY = "A perception library is already installed at lib: read its README.md before driving.\n"
@@ -49,7 +49,7 @@ boxes and a bird's-eye map of road, lane markings and traffic lights.
 """
 
 PRIVILEGED = """
-This session has the privileged extras (driving_guide §8e): every actor's type and how it
+This session has the privileged extras (OPERATOR_GUIDE.md §8e): every actor's type and how it
 treats you, the scorer's rules with its live state, the scenarios ahead, and the predict and
 plan_check commands for where your own car will go.
 """
