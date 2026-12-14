@@ -11,6 +11,7 @@
 
 <p align="center">
   <b>Hand the reins to a frontier agent. It drives.</b><br>
+  <a href="https://valeoai.github.io/Reins/">Project page</a> ·
   <a href="#">Paper</a> ·
   <a href="AGENTS.md">Set up (for your coding agent)</a> ·
   <a href="docs/USAGE.md">Docs</a> ·
