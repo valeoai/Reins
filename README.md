@@ -25,7 +25,7 @@ agent sees the cameras, writes its own code to measure the scene, and tells the 
 go and for how long.
 
 <p align="center"><img src="assets/hippo.png" alt="GPT-6.2 Sol stops for a hippo crossing the road on Fail2Drive" width="100%"></p>
-<p align="center"><sub>GPT-6.2 Sol meets a hippo on a Fail2Drive route it has never seen. It brakes, waits until the whole animal has cleared the lane, and goes on. In its own words.</sub></p>
+<p align="center"><sub>GPT-6.2 Sol meets a hippo on a Fail2Drive generalization route. It brakes, waits until the whole animal has cleared the lane, and goes on. In its own words.</sub></p>
 
 ## Frontier agents drive competitively
 
@@ -34,24 +34,26 @@ go and for how long.
 | **Reins + Gemini 4 Neon** | **94.52** | **83.18** |
 | Reins + GPT-6.2 Sol | 87.10 | 69.55 |
 | Reins + Claude Opus 5.5 | 82.94 | 56.36 |
-| TransFuser v6, camera only (best dedicated driver) | 91.60 | – |
+| MCL-VLA (best driving VLA) | 92.59 | 80.76 |
+| TransFuser v6, camera only | 91.60 | – |
 
 Gemini 4 Neon with Reins sets a new state of the art among camera-only methods.
 
-## And it gets better on what it has never seen
+## And it holds up on generalization
 
-| Fail2Drive, harmonic mean | In distribution | Unseen scenarios | Change |
+| Fail2Drive, harmonic mean | In distribution | Generalization | Change |
 |---|---:|---:|---:|
 | **Reins + Gemini 4 Neon** | 88.2 | **89.4** | **+1.4%** |
 | BridgeDrive (LiDAR) | 93.3 | 78.3 | −16.0% |
 | TransFuser v6 (LiDAR) | 91.7 | 74.8 | −18.4% |
+| Reins + Claude Opus 5.5 | 76.5 | 73.3 | −4.2% |
 | Reins + GPT-6.2 Sol | 79.2 | 72.3 | −8.8% |
 | MCL-VLA (best VLA) | 84.7 | 72.3 | −14.6% |
 
-Fail2Drive pairs every scenario with a shifted, unseen twin. Every driving model trained on CARLA
-loses ground on the twins. Gemini with Reins improves, and sets a new state of the art ahead of
-every method that drives from sensors, LiDAR included. Only PDM-Lite, a rule-based expert that
-reads the simulator's ground truth, scores higher.
+Fail2Drive pairs every scenario with a shifted, long-tail twin. Every driving model trained on CARLA
+loses ground on the twins. Gemini with Reins improves, and sets a new state of the art ahead of every
+method that drives from sensors, LiDAR included. Opus and Sol lose less than half as much as the
+strongest VLAs. Only PDM-Lite, a rule-based expert that reads the simulator's ground truth, scores higher.
 
 ## How it works
 
