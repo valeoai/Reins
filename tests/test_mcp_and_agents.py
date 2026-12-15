@@ -154,33 +154,45 @@ def test_stateless_mission_log_initial_percept_and_max_advances(tmp_path, monkey
     assert "write_mission_log" in [t["name"] for t in d.tools()]
     # Pre-fetched percept frame is readable immediately without calling probe(percept).
     assert d.call("read", {"path": str(cam)})[0]["mimeType"] == "image/jpeg"
-    # Mission log writes to code/mission_log.md and enforces the 16 KB cap.
+    # Mission log writes to code/mission_log.md and enforces the 4 KB cap.
     d.call("write_mission_log", {"content": "# Plan\nStay in lane"})
     assert (code / "mission_log.md").read_text() == "# Plan\nStay in lane"
     with pytest.raises(ValueError):
-        d.call("write_mission_log", {"content": "x" * 20_000})
-    # One advancing command succeeds and writes step_state; a second is denied.
-    reply = json.loads(d.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "test"}})[0]["text"])
-    assert reply["ok"] and reply.get("_reins_tick_done") is True
+        d.call("write_mission_log", {"content": "x" * 5_000})
+    # Multi-advance counter reports _reins_advances_remaining before hitting _reins_tick_done.
+    d2 = DriverTools(s, "127.0.0.1:9999", code, mission_log=True, max_advances=2,
+                     initial_percept=init_percept, step_state=step_state)
+    r1 = json.loads(d2.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "one"}})[0]["text"])
+    assert r1.get("_reins_advances_remaining") == 1 and "_reins_tick_done" not in r1
+    r2 = json.loads(d2.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "two"}})[0]["text"])
+    assert r2.get("_reins_tick_done") is True
     saved = json.loads(step_state.read_text())
-    assert saved["advances"] == 1 and saved["command"] == "apply_plan"
+    assert saved["advances"] == 2 and len(saved["history"]) == 2
     with pytest.raises(PermissionError):
-        d.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "again"}})
+        d2.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "three"}})
     # Updating mission_log after the advance is still allowed.
-    d.call("write_mission_log", {"content": "# Updated\nAfter advance"})
+    d2.call("write_mission_log", {"content": "# Updated\nAfter advance"})
     assert (code / "mission_log.md").read_text() == "# Updated\nAfter advance"
 
 
 @pytest.mark.parametrize("name", sorted(agents.AGENTS))
 def test_stateless_prompt_prefix_inlines_docs_and_is_stable(name):
     a = agents.get(name)
-    prefix = prompt.build_stateless_prefix(a, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True)
+    prefix = prompt.build_stateless_prefix(a, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True, reset_every=5)
+    cont = prompt.build_stateless_continuation_prefix(a, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True, reset_every=5)
     for tool in ("probe", "read", "write_script", "run_script", "write_mission_log"):
         assert a.tool_names[tool] in prefix
+        assert a.tool_names[tool] in cont
+    assert len(cont) < 6000 and len(prefix) > 40000
     for heading in ("# Inlined Reference: driving_loop.md", "# Inlined Reference: operator_guide.md",
                     "# Inlined Reference: protocol.md", "# Inlined Reference: lib/README.md"):
         assert heading in prefix
-    p1, _ = prompt.build_stateless_tick(prefix, 0, {"ok": True, "status": {"step": 0}}, "", None, [])
-    p2, _ = prompt.build_stateless_tick(prefix, 1, {"ok": True, "status": {"step": 20}}, "memo", {"command": "apply_plan"}, ["analyze.py"])
-    assert p1.startswith(prefix) and p2.startswith(prefix)
-    assert "analyze.py" in p2 and "memo" in p2
+    p1, _ = prompt.build_stateless_tick(prefix, 0, {"ok": True, "status": {"step": 0}}, "", [], [])
+    p2, _ = prompt.build_stateless_tick(
+        cont, 1, {"ok": True, "status": {"step": 20}}, "memo",
+        [{"command": "apply_plan", "arguments": {"ticks": 20, "target_speed": 7.0, "why": "go"},
+          "result": {"ticks_advanced": 20, "reason": "plan_done"}, "status": {"step": 20, "speed_mps": 6.8}}],
+        ["analyze.py"], pre_analysis="TFV6: 0 vehicles", code_images=["bev_latest.png"],
+    )
+    assert p1.startswith(prefix) and p2.startswith(cont)
+    assert "analyze.py" in p2 and "memo" in p2 and "TFV6: 0 vehicles" in p2 and "bev_latest.png" in p2

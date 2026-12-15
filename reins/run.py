@@ -150,16 +150,21 @@ def main(argv=None):
         text = prompt.build_stateless_prefix(agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
                                              cfg["library"], cfg["bev"], cfg["track"] == "privileged",
                                              reset_every=a.reset_every)
+        cont_text = prompt.build_stateless_continuation_prefix(
+            agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
+            cfg["library"], cfg["bev"], cfg["track"] == "privileged", reset_every=a.reset_every,
+        )
     else:
         text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
                             cfg["bev"], cfg["track"] == "privileged")
+        cont_text = ""
         (session / "prompt.txt").write_text(text)
     (session / "driver.json").write_text(json.dumps(meta, indent=1))
     confinement_check(session, code, perception) or abort("the code tool is not confined")
     try:
         if a.reset_every > 0:
             rc = drive_stateless(agent, session, addr, code, perception, a.model, a.effort, text,
-                                 reset_every=a.reset_every)
+                                 continuation_prefix=cont_text, reset_every=a.reset_every)
         else:
             rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
     except IsolationError as e:

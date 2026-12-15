@@ -79,8 +79,8 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
 
 
 STATELESS_BASE = """You are the driver in a CARLA {leaderboard} benchmark run on the {track} track, running in
-stateless-tick mode: a fresh agent is spawned every {step_phrase} to eliminate long-context cache reads.
-A probe session for one route is already running and paused, waiting for your command.
+chunked-context mode: a fresh agent is spawned every {step_phrase} to bound context growth.
+A probe session for one route is already running and paused, waiting for your commands.
 
 Send commands with {probe}, one command per tool call. Use its arguments object for command
 parameters. Camera and BEV paths returned by the pre-fetched percept (or probe) can be opened with
@@ -91,45 +91,92 @@ All reference documents (driving_loop, driving_guide, protocol{lib_ref}) are INL
 waste tool calls reading them again. Skip section 1 ("Launch") and the summarize step in section 4
 of driving_loop. Map shell and file-reading examples in those documents to the carla tools.
 
-## Stateless-Tick Workflow (follow every spawn)
-1. **Fresh percept is already fetched:** At the bottom of this prompt you are given the current
-   paused step's `percept` JSON (`frames_dir`, `files`, `observe`, `status`). Do NOT call `percept`
-   again unless you specifically need extra cameras/points not already returned. Its image files are
-   already authorized for {read} and readable from scripts in your private code directory.
-2. **Persistent code directory:** Your private code directory persists across all ticks of the route.
-   Reuse scripts you already wrote (listed in the dynamic section below) instead of rewriting them!
-   On the first tick, write a clean reusable analysis script (e.g. `analyze.py`) with {write_script}.
-3. **Persistent memory (`mission_log.md`):** Because the next tick starts a fresh agent with no
-   chat history, your ONLY conversational memory across ticks is `mission_log.md`. Before committing
-   your driving command, call {write_mission_log} to save a concise, structured handoff (<= 16 KB)
-   containing everything the next tick needs:
-   - Active maneuver & goal (e.g. lane change left around construction, unprotected left turn, stop-sign hold)
-   - Tracked dynamic actors (positions, headings, speeds, closing/yielding trends across ticks)
-   - Timers & state (e.g. ticks already stopped at a stop sign or red light, emergency vehicle status)
-   - Reusable script names & CLI arguments in your code directory
-   - Exact hazards/checks the next tick must verify first
-4. **Commit exactly {step_limit_phrase}:** Call {probe} with your advancing command (`apply_plan`,
-   `hold`, `set_control`, etc.). Do NOT pass `percept: true` on the advancing command (the harness
-   fetches the next tick's percept automatically). After the advance returns:
+## Chunked-Context Workflow
+1. **Fresh percept is already fetched:** At the bottom of this prompt you have the current paused
+   step's `percept` JSON (`frames_dir`, `files`, `observe`, `status`). Do NOT call `percept` again on
+   the first decision of a spawn unless you need extra cameras/points. Its image files are already
+   authorized for {read} and readable from scripts in your private code directory.
+2. **Write a reusable `analyze.py` on Spawn #1:** Your private code directory persists across all
+   spawns. Save your primary scene-analysis script as `analyze.py` taking `<frames_dir>` as its first
+   CLI argument (`sys.argv[1]`) and printing concise metric ego-frame tables (TFv6 boxes/velocities,
+   lane fit, clearances, optional `bev_latest.png`). On every subsequent spawn, the harness will
+   **automatically pre-run `analyze.py <frames_dir>`** and include its output at the bottom of your
+   prompt so you wake up with full metric awareness on turn 0.
+3. **Driving loop within this spawn ({step_limit_phrase}):**
+   {multi_step_note}
+   - Each advancing reply includes `_reins_advances_remaining` (or `_reins_tick_done: true` on the
+     final advance of the spawn).
    - If `reason == "route_end"`, stop and reply with a short debrief under these headings (under 450
      words): `## Outcome`, `## What worked`, `## What did not work`, `## Surprises`,
      `## What would have helped`, `## One-line lesson`.
-   - Otherwise, end your turn immediately (do NOT issue another driving command; you may call
-     {write_mission_log} once more only if the advance outcome surprised you).
+4. **Compact handoff (`mission_log.md`, <= 2 KB / ~35 lines):** Because the next spawn has no chat
+   history, your ONLY conversational memory across spawns is `mission_log.md`. {handoff_timing}
+   Keep it terse and structured under these exact headings (NO essays):
+   - `## Maneuver`: current goal, lane target, speed plan
+   - `## Tracked Actors`: key dynamic actors with (fwd, left, speed, trend)
+   - `## Timers & Signals`: stop-sign hold ticks, traffic light state, emergency vehicle status
+   - `## Scripts`: how to invoke `analyze.py` and any helper scripts
+   - `## Next Check`: the 1–2 concrete things the next spawn must verify first
 """
+
+CONTINUATION_BASE = """You are continuing a CARLA {leaderboard} benchmark run on the {track} track
+(chunked-context mode: fresh agent every {step_phrase}). You drove the previous chunk moments ago;
+your persistent `code/` directory, `mission_log.md`, last-3-decisions telemetry, fresh `percept`,
+and pre-run `analyze.py` output are all attached below.
+
+## Quick Reference (full docs were provided on Spawn #1; still readable via {read} if ever needed)
+- **Tools:** {probe} (one CARLA command/call; every driving command needs observation-based `why`),
+  {read} (images from percept or PNG/JPG in code dir), {write_script}, {run_script},
+  {write_mission_log} (<= 2 KB compact handoff, hard cap 4 KB). {only}
+- **Frames & Body:** Ego frame is `[fwd, left]` in metres (`+left` = left, `-left` = right). Ego body
+  extends `+2.44 m` fwd, `-2.45 m` back, `±0.92 m` side — always subtract half-extents for clearance.
+- **Speed & Control (`apply_plan`):** Answer Q1–Q5 in `why` (Q1 unknown/hazard? Q2 obstacle/lane-change?
+  Q3 intersection/sign/light? Q4 curved/narrow? Q5 following?). Plus PID controller (`target_speed`
+  in m/s, `waypoints` spaced ~2.5–5 m out to 20–30 m, `ticks` at 20 Hz, typically 15–30 ticks; use
+  shorter 10–15 ticks near hazards/turns/pedestrians). Avoid target speeds in `[5.0, 6.7]` m/s unless
+  needed; stop completely (`hold` or `target_speed=0`) before stop lines and red lights.
+- **Perception (`lib/`):** `lib/scene.py` runs TransFuser v6 (`boxes` + 1 m BEV grid), `lib/lanes.py`
+  fits lane edges, `lib/objects.py` calls Depth Pro 2 + SAM 3 at `http://{addr}`, `lib/zoom.py` crops.
+
+## Anti-Paranoia & Efficiency Rules (IMPORTANT)
+- **Trust your prior self & pre-run `analyze.py`:** The `mission_log.md`, kinematic tail, and
+  pre-run `analyze.py` output below are fresh from THIS exact paused step. Do NOT re-run `analyze.py`
+  on the same frame or re-read static docs.
+- **Lean visual check:** Open `CAM_FRONT.jpg` (and `bev_latest.png` if freshly generated) first.
+  Skip opening `CAM_BACK`, side cameras, zoom crops, or `clearance` unless `analyze.py`, `mission_log`,
+  or `CAM_FRONT` indicates a rear/lateral hazard, lane change, emergency vehicle, or ambiguous signal.
+- **Drive {step_limit_phrase}:** {multi_step_note}
+- **Handoff:** {handoff_timing} Keep `mission_log.md` <= 2 KB (compact bullets: Maneuver, Tracked
+  Actors, Timers & Signals, Scripts, Next Check). When `_reins_tick_done` is returned (or `route_end`),
+  stop issuing driving commands and end your turn.
+"""
+
+
+def _chunk_notes(reset_every: int, write_mission_log: str) -> tuple[str, str]:
+    if reset_every == 1:
+        return (
+            "Issue ONE advancing command (`apply_plan`/`hold`/`set_control`) without `percept: true` (the harness fetches the next percept automatically).",
+            f"Call `{write_mission_log}` right before committing your single advancing command (you may update it once more after if surprised).",
+        )
+    return (
+        f"You have {reset_every} advancing decisions in this spawn. On decisions 1..{reset_every - 1}, pass `percept: true` on `apply_plan` (and run `analyze.py` on the returned `frames_dir`) to continue smoothly without resetting. On the FINAL decision (#{reset_every}, when `_reins_advances_remaining == 1`), omit `percept: true`.",
+        f"Do NOT call `{write_mission_log}` on intermediate decisions 1..{reset_every - 1}. Call `{write_mission_log}` ONCE on the final decision (#{reset_every}), either right before or right after the final advance returns `_reins_tick_done: true`.",
+    )
 
 
 def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
                            bev=False, privileged=False, reset_every: int = 1) -> str:
-    """Byte-identical static prompt prefix shared across every tick spawn of a route."""
+    """Full Spawn #1 prompt prefix with all reference docs inlined."""
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
     step_phrase = "decision" if reset_every == 1 else f"{reset_every} decisions"
     step_limit_phrase = "ONE advancing decision" if reset_every == 1 else f"up to {reset_every} advancing decisions"
     lib_ref = ", and lib/README.md" if library else ""
+    multi_note, handoff_timing = _chunk_notes(reset_every, n["write_mission_log"])
     text = STATELESS_BASE.format(
         leaderboard=leaderboard, track=track, step_phrase=step_phrase,
         step_limit_phrase=step_limit_phrase, lib_ref=lib_ref,
+        multi_step_note=multi_note, handoff_timing=handoff_timing,
         probe=n["probe"], read=n["read"], write_script=n["write_script"],
         write_mission_log=n["write_mission_log"], only=only,
     )
@@ -143,7 +190,6 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
     if bev:
         text += BEV
 
-    # Inline all static reference docs in a deterministic order so prefix caching hits across spawns.
     sections = [
         ("driving_loop.md", DOCS["driving_loop"]),
         ("operator_guide.md", DOCS["driving_guide"]),
@@ -156,37 +202,77 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
     return text
 
 
+def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, perception_addr: str = "",
+                                        library=False, bev=False, privileged=False, reset_every: int = 1) -> str:
+    """Slim prompt prefix for spawns >= 2 (avoids re-paying 30k uncached doc tokens per spawn)."""
+    n = agent.tool_names
+    only = agent.prompt_note or "Use only the carla tools."
+    step_phrase = "decision" if reset_every == 1 else f"{reset_every} decisions"
+    step_limit_phrase = "ONE advancing decision" if reset_every == 1 else f"up to {reset_every} advancing decisions"
+    multi_note, handoff_timing = _chunk_notes(reset_every, n["write_mission_log"])
+    text = CONTINUATION_BASE.format(
+        leaderboard=leaderboard, track=track, step_phrase=step_phrase,
+        step_limit_phrase=step_limit_phrase,
+        multi_step_note=multi_note, handoff_timing=handoff_timing,
+        probe=n["probe"], read=n["read"], write_script=n["write_script"],
+        run_script=n["run_script"], write_mission_log=n["write_mission_log"],
+        only=only, addr=perception_addr or "127.0.0.1:8795",
+    )
+    if privileged:
+        text += PRIVILEGED
+    return text
+
+
+def _format_history_lines(history: list[dict]) -> str:
+    if not history:
+        return "(first decision of the route)"
+    lines = []
+    for h in history[-3:]:
+        cmd = h.get("command", "?")
+        args = h.get("arguments") or {}
+        res = h.get("result") or {}
+        st = h.get("status") or {}
+        rt = st.get("route") or {}
+        spd = st.get("speed_mps")
+        lat = rt.get("lateral_offset_m")
+        rem = rt.get("distance_remaining_m")
+        why = str(args.get("why") or "").replace("\n", " ")[:180]
+        tgt = f" tgt_v={args['target_speed']}" if "target_speed" in args else ""
+        lines.append(
+            f"- {cmd}{tgt} req_ticks={args.get('ticks', '?')} -> adv={res.get('ticks_advanced', '?')} "
+            f"({res.get('reason', '?')}), end_step={st.get('step', '?')}, v={spd} m/s, "
+            f"lat={lat} m, rem={rem} m | why: {why}"
+        )
+    return "\n".join(lines)
+
+
 def build_stateless_tick(prefix: str, tick_idx: int, percept_reply: dict, mission_log: str,
-                         prev_step: dict | None, code_files: list[str], reminder: str = "") -> tuple[str, str]:
-    """Build (full_prompt, dynamic_suffix) for one tick spawn."""
+                         recent_history: list[dict], code_files: list[str],
+                         pre_analysis: str = "", code_images: list[str] | None = None,
+                         reminder: str = "") -> tuple[str, str]:
+    """Build (full_prompt, dynamic_suffix) for one spawn."""
     import json
     status = percept_reply.get("status") or {}
     step = status.get("step", "?")
     ticks_left = status.get("ticks_left", "?")
     parts = [
-        f"\n---\n# Current Tick State (Spawn #{tick_idx + 1}, sim step {step}, ticks_left={ticks_left})\n",
+        f"\n---\n# Current Spawn State (Spawn #{tick_idx + 1}, sim step {step}, ticks_left={ticks_left})\n",
         "## Persistent Code Directory Files\n" + (
-            ", ".join(code_files) if code_files else "(none yet — write a reusable script such as analyze.py)"
+            ", ".join(code_files) if code_files else "(none yet — save your reusable script as analyze.py)"
         ),
+        "## Recent Decisions & Kinematic Outcomes (last 3)\n" + _format_history_lines(recent_history),
+        "## Mission Log (mission_log.md from previous spawn)\n" + (
+            mission_log.strip() if mission_log.strip() else "(empty — first spawn of the route)"
+        ),
+        "## Current Pre-fetched Percept (already called at this paused step)\n```json\n" +
+        json.dumps(percept_reply, separators=(",", ":")) + "\n```",
     ]
-    if prev_step:
-        prev_cmd = prev_step.get("command")
-        prev_args = prev_step.get("arguments") or {}
-        prev_reply = prev_step.get("reply") or {}
-        compact_prev = {
-            "command": prev_cmd,
-            "arguments": prev_args,
-            "result": prev_reply.get("result"),
-            "status": prev_reply.get("status"),
-        }
-        parts.append("## Previous Decision & Outcome\n```json\n" + json.dumps(compact_prev, separators=(",", ":")) + "\n```")
-    else:
-        parts.append("## Previous Decision & Outcome\n(first decision of the route)")
-    parts.append("## Mission Log (mission_log.md from previous tick)\n" + (
-        mission_log.strip() if mission_log.strip() else "(empty — first decision of the route)"
-    ))
-    parts.append("## Current Pre-fetched Percept (already called at this paused step)\n```json\n" +
-                 json.dumps(percept_reply, separators=(",", ":")) + "\n```")
+    if pre_analysis:
+        img_note = ""
+        if code_images:
+            img_note = "\nGenerated images in code dir (readable directly with read tool): " + ", ".join(code_images)
+        parts.append("## Pre-run `analyze.py` Output (already executed on this frame)\n```\n" +
+                     pre_analysis.strip() + "\n```" + img_note)
     if reminder:
         parts.append(f"## IMPORTANT\n{reminder}")
     suffix = "\n\n".join(parts) + "\n"

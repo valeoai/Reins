@@ -39,7 +39,7 @@ TOOLS = ("probe", "read", "write_script", "run_script")
 TOOLS_WITH_MISSION_LOG = (*TOOLS, "write_mission_log")
 PREFLIGHT_TOOLS = ("probe", "read")
 MISSION_LOG_FILE = "mission_log.md"
-MAX_MISSION_LOG_BYTES = 16_000
+MAX_MISSION_LOG_BYTES = 4_000
 ADVANCING_COMMANDS = frozenset({"apply_plan", "set_control", "hold", "tick", "run_until_frame", "run_until_event"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 TEXT = {"type": "string"}
@@ -69,6 +69,7 @@ class DriverTools:
         self.max_advances = max_advances
         self.step_state = step_state
         self.advances = 0
+        self.advance_history = []
         self.artifacts = set()
         if initial_percept is not None and initial_percept.is_file():
             self.remember(json.loads(initial_percept.read_text()))
@@ -94,9 +95,9 @@ class DriverTools:
             ])
             if self.mission_log:
                 tools.append(
-                    tool("write_mission_log", "Overwrite mission_log.md with your concise persistent memory "
-                         "for the next tick's agent (active maneuver, tracked hazards/speeds, stop-sign or "
-                         "yield timers, reusable script usage, and what the next tick must check). Max 16 KB.",
+                    tool("write_mission_log", "Overwrite mission_log.md with a compact structured handoff "
+                         "(<= 2 KB / ~35 lines; hard max 4 KB) for the next spawned agent: active maneuver, "
+                         "tracked actors/speeds, timers/signals, script usage, and next check.",
                          {"content": TEXT}, ["content"])
                 )
         return tools
@@ -144,16 +145,31 @@ class DriverTools:
             self.remember(reply)
             if reply.get("ok") and "result" in reply:
                 self.advances += 1
+                entry = {
+                    "command": command,
+                    "arguments": arguments,
+                    "result": reply.get("result"),
+                    "status": reply.get("status"),
+                }
+                self.advance_history.append(entry)
                 if self.step_state is not None:
                     self.step_state.write_text(json.dumps({
                         "advances": self.advances,
                         "command": command,
                         "arguments": arguments,
                         "reply": reply,
+                        "history": self.advance_history,
                     }))
-                if (self.max_advances and self.advances >= self.max_advances
-                        and (reply.get("result") or {}).get("reason") != "route_end"):
-                    reply = {**reply, "_reins_tick_done": True}
+                if self.max_advances and (reply.get("result") or {}).get("reason") != "route_end":
+                    rem = self.max_advances - self.advances
+                    if rem <= 0:
+                        reply = {
+                            **reply,
+                            "_reins_tick_done": True,
+                            "_reins_handoff": "Advance limit reached. If you haven't saved mission_log.md for this handoff yet, call write_mission_log now (<=2 KB) and end your turn.",
+                        }
+                    else:
+                        reply = {**reply, "_reins_advances_remaining": rem}
             return content(json.dumps(reply, separators=(",", ":")))
         if name == "read":
             path = args["path"]

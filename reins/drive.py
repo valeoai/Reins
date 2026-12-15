@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -159,15 +160,47 @@ def _probe_alive(addr: str) -> bool:
         client.close()
 
 
+def _prerun_analyze(session: Path, code: Path, perception: str, frames_dir: str) -> tuple[str, list[str]]:
+    """Confined pre-run of the agent's own analyze.py on the freshly pre-fetched frame."""
+    script = code / "analyze.py"
+    if not script.is_file() or not frames_dir:
+        return "", []
+    before = {p.name: p.stat().st_mtime_ns for p in code.iterdir()
+              if p.is_file() and p.suffix.lower() in mcp_server.IMAGE_TYPES}
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "reins.code_runner", str(script), str(frames_dir)],
+            env=mcp_server.code_env((session / "frames").resolve(), code.resolve(), perception),
+            cwd=mcp_server.REPO, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+        )
+        out = (res.stdout or "").strip()
+        if res.returncode != 0:
+            out = f"(analyze.py exited {res.returncode})\n{out}"
+        if len(out) > 8_000:
+            out = out[:8_000] + "\n... [truncated at 8 KB]"
+    except (OSError, subprocess.SubprocessError) as e:
+        out = f"(analyze.py pre-run failed: {e})"
+    fresh_imgs = sorted(
+        p.name for p in code.iterdir()
+        if p.is_file() and p.suffix.lower() in mcp_server.IMAGE_TYPES
+        and p.stat().st_mtime_ns > before.get(p.name, -1)
+    )
+    return out, fresh_imgs
+
+
 def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, perception: str, model: str,
-                    effort: str, prefix: str, reset_every: int = 1, max_spawns: int = 500) -> int:
+                    effort: str, prefix: str, continuation_prefix: str = "", reset_every: int = 1,
+                    max_spawns: int = 500) -> int:
     """Drive a route by spawning a fresh agent every `reset_every` decisions with persistent mission_log.md."""
     session, code = session.resolve(), code.resolve()
     ticks_dir = session / "ticks"
     logs_dir = session / "mission_logs"
     ticks_dir.mkdir(exist_ok=True)
     logs_dir.mkdir(exist_ok=True)
+    cont_prefix = continuation_prefix or prefix
     (session / "prompt_static_prefix.txt").write_text(prefix)
+    (session / "prompt_continuation_prefix.txt").write_text(cont_prefix)
     combined_transcript = session / "driver_transcript.jsonl"
     combined_stderr = session / "driver_stderr.log"
     combined_transcript.write_text("")
@@ -195,15 +228,16 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
         meta.update(
             agent=agent.name, agent_cli=agent.version(), model=model,
             reasoning_effort=effort or "model-default", isolation_check="passed",
-            mode="stateless_mission_log", reset_every=reset_every,
+            mode="stateless_mission_log_v2", reset_every=reset_every,
             static_prefix_sha256=hashlib.sha256(prefix.encode()).hexdigest(),
+            continuation_prefix_sha256=hashlib.sha256(cont_prefix.encode()).hexdigest(),
             driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
                                 for k, p in mcp_server.DOCS.items()},
         )
         meta_path.write_text(json.dumps(meta, indent=1))
-        print(f"    {agent.name} isolation check passed; driving (stateless reset_every={reset_every})", flush=True)
+        print(f"    {agent.name} isolation check passed; driving (chunked reset_every={reset_every})", flush=True)
 
-        prev_step = None
+        recent_history: list[dict] = []
         no_advance_streak = 0
         reminder = ""
         tot_usage: dict[str, int] = {}
@@ -220,10 +254,16 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
             if step_state_path.exists():
                 step_state_path.unlink()
 
+            pre_out, code_imgs = ("", [])
+            if tick_idx > 0:
+                pre_out, code_imgs = _prerun_analyze(session, code, perception, percept_reply.get("frames_dir", ""))
+
             mission_path = code / mcp_server.MISSION_LOG_FILE
             mission_text = mission_path.read_text() if mission_path.is_file() else ""
+            active_prefix = prefix if tick_idx == 0 else cont_prefix
             full_prompt, suffix = prompt_mod.build_stateless_tick(
-                prefix, tick_idx, percept_reply, mission_text, prev_step, _list_user_code(code), reminder=reminder,
+                active_prefix, tick_idx, percept_reply, mission_text, recent_history,
+                _list_user_code(code), pre_analysis=pre_out, code_images=code_imgs, reminder=reminder,
             )
             (ticks_dir / f"tick_{tick_idx:03d}_suffix.txt").write_text(suffix)
 
@@ -255,7 +295,13 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
             if state and state.get("advances", 0) > 0:
                 no_advance_streak = 0
                 reminder = ""
-                prev_step = state
+                hist = state.get("history") or [{
+                    "command": state.get("command"),
+                    "arguments": state.get("arguments"),
+                    "result": (state.get("reply") or {}).get("result"),
+                    "status": (state.get("reply") or {}).get("status"),
+                }]
+                recent_history = (recent_history + hist)[-3:]
                 reason = ((state.get("reply") or {}).get("result") or {}).get("reason")
                 if reason == "route_end":
                     last_rc = 0
@@ -266,7 +312,7 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
                     break
                 no_advance_streak += 1
                 if no_advance_streak >= 3:
-                    print(f"    stateless tick {tick_idx} failed to advance 3 times in a row (rc={rc}); aborting",
+                    print(f"    chunk spawn {tick_idx} failed to advance 3 times in a row (rc={rc}); aborting",
                           flush=True)
                     last_rc = rc or 1
                     break
