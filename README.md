@@ -12,7 +12,7 @@
 <p align="center">
   <b>Hand the reins to a frontier agent. It drives.</b><br>
   <a href="https://valeoai.github.io/Reins/">Project page</a> ·
-  <a href="#">Paper</a> ·
+  <a href="https://arxiv.org/abs/2612.22840">Paper</a> ·
   <a href="AGENTS.md">Set up (for your coding agent)</a> ·
   <a href="docs/USAGE.md">Docs</a> ·
   <a href="#citation">Citation</a>
@@ -100,12 +100,12 @@ You need Linux, an NVIDIA GPU and ~40 GB of disk.
 ## Citation
 
 ```bibtex
-@article{reins2026,
-  title  = {Reins: Agentic Autonomous Driving},
-  author = {Kirby, Ellington and Ramzi, Elias and Zablocki, {\'E}loi and Wysocza{\'n}ska, Monika and
-            Cardiel, Amaia and Bursuc, Andrei and Boulch, Alexandre},
-  year   = {2026},
-  note   = {to appear}
+@article{kirby2026reins,
+  title   = {Reins: Agentic Autonomous Driving},
+  author  = {Kirby, Ellington and Ramzi, Elias and Zablocki, {\'E}loi and Wysocza{\'n}ska, Monika and
+             Cardiel, Amaia and Bursuc, Andrei and Boulch, Alexandre},
+  journal = {arXiv preprint arXiv:2612.22840},
+  year    = {2026}
 }
 ```
 
