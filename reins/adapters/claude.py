@@ -16,7 +16,7 @@ PREFIX = "mcp__carla__"
 class Claude(Agent):
     name = "claude"
     cli = "claude"
-    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
 
     def __init__(self):
         self._calls = {}

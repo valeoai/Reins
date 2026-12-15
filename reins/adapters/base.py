@@ -77,6 +77,10 @@ class Agent:
         """The agent's closing message, if this row carries it."""
         return None
 
+    def usage(self, row: Dict) -> Optional[Dict[str, int]]:
+        """Token usage dict reported on this streamed row, if any."""
+        return None
+
     # helpers -----------------------------------------------------------------------------------------
     @staticmethod
     def parse(line: str) -> Optional[Dict]:

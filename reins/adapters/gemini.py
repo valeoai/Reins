@@ -58,7 +58,7 @@ def strip_header(text):
 class Gemini(Agent):
     name = "gemini"
     cli = "agy"
-    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
     prompt_note = (
         "When mcp_carla_read offloads an image or truncates a long document to a file under "
         ".system_generated/steps/, open that offloaded path with read_file to view the full image or text. "
@@ -138,4 +138,11 @@ class Gemini(Agent):
     def final_text(self, row):
         if row.get("event") == "result":
             return (row.get("result") or {}).get("response")
+        return None
+
+    def usage(self, row):
+        if row.get("event") == "result":
+            u = (row.get("result") or {}).get("usage")
+            if isinstance(u, dict):
+                return {k: int(v) for k, v in u.items() if isinstance(v, (int, float))}
         return None

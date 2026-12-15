@@ -127,3 +127,60 @@ def test_gemini_events_and_offloads(tmp_path):
     bad = str(a.brain / "conv/.system_generated/steps/3/../../../../antigravity-oauth-token")
     assert list(a.events(step("read_file", {"Path": ok})))[0].allowed_extra
     assert not list(a.events(step("read_file", {"Path": bad})))[0].allowed_extra
+
+
+def test_stateless_mission_log_initial_percept_and_max_advances(tmp_path, monkeypatch):
+    s, code = session(tmp_path)
+    frame = s / "frames" / "frame_00000"
+    frame.mkdir()
+    cam = frame / "CAM_FRONT.jpg"
+    cam.write_bytes(b"pixels")
+    init_percept = tmp_path / "initial_percept.json"
+    init_percept.write_text(json.dumps({"ok": True, "frames_dir": str(frame), "files": [cam.name]}))
+    step_state = tmp_path / "step_state.json"
+
+    class StubClient:
+        def __init__(self, addr):
+            pass
+        def call(self, cmd, **kwargs):
+            return {"ok": True, "result": {"reason": "ticks", "ticks_advanced": kwargs.get("ticks", 10)},
+                    "status": {"step": 10}}
+        def close(self):
+            pass
+
+    monkeypatch.setattr("reins.mcp_server.ProbeClient", StubClient)
+    d = DriverTools(s, "127.0.0.1:9999", code, mission_log=True, max_advances=1,
+                    initial_percept=init_percept, step_state=step_state)
+    assert "write_mission_log" in [t["name"] for t in d.tools()]
+    # Pre-fetched percept frame is readable immediately without calling probe(percept).
+    assert d.call("read", {"path": str(cam)})[0]["mimeType"] == "image/jpeg"
+    # Mission log writes to code/mission_log.md and enforces the 16 KB cap.
+    d.call("write_mission_log", {"content": "# Plan\nStay in lane"})
+    assert (code / "mission_log.md").read_text() == "# Plan\nStay in lane"
+    with pytest.raises(ValueError):
+        d.call("write_mission_log", {"content": "x" * 20_000})
+    # One advancing command succeeds and writes step_state; a second is denied.
+    reply = json.loads(d.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "test"}})[0]["text"])
+    assert reply["ok"] and reply.get("_reins_tick_done") is True
+    saved = json.loads(step_state.read_text())
+    assert saved["advances"] == 1 and saved["command"] == "apply_plan"
+    with pytest.raises(PermissionError):
+        d.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "again"}})
+    # Updating mission_log after the advance is still allowed.
+    d.call("write_mission_log", {"content": "# Updated\nAfter advance"})
+    assert (code / "mission_log.md").read_text() == "# Updated\nAfter advance"
+
+
+@pytest.mark.parametrize("name", sorted(agents.AGENTS))
+def test_stateless_prompt_prefix_inlines_docs_and_is_stable(name):
+    a = agents.get(name)
+    prefix = prompt.build_stateless_prefix(a, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True)
+    for tool in ("probe", "read", "write_script", "run_script", "write_mission_log"):
+        assert a.tool_names[tool] in prefix
+    for heading in ("# Inlined Reference: driving_loop.md", "# Inlined Reference: operator_guide.md",
+                    "# Inlined Reference: protocol.md", "# Inlined Reference: lib/README.md"):
+        assert heading in prefix
+    p1, _ = prompt.build_stateless_tick(prefix, 0, {"ok": True, "status": {"step": 0}}, "", None, [])
+    p2, _ = prompt.build_stateless_tick(prefix, 1, {"ok": True, "status": {"step": 20}}, "memo", {"command": "apply_plan"}, ["analyze.py"])
+    assert p1.startswith(prefix) and p2.startswith(prefix)
+    assert "analyze.py" in p2 and "memo" in p2
