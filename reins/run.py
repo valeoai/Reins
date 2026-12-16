@@ -176,10 +176,11 @@ def main(argv=None):
                 tfv6_checkpoint=tf_info.get("checkpoint", ""), tfv6_lidar=use_lidar, tfv6_radar=use_radar,
                 started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
     if agent is None:
-        meta.update(agent="none (route follower)")
+        policy = "tfv6" if a.guarded_cruise else "route"
+        meta.update(agent=f"none ({'pure tfv6' if policy == 'tfv6' else 'route follower'})")
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
         with (session / "driver_stdout.log").open("w") as out:
-            subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", "route"],
+            subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", policy],
                            stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONPATH": str(REPO)})
         return finish(launcher, session, addr, 0)
 

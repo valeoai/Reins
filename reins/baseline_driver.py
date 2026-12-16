@@ -23,6 +23,7 @@ from reins.client import ProbeClient  # noqa: E402
 
 WHY = {
     "route": "baseline: follow the sparse nav points at a constant speed, blind to the scene",
+    "tfv6": "baseline: pure closed-loop TransFuser v6 autopilot with no LLM in the loop",
 }
 
 
@@ -40,18 +41,26 @@ def main() -> int:
     assert status.get("ok"), status
     n = 0
     while True:
-        nav = (probe.call("percept")["observe"].get("nav") or {}).get("route_points_ego")
-        if not nav or len(nav) < 2:
-            print("no route points left")
-            break
-        reply = probe.call("apply_plan", waypoints=nav, ticks=args.ticks, target_speed=args.speed, why=WHY["route"])
+        if args.policy == "tfv6":
+            reply = probe.call(
+                "tfv6_cruise", max_ticks=400, max_speed=100.0, replan_every=4,
+                wake_on_signal=False, wake_on_maneuver=False, wake_on_hazard=False,
+                max_speed_std=999.0, max_route_spread=999.0, stall_ticks=0,
+                percept=False, why=WHY["tfv6"],
+            )
+        else:
+            nav = (probe.call("percept")["observe"].get("nav") or {}).get("route_points_ego")
+            if not nav or len(nav) < 2:
+                print("no route points left")
+                break
+            reply = probe.call("apply_plan", waypoints=nav, ticks=args.ticks, target_speed=args.speed, why=WHY["route"])
         n += 1
         if not reply.get("ok"):
             print(f"command refused: {reply.get('error')}")
             return 1
         res = reply.get("result") or {}
         st = reply.get("status") or {}
-        if n % 10 == 0:
+        if args.policy == "tfv6" or n % 10 == 0:
             print(f"cmd {n:>4}  step {st.get('step'):>5}  v={st.get('speed_mps')}  "
                   f"progress={(st.get('route') or {}).get('progress_pct')}%", flush=True)
         if res.get("reason") in ("route_end", "shutdown"):
