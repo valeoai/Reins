@@ -7,6 +7,8 @@
 #   ACCESS=sensors bash scripts/run_session.sh 2091          # Bench2Drive-eligible sensors only
 #   BENCHMARK=fail2drive bash scripts/run_session.sh Base_Animals_0075     # by route name
 #   BENCHMARK=fail2drive bash scripts/run_session.sh 75                    # or by route id
+#   BENCHMARK=longest6 bash scripts/run_session.sh 00                      # Longest6 v2 (00..35)
+#   BENCHMARK=town13 bash scripts/run_session.sh 0                         # Town13 Val (0..19)
 #
 # Then drive it (after ~1-3 min of CARLA + route loading):
 #   python -m reins.client --wait 600 status
@@ -16,9 +18,8 @@
 #   decisions.jsonl/.txt, score_events.jsonl, trajectory.jsonl, evaluator.log, carla.log, frames/,
 #   camera_log/, config.yaml (snapshot), session.json (launch metadata).
 #
-# Env: BENCHMARK (bench2drive | fail2drive) selects the leaderboard, the CARLA build and where
-#        routes are resolved from. The two are different benchmarks with different route budgets
-#        and different success rules: never pool their scores (benchmark/PROTOCOL.md).
+# Env: BENCHMARK (bench2drive | fail2drive | longest6 | town13) selects the leaderboard, CARLA
+#        build and where routes are resolved from. Never pool scores across benchmarks.
 #      ACCESS (privileged | sensors | dense; default = the config's `access`)
 #      CARLA_ROOT ($HOME/carla)  F2D_CARLA_ROOT ($HOME/f2d_carla)
 #      GPU_RANK (0)  CARLA_PORT (20000)  TM_PORT (CARLA_PORT+20000)
@@ -41,6 +42,8 @@ if [ -z "${LEADERBOARD_ROOT:-}" ] || [ "${PROBE_BENCHMARK_ACTIVE:-}" != "$BENCHM
 fi
 
 F2D_SPLIT="$REPO_ROOT/third_party/fail2drive/fail2drive_split"
+L6_SPLIT="$REPO_ROOT/third_party/lead/data/benchmark_routes/longest6"
+T13_SPLIT="$REPO_ROOT/third_party/lead/data/benchmark_routes/Town13"
 if [ -f "$ROUTE_ARG" ]; then
     ROUTES="$(realpath "$ROUTE_ARG")"   # the leaderboard crashes on relative route paths
 elif [ "$BENCHMARK" = fail2drive ]; then
@@ -54,6 +57,22 @@ elif [ "$BENCHMARK" = fail2drive ]; then
     else
         echo "ERROR: no Fail2Drive route '$ROUTE_ARG' (expected a name like Base_Animals_0075, a" >&2
         echo "       route id like 75, or a path to an XML). See $F2D_SPLIT/" >&2
+        exit 1
+    fi
+elif [ "$BENCHMARK" = longest6 ]; then
+    if [[ "$ROUTE_ARG" =~ ^[0-9]+$ ]]; then
+        ROUTES="$L6_SPLIT/$(printf '%02d' "$((10#$ROUTE_ARG))").xml"
+        [ -f "$ROUTES" ] || { echo "ERROR: no Longest6 v2 route '$ROUTE_ARG' at $ROUTES (run scripts/setup_leaderboard2.sh)" >&2; exit 1; }
+    else
+        echo "ERROR: no Longest6 v2 route '$ROUTE_ARG' (expected 00..35 or a path to an XML)" >&2
+        exit 1
+    fi
+elif [ "$BENCHMARK" = town13 ]; then
+    if [[ "$ROUTE_ARG" =~ ^[0-9]+$ ]]; then
+        ROUTES="$T13_SPLIT/$((10#$ROUTE_ARG)).xml"
+        [ -f "$ROUTES" ] || { echo "ERROR: no Town13 Val route '$ROUTE_ARG' at $ROUTES (run scripts/setup_leaderboard2.sh)" >&2; exit 1; }
+    else
+        echo "ERROR: no Town13 Val route '$ROUTE_ARG' (expected 0..19 or a path to an XML)" >&2
         exit 1
     fi
 elif [[ "$ROUTE_ARG" =~ ^[0-9]+$ ]]; then
@@ -196,6 +215,10 @@ cd "$SESSION_DIR"
 # PYTHONUNBUFFERED: evaluator.log is a redirect, so python fully buffers it. Bench2Drive's fork
 # passes flush=True on every print and Fail2Drive's does not, which left the F2D log empty for
 # minutes at a time -- exactly while a slow Town13 load is the thing you want to watch.
+GPU_RANK_ARGS=()
+case "$BENCHMARK" in
+    bench2drive|fail2drive) GPU_RANK_ARGS=(--gpu-rank="$GPU_RANK") ;;
+esac
 CUDA_VISIBLE_DEVICES="$GPU_RANK" PYTHONUNBUFFERED=1 python "$LEADERBOARD_ROOT/leaderboard/leaderboard_evaluator.py" \
     --routes="$ROUTES" \
     --repetitions=1 \
@@ -208,7 +231,7 @@ CUDA_VISIBLE_DEVICES="$GPU_RANK" PYTHONUNBUFFERED=1 python "$LEADERBOARD_ROOT/le
     --port="$CARLA_PORT" \
     --traffic-manager-port="$TM_PORT" \
     --traffic-manager-seed="$TM_SEED" \
-    --gpu-rank="$GPU_RANK" ${RECORD_ARGS[@]+"${RECORD_ARGS[@]}"} >"$SESSION_DIR/evaluator.log" 2>&1 &
+    ${GPU_RANK_ARGS[@]+"${GPU_RANK_ARGS[@]}"} ${RECORD_ARGS[@]+"${RECORD_ARGS[@]}"} >"$SESSION_DIR/evaluator.log" 2>&1 &
 EVAL_PID=$!
 echo "    evaluator running (log: $SESSION_DIR/evaluator.log)"
 

@@ -41,6 +41,11 @@ that reads the camera frames and calls the perception tools of its configuration
 Add `--benchmark fail2drive` for Fail2Drive (after `bash scripts/setup.sh --fail2drive`).
 Fail2Drive is scored in pairs. See `benchmark/FAIL2DRIVE.md`.
 
+Add `--benchmark longest6` (36 routes in `benchmark/routes/longest6.txt`) or `--benchmark town13`
+(20 routes in `benchmark/routes/town13.txt`) for official CARLA Leaderboard 2.0 long-horizon
+benchmarks (after `bash scripts/setup.sh --leaderboard2` or `--bev`). Both use stock CARLA 0.9.15
+with official Leaderboard 2.0 rules (200 m route spacing, 180 s blocked timeout, no 4000-tick cap).
+
 ## Agent families
 
 | `--agent` | CLI | Auth |
