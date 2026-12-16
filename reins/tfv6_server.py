@@ -42,16 +42,23 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from lead.common import common_utils
+from lead.common import common_utils, ransac
 from lead.common.constants import (
     CarlaNavigationCommand,
     TransfuserBEVSemanticClass,
     TransfuserBoundingBoxClass,
 )
+from lead.data_loader import training_cache
+from lead.data_loader.carla_dataset_utils import rasterize_lidar
 from lead.inference.config_open_loop import OpenLoopConfig
 from lead.inference.open_loop_inference import OpenLoopInference
 from lead.tfv6.planning_decoder import decode_two_hot
 from lead.training.config_training import TrainingConfig
+
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.benchmark = True
+torch.backends.cudnn.deterministic = False
+torch.backends.cudnn.allow_tf32 = True
 
 BOX_NAMES = {c.value: c.name.lower() for c in TransfuserBoundingBoxClass}
 BEV_NAMES = [c.name.lower() for c in sorted(TransfuserBEVSemanticClass, key=lambda c: c.value)]
@@ -105,7 +112,45 @@ class TFv6:
         self.inf = OpenLoopInference(self.cfg, OpenLoopConfig(raise_error_on_missing_key=False), checkpoint,
                                      self.device, prefix="model")
         self.checkpoint = checkpoint
+        self.use_lidar = not bool(getattr(self.cfg, "LTF", True))
+        self.use_radar = bool(getattr(self.cfg, "use_radar_detection", False))
         self.lock = threading.Lock()
+        if self.use_lidar:
+            # Pre-compile numba RANSAC ground-removal cache once at server startup.
+            ransac.remove_ground(np.random.rand(1000, 3), self.cfg, parallel=True)
+
+    def _lidar_and_radar(self, lidar_npy_b64: str | None = None, radar_npy_b64: str | None = None,
+                         remove_ground: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        n_rad = int(self.cfg.num_radar_sensors * self.cfg.num_radar_points_per_sensor)
+        if not self.use_lidar:
+            lidar_t = torch.zeros((1, 1, 1, 1), device=self.device)
+        else:
+            if lidar_npy_b64:
+                pts = np.load(io.BytesIO(base64.b64decode(lidar_npy_b64)), allow_pickle=False).astype(np.float32)
+            else:
+                pts = np.zeros((0, 3), dtype=np.float32)
+            if pts.ndim == 2 and pts.shape[1] >= 3 and len(pts) > 0:
+                pts = pts[:, :3]
+                if remove_ground and len(pts) >= 64:
+                    gmask = ransac.remove_ground(pts, self.cfg, parallel=True)
+                    pts = pts[~gmask]
+                if len(pts) > 0:
+                    pts = np.round(pts / 0.1) * 0.1  # match LEAD ExpertConfig point_precision_{x,y,z}=0.1
+                rast = rasterize_lidar(self.cfg, pts)[..., None]
+                rast = training_cache.compress_float_image(rast, self.cfg)
+                rast = training_cache.decompress_float_image(rast).squeeze()
+                lidar_t = torch.tensor(rast, dtype=torch.float32, device=self.device)[None, None]
+            else:
+                h = int((self.cfg.max_y_meter - self.cfg.min_y_meter) * self.cfg.pixels_per_meter)
+                w = int((self.cfg.max_x_meter - self.cfg.min_x_meter) * self.cfg.pixels_per_meter)
+                lidar_t = torch.zeros((1, 1, h, w), dtype=torch.float32, device=self.device)
+
+        if self.use_radar and radar_npy_b64:
+            rad = np.load(io.BytesIO(base64.b64decode(radar_npy_b64)), allow_pickle=False).astype(np.float32)
+            radar_t = torch.tensor(rad, dtype=torch.float32, device=self.device)[None]
+        else:
+            radar_t = torch.zeros((1, n_rad, 5), dtype=torch.float32, device=self.device)
+        return lidar_t, radar_t
 
     def _rgb(self, bgr: np.ndarray) -> torch.Tensor:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -153,21 +198,20 @@ class TFv6:
         }
 
     @torch.inference_mode()
-    def scene(self, bgr: np.ndarray, score_min: float = 0.3) -> dict:
+    def scene(self, bgr: np.ndarray, score_min: float = 0.3, lidar_npy_b64: str | None = None,
+              radar_npy_b64: str | None = None, remove_ground: bool = True) -> dict:
         one_hot = torch.zeros((1, 6), device=self.device); one_hot[0, 3] = 1.0      # "lane follow"
+        lidar_t, radar_t = self._lidar_and_radar(lidar_npy_b64, radar_npy_b64, remove_ground=remove_ground)
         data = {
             "rgb": self._rgb(bgr),
-            "rasterized_lidar": torch.zeros((1, 1, 1, 1), device=self.device),     # unused in LTF mode
+            "rasterized_lidar": lidar_t,
             "target_point_previous": torch.tensor([[0.0, 0.0]], device=self.device),
             "target_point": torch.tensor([[20.0, 0.0]], device=self.device),
             "target_point_next": torch.tensor([[40.0, 0.0]], device=self.device),
             "speed": torch.tensor([0.0], device=self.device),
             "command": one_hot, "next_command": one_hot.clone(),
             "town": np.array(["Town00"]),
-            # The checkpoint keeps an auxiliary radar-detection head that its planner does not use
-            # (use_radar_detection=False); it still expects the tensor, so it gets an empty one.
-            "radar": torch.zeros((1, self.cfg.num_radar_sensors * self.cfg.num_radar_points_per_sensor, 5),
-                                 device=self.device),
+            "radar": radar_t,
         }
         with self.lock:
             pred = self.inf.forward(data)
@@ -180,7 +224,9 @@ class TFv6:
 
     @torch.inference_mode()
     def plan(self, bgr: np.ndarray, speed_mps: float, tp_prev: list[float], tp_curr: list[float],
-             tp_next: list[float], command=4, next_command=4, score_min: float = 0.3) -> dict:
+             tp_next: list[float], command=4, next_command=4, score_min: float = 0.3,
+             lidar_npy_b64: str | None = None, radar_npy_b64: str | None = None,
+             remove_ground: bool = True) -> dict:
         """Full closed-loop TFv6 planning + ensemble epistemic uncertainty + perception hazards.
 
         Target points are given in Reins ego frame [fwd, left] and converted here to TFv6's
@@ -189,9 +235,10 @@ class TFv6:
         def _to_tfv6(pt: list[float]) -> torch.Tensor:
             return torch.tensor([[float(pt[0]), -float(pt[1])]], dtype=torch.float32, device=self.device)
 
+        lidar_t, radar_t = self._lidar_and_radar(lidar_npy_b64, radar_npy_b64, remove_ground=remove_ground)
         data = {
             "rgb": self._rgb(bgr),
-            "rasterized_lidar": torch.zeros((1, 1, 1, 1), device=self.device),
+            "rasterized_lidar": lidar_t,
             "target_point_previous": _to_tfv6(tp_prev),
             "target_point": _to_tfv6(tp_curr),
             "target_point_next": _to_tfv6(tp_next),
@@ -199,8 +246,7 @@ class TFv6:
             "command": _cmd_one_hot(command, self.device),
             "next_command": _cmd_one_hot(next_command, self.device),
             "town": np.array(["Town00"]),
-            "radar": torch.zeros((1, self.cfg.num_radar_sensors * self.cfg.num_radar_points_per_sensor, 5),
-                                 device=self.device),
+            "radar": radar_t,
         }
         with self.lock:
             pred = self.inf.forward(data)
@@ -284,8 +330,15 @@ def make_handler(m: TFv6):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"ok": True, "checkpoint": os.path.basename(m.checkpoint.rstrip("/")),
-                                 "classes": sorted(BOX_NAMES.values()), "bev_classes": BEV_NAMES})
+                self._send(200, {
+                    "ok": True,
+                    "checkpoint": os.path.basename(m.checkpoint.rstrip("/")),
+                    "use_lidar": m.use_lidar,
+                    "use_radar": m.use_radar,
+                    "num_cameras": int(m.cfg.num_available_cameras),
+                    "classes": sorted(BOX_NAMES.values()),
+                    "bev_classes": BEV_NAMES,
+                })
             else:
                 self._send(404, {"ok": False, "error": "unknown path"})
 
@@ -297,8 +350,12 @@ def make_handler(m: TFv6):
                     return self._send(404, {"ok": False, "error": "unknown path"})
                 arr = np.frombuffer(base64.b64decode(body["image_b64"]), np.uint8)
                 bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                lidar_b64 = body.get("lidar_npy_b64")
+                radar_b64 = body.get("radar_npy_b64")
+                rm_ground = bool(body.get("remove_ground", True))
                 if self.path == "/scene":
-                    out = m.scene(bgr, float(body.get("score_min", 0.3)))
+                    out = m.scene(bgr, float(body.get("score_min", 0.3)),
+                                  lidar_npy_b64=lidar_b64, radar_npy_b64=radar_b64, remove_ground=rm_ground)
                 else:
                     out = m.plan(
                         bgr,
@@ -309,6 +366,9 @@ def make_handler(m: TFv6):
                         command=body.get("command", 4),
                         next_command=body.get("next_command", 4),
                         score_min=float(body.get("score_min", 0.3)),
+                        lidar_npy_b64=lidar_b64,
+                        radar_npy_b64=radar_b64,
+                        remove_ground=rm_ground,
                     )
                 out.update({"ok": True, "ms": round((time.time() - t0) * 1000, 1)})
                 self._send(200, out)

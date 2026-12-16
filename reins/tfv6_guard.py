@@ -227,9 +227,11 @@ def request_plan(
     next_command: str,
     score_min: float = 0.3,
     timeout: float = 30.0,
+    lidar_npy_b64: Optional[str] = None,
+    radar_npy_b64: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send a synchronous POST /plan request to the perception/TFv6 server."""
-    payload = json.dumps({
+    body: Dict[str, Any] = {
         "image_b64": base64.b64encode(jpeg_bytes).decode(),
         "speed_mps": float(speed_mps),
         "target_point_previous": tp_prev,
@@ -238,7 +240,12 @@ def request_plan(
         "command": command,
         "next_command": next_command,
         "score_min": float(score_min),
-    }).encode()
+    }
+    if lidar_npy_b64:
+        body["lidar_npy_b64"] = lidar_npy_b64
+    if radar_npy_b64:
+        body["radar_npy_b64"] = radar_npy_b64
+    payload = json.dumps(body).encode()
     req = urllib.request.Request(
         f"http://{addr}/plan",
         data=payload,

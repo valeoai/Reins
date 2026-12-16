@@ -82,8 +82,9 @@ This session provides a fast System-1 closed-loop autopilot command: `tfv6_cruis
   scene and handle the non-routine event yourself with `apply_plan` or `hold` (red lights, stop signs,
   tight turns, blocked-lane overtakes, yielding to pedestrians/emergency vehicles; when woken on
   `ensemble_uncertain` with a fast vehicle closing from behind, check `CAM_BACK` for flashing police
-  or ambulance lights). Once clear and back in routine lane-following, delegate back to `tfv6_cruise`
-  instead of micromanaging open road with short 20-tick `apply_plan` bursts. If you just cleared a
+  or ambulance lights; when passing curbside parked vehicles with occluded pedestrian or door-opening
+  risk, pass manually at <= 5 m/s or cap `tfv6_cruise(max_speed=5.0)`). Once clear and back in routine
+  lane-following, delegate back to `tfv6_cruise` instead of micromanaging open road with short 20-tick `apply_plan` bursts. If you just cleared a
   stop sign or want TFv6 to finish a gentle maneuver without re-triggering, drive 15–25 ticks past it
   with `apply_plan` (or pass `wake_on_signal=false` / `wake_on_maneuver=false` for a short 30–50 tick burst).
 """

@@ -51,7 +51,7 @@ from reins import privileged_extras as px  # noqa: E402
 from reins.motion_model import MotionModel, box_corners, poly_distance  # noqa: E402
 from reins.pid import PIDController  # noqa: E402
 from reins.server import CommandServer  # noqa: E402
-from reins import tfv6_guard  # noqa: E402
+from reins import tfv6_guard, tfv6_sensors  # noqa: E402
 
 # dense = the sensors view plus ground-truth depth + instance segmentation arrays (reins/gt_dense.py).
 # Not Bench2Drive-eligible: an upper bound for pixel-level perception, its own result bucket.
@@ -260,14 +260,29 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._truth_rig = None
         self._truth_rig_step = -1
         self._truth_traj = None
-        self._tfv6_cameras = TFV6_CAMERAS if os.environ.get("TFV6_CAMERAS", "0") == "1" else []
+        self._tfv6_lidar = os.environ.get("TFV6_LIDAR", "0") == "1"
+        self._tfv6_radar = os.environ.get("TFV6_RADAR", "1" if self._tfv6_lidar else "0") == "1"
+        self._tfv6_num_cams = int(os.environ.get("TFV6_NUM_CAMERAS", "3" if self._tfv6_lidar else "6"))
+        if os.environ.get("TFV6_CAMERAS", "0") == "1":
+            self._tfv6_cameras = (
+                [dict(c) for c in tfv6_sensors.TFV6_3CAMERAS]
+                if self._tfv6_num_cams == 3
+                else [dict(c) for c in TFV6_CAMERAS]
+            )
+        else:
+            self._tfv6_cameras = []
         self._tfv6_cruise_addr = os.environ.get("TFV6_CRUISE_ADDR", "").strip()
         self._tfv6_state: Optional[Dict[str, Any]] = None
+        self._lidar_buf = tfv6_sensors.LidarRadarBuffer(stack_size=5) if self._tfv6_lidar else None
         if self._tfv6_cameras:
-            self._cameras = [c for c in self._cameras if c["id"] in ("CAM_FRONT", "CAM_BACK")] + \
-                [dict(c) for c in self._tfv6_cameras]
+            if len(self._tfv6_cameras) == 3:
+                # 4 stock driver cameras + 3 TFv6 front cameras = 7 RGB (within the 8-camera limit).
+                self._cameras = [dict(c) for c in self._cameras] + [dict(c) for c in self._tfv6_cameras]
+            else:
+                self._cameras = [c for c in self._cameras if c["id"] in ("CAM_FRONT", "CAM_BACK")] + \
+                    [dict(c) for c in self._tfv6_cameras]
         self._percept_cams = list(cfg["percept"]["cams"])
-        if self._tfv6_cameras:
+        if self._tfv6_cameras and len(self._tfv6_cameras) != 3:
             self._percept_cams = ["CAM_FRONT", "TFV6_1", "TFV6_3", "CAM_BACK"]
         self._percept_scale = float(cfg["percept"]["scale"])
         self._percept_on_advance = bool(cfg["percept"]["on_advance"])
@@ -356,6 +371,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
              "roll": 0.0, "pitch": 0.0, "yaw": 0.0, "sensor_tick": 0.01},
             {"type": "sensor.speedometer", "id": "SPEED", "reading_frequency": 20},
         ]
+        if self._tfv6_lidar:
+            specs += [dict(s) for s in tfv6_sensors.TFV6_LIDAR_SPECS]
+            if self._tfv6_radar:
+                specs += [dict(s) for s in tfv6_sensors.TFV6_RADAR_SPECS]
         return specs
 
     def set_global_plan(self, global_plan_gps, global_plan_world_coord) -> None:
@@ -457,6 +476,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if self._want_gt_dense and self._dense_rig is None:
             self._start_dense_rig()
         self._advance_track_pose(speed)
+        if self._lidar_buf is not None and self._ego is not None:
+            l1 = input_data["TFV6_LIDAR_1"][1] if "TFV6_LIDAR_1" in input_data else None
+            l2 = input_data["TFV6_LIDAR_2"][1] if "TFV6_LIDAR_2" in input_data else None
+            rads = [input_data[f"TFV6_RADAR_{i}"][1] if f"TFV6_RADAR_{i}" in input_data else None for i in range(1, 5)]
+            self._lidar_buf.push(l1, l2, rads, self._ego["speed"], self._ego["yaw"], self._sim_time)
         self._last_t = self._sim_time
         self._update_route_progress()
         self._stopped_run = self._stopped_run + 1 if speed < self._stopped_speed else 0
@@ -864,6 +888,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             raise RuntimeError("failed to JPEG-encode TFV6_rgb frame")
         return buf.tobytes()
 
+    def _tfv6_lidar_radar_b64(self) -> Tuple[Optional[str], Optional[str]]:
+        if self._lidar_buf is None:
+            return None, None
+        lidar_f16, radar_f32 = self._lidar_buf.accumulated()
+        return tfv6_sensors.encode_npy_b64(lidar_f16), (
+            tfv6_sensors.encode_npy_b64(radar_f32) if self._tfv6_radar else None
+        )
+
     def _tfv6_replan(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """Run one sensors-only TFv6 /plan query and update the active local plan."""
         e = self._ego
@@ -872,9 +904,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._route, self._route_options, self._route_cum, self._route_s,
             (e["x"], e["y"]), e["yaw"],
         )
+        lidar_b64, radar_b64 = self._tfv6_lidar_radar_b64()
         resp = tfv6_guard.request_plan(
             self._tfv6_cruise_addr, self._encode_tfv6_jpeg(), e["speed"],
             tp_prev, tp_curr, tp_next, cmd, next_cmd,
+            lidar_npy_b64=lidar_b64, radar_npy_b64=radar_b64,
         )
         wps = np.asarray(resp.get("waypoints") or [], dtype=np.float64)
         if wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2:
@@ -949,9 +983,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 self._route, self._route_options, self._route_cum, self._route_s,
                 (e["x"], e["y"]), e["yaw"],
             )
+            lidar_b64, radar_b64 = self._tfv6_lidar_radar_b64()
             resp = tfv6_guard.request_plan(
                 self._tfv6_cruise_addr, self._encode_tfv6_jpeg(), spd,
                 tp_prev, tp_curr, tp_next, cmd, next_cmd,
+                lidar_npy_b64=lidar_b64, radar_npy_b64=radar_b64,
             )
         except Exception as exc:
             st["trigger"] = "server_error"
@@ -1185,11 +1221,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         return files
 
     def _write_tfv6(self, out_dir: Path) -> None:
-        """TransFuser's 6 cameras stitched left to right (its training order), for the TransFuser
-        perception service. Not listed in the percept's files."""
+        """TransFuser's cameras stitched left to right (its training order), plus accumulated LiDAR/Radar
+        when TFV6_LIDAR=1, for the TransFuser service. Not listed in the percept's files."""
         assert self._last_input is not None
         imgs = [np.ascontiguousarray(self._last_input[c["id"]][1][:, :, :3]) for c in self._tfv6_cameras]
         cv2.imwrite(str(out_dir / "TFV6_rgb.jpg"), np.concatenate(imgs, axis=1), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if self._lidar_buf is not None:
+            lidar_f16, radar_f32 = self._lidar_buf.accumulated()
+            np.savez_compressed(out_dir / "TFV6_lidar.npz", lidar=lidar_f16, radar=radar_f32)
 
     def _write_ego_state(self, out_dir: Path) -> None:
         st = self._sensor_state()

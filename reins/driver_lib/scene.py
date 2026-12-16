@@ -39,6 +39,12 @@ MIN_FWD, MAX_FWD, MIN_RIGHT, MAX_RIGHT, PX_PER_M = -32.0, 64.0, -40.0, 40.0, 4.0
 LIGHT_STATES = {"traffic_green": "green", "traffic_red_normal": "red", "traffic_red_not_normal": "red"}
 
 
+def _npy_b64(a: np.ndarray) -> str:
+    buf = io.BytesIO()
+    np.save(buf, a, allow_pickle=False)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 def _post(frame_dir: str, score_min: float) -> Dict:
     addr = os.environ.get("CARLA_PROBE_PERCEPTION_ADDR", "")
     if not addr:
@@ -47,7 +53,15 @@ def _post(frame_dir: str, score_min: float) -> Dict:
     if not os.path.exists(path):
         raise RuntimeError("this session has no TransFuser camera ring (no TFV6_rgb.jpg in the frame)")
     with open(path, "rb") as f:
-        body = json.dumps({"image_b64": base64.b64encode(f.read()).decode(), "score_min": score_min}).encode()
+        payload = {"image_b64": base64.b64encode(f.read()).decode(), "score_min": score_min}
+    lidar_path = os.path.join(frame_dir, "TFV6_lidar.npz")
+    if os.path.exists(lidar_path):
+        with np.load(lidar_path, allow_pickle=False) as z:
+            if "lidar" in z:
+                payload["lidar_npy_b64"] = _npy_b64(z["lidar"])
+            if "radar" in z:
+                payload["radar_npy_b64"] = _npy_b64(z["radar"])
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(f"http://{addr}/scene", data=body, headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:

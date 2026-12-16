@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from reins import adapters, mcp_server, prompt, run, tfv6_guard
+from reins import adapters, mcp_server, prompt, run, tfv6_guard, tfv6_sensors
 
 
 def _base_plan(**overrides):
@@ -215,3 +215,32 @@ def test_mcp_and_prompt_and_cli_integration():
     # --guarded-cruise without --config bev must fail fast.
     with pytest.raises(SystemExit, match="requires --config bev"):
         run.main(["25378", "--agent", "gemini", "--config", "cam", "--guarded-cruise"])
+
+
+def test_lidar_radar_transforms_and_buffer():
+    # Sensor counts strictly within Bench2Drive & LB2 SENSORS limits (<=8 RGB, <=2 LiDAR, <=4 Radar).
+    assert len(tfv6_sensors.TFV6_3CAMERAS) == 3
+    assert len(tfv6_sensors.TFV6_LIDAR_SPECS) == 2
+    assert len(tfv6_sensors.TFV6_RADAR_SPECS) == 4
+
+    # Check align_lidar translation + 90 deg clockwise rotation (pole at [10, 0] -> [0, -10]).
+    pts = np.array([[10.0, 0.0, 0.0]], dtype=np.float32)
+    shifted = tfv6_sensors.align_lidar(pts, [2.0, 0.0, 0.0], 0.0)
+    assert np.allclose(shifted, [[8.0, 0.0, 0.0]], atol=1e-4)
+    rot90 = tfv6_sensors.align_lidar(pts, [0.0, 0.0, 0.0], np.pi / 2.0)
+    assert np.allclose(rot90, [[0.0, -10.0, 0.0]], atol=1e-4)
+
+    # Check LidarRadarBuffer temporal accumulation and radar tensor shape (300, 5).
+    buf = tfv6_sensors.LidarRadarBuffer(stack_size=5)
+    # lidar1 yaw=-90 -> sensor point (0, 10, 0) maps to ego (+10, 0, 1.25); pick (3, 10, 0) so |y|>1.06
+    l1 = np.array([[3.0, 10.0, 0.0, 1.0], [-4.0, 12.0, 0.5, 1.0]], dtype=np.float32)
+    r1 = np.array([[10.0, 0.0, 0.0, 5.0]], dtype=np.float32)  # depth=10, alt=0, az=0, vel=5
+    buf.push(l1, None, [r1, None, None, None], speed_mps=10.0, yaw_deg=0.0, sim_time=0.0)
+    buf.push(l1, None, [r1, None, None, None], speed_mps=10.0, yaw_deg=0.0, sim_time=0.05)
+    cloud, rad = buf.accumulated()
+    assert cloud.ndim == 2 and cloud.shape[1] == 3 and len(cloud) > 0
+    assert rad.shape == (300, 5) and rad.dtype == np.float32
+    assert rad[0, 3] == pytest.approx(5.0) and rad[0, 4] == 0.0
+    # Base64 round-trip
+    dec = tfv6_sensors.decode_npy_b64(tfv6_sensors.encode_npy_b64(cloud))
+    assert np.array_equal(dec, cloud)

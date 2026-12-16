@@ -71,6 +71,17 @@ def has_plan(addr):
         return False
 
 
+def tfv6_info(addr) -> dict:
+    """Query /tfv6_health on the perception service to discover checkpoint, LiDAR/Radar and camera count."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{addr}/tfv6_health", timeout=5) as r:
+            out = json.loads(r.read())
+            return out if isinstance(out, dict) and out.get("ok") else {}
+    except OSError:
+        return {}
+
+
 def probe(addr, *args, wait=None, timeout=None):
     cmd = [sys.executable, "-m", "reins.client", addr]
     if wait:
@@ -123,11 +134,20 @@ def main(argv=None):
     if agent and not agent.available():
         sys.exit(f"{agent.cli} is not on PATH")
 
-    print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}\n    session: {session}")
+    tf_info = tfv6_info(perception) if cfg["bev"] else {}
+    use_lidar = bool(tf_info.get("use_lidar", False))
+    use_radar = bool(tf_info.get("use_radar", False))
+    num_tf_cams = int(tf_info.get("num_cameras", 6))
+    print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}"
+          + (f" [tfv6={tf_info.get('checkpoint', '?')} lidar={int(use_lidar)} radar={int(use_radar)}]" if cfg["bev"] else "")
+          + f"\n    session: {session}")
     env = {**os.environ, "BENCHMARK": a.benchmark, "ACCESS": cfg["track"], "GPU_RANK": str(a.gpu),
            "CARLA_PORT": str(a.carla_port), "PROBE_PORT": str(a.probe_port), "PID_PRESET": "plus",
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
            "TFV6_CAMERAS": "1" if cfg["bev"] else "0",
+           "TFV6_LIDAR": "1" if use_lidar else "0",
+           "TFV6_RADAR": "1" if use_radar else "0",
+           "TFV6_NUM_CAMERAS": str(num_tf_cams),
            "TFV6_CRUISE_ADDR": perception if a.guarded_cruise else ""}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
     with (session / "launcher.log").open("w") as log:
@@ -153,6 +173,7 @@ def main(argv=None):
 
     meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
                 perception_addr=perception, guarded_cruise=bool(a.guarded_cruise),
+                tfv6_checkpoint=tf_info.get("checkpoint", ""), tfv6_lidar=use_lidar, tfv6_radar=use_radar,
                 started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
     if agent is None:
         meta.update(agent="none (route follower)")
