@@ -129,6 +129,58 @@ def test_gemini_events_and_offloads(tmp_path):
     assert not list(a.events(step("read_file", {"Path": bad})))[0].allowed_extra
 
 
+def test_gemini_direct_image_read_file_and_hook_isolation(tmp_path):
+    import subprocess, sys
+    from reins.mcp_server import TOOLS, command as mcp_cmd
+    s, code = session(tmp_path)
+    frame = s / "frames" / "frame_00000"
+    frame.mkdir()
+    cam = frame / "CAM_FRONT.jpg"
+    cam.write_bytes(b"jpg")
+    cams_json = s / "frames" / "cameras.json"
+    cams_json.write_text("{}")
+    bev = code / "bev_latest.png"
+    bev.write_bytes(b"png")
+    script = code / "analyze.py"
+    script.write_text("print(1)\n")
+    evil_link = frame / "evil.jpg"
+    evil_link.symlink_to(s / "session.json")
+
+    home = tmp_path / "home"
+    work = home / "work"
+    work.mkdir(parents=True)
+    a = agents.get("gemini")
+    a.brain = home / ".gemini/antigravity-cli/brain"
+    a.brain.mkdir(parents=True)
+
+    # Preflight must NOT allow frames/ or code/ image reads.
+    a.prepare(home, work, mcp_cmd(s, "127.0.0.1:9999", code, preflight=True), ("probe", "read"))
+    assert a.frames is None and a.code is None
+
+    # Drive phase allows direct image read_file under frames/ and code/, denies everything else.
+    a.prepare(home, work, mcp_cmd(s, "127.0.0.1:9999", code), TOOLS)
+    hook = home / "pre_tool_hook.py"
+
+    def ask_hook(name, args):
+        payload = json.dumps({"toolCall": {"name": name, "args": args}})
+        out = subprocess.check_output([sys.executable, str(hook)], input=payload, text=True)
+        return json.loads(out)["decision"]
+
+    def check_stream(path):
+        row = {"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE",
+               "tool_name": "read_file", "tool_info": {"parameters": {"Path": str(path)}}}}
+        return list(a.events(row))[0].allowed_extra
+
+    for allowed_path in (cam, bev, a.brain / "c/.system_generated/steps/1/output.txt"):
+        assert ask_hook("read_file", {"Path": str(allowed_path)}) == "allow"
+        assert check_stream(allowed_path)
+
+    for denied_path in (s / "session.json", cams_json, script, evil_link, Path("/etc/hostname"),
+                        frame / "../../session.json"):
+        assert ask_hook("read_file", {"Path": str(denied_path)}) == "deny"
+        assert not check_stream(denied_path)
+
+
 def test_stateless_mission_log_initial_percept_and_max_advances(tmp_path, monkeypatch):
     s, code = session(tmp_path)
     frame = s / "frames" / "frame_00000"

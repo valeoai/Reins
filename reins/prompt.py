@@ -249,15 +249,16 @@ def _format_history_lines(history: list[dict]) -> str:
 def build_stateless_tick(prefix: str, tick_idx: int, percept_reply: dict, mission_log: str,
                          recent_history: list[dict], code_files: list[str],
                          pre_analysis: str = "", code_images: list[str] | None = None,
-                         reminder: str = "") -> tuple[str, str]:
+                         code_dir: str = "", reminder: str = "") -> tuple[str, str]:
     """Build (full_prompt, dynamic_suffix) for one spawn."""
     import json
     status = percept_reply.get("status") or {}
     step = status.get("step", "?")
     ticks_left = status.get("ticks_left", "?")
+    code_hdr = f"## Persistent Code Directory Files{f' ({code_dir})' if code_dir else ''}\n"
     parts = [
         f"\n---\n# Current Spawn State (Spawn #{tick_idx + 1}, sim step {step}, ticks_left={ticks_left})\n",
-        "## Persistent Code Directory Files\n" + (
+        code_hdr + (
             ", ".join(code_files) if code_files else "(none yet — save your reusable script as analyze.py)"
         ),
         "## Recent Decisions & Kinematic Outcomes (last 3)\n" + _format_history_lines(recent_history),
@@ -270,7 +271,8 @@ def build_stateless_tick(prefix: str, tick_idx: int, percept_reply: dict, missio
     if pre_analysis:
         img_note = ""
         if code_images:
-            img_note = "\nGenerated images in code dir (readable directly with read tool): " + ", ".join(code_images)
+            img_paths = [str(Path(code_dir) / name) if code_dir else name for name in code_images]
+            img_note = "\nGenerated images in code dir: " + ", ".join(img_paths)
         parts.append("## Pre-run `analyze.py` Output (already executed on this frame)\n```\n" +
                      pre_analysis.strip() + "\n```" + img_note)
     if reminder:

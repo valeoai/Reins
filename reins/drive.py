@@ -263,7 +263,8 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
             active_prefix = prefix if tick_idx == 0 else cont_prefix
             full_prompt, suffix = prompt_mod.build_stateless_tick(
                 active_prefix, tick_idx, percept_reply, mission_text, recent_history,
-                _list_user_code(code), pre_analysis=pre_out, code_images=code_imgs, reminder=reminder,
+                _list_user_code(code), pre_analysis=pre_out, code_images=code_imgs,
+                code_dir=str(code), reminder=reminder,
             )
             (ticks_dir / f"tick_{tick_idx:03d}_suffix.txt").write_text(suffix)
 
