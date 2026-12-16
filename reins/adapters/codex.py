@@ -15,7 +15,7 @@ from reins.mcp_server import REPO
 class Codex(Agent):
     name = "codex"
     cli = "codex"
-    tool_names = {t: "carla." + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: "carla." + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
 
     def logged_in(self):
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
