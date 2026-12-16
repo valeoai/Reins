@@ -60,6 +60,17 @@ def has_scene(addr):
         return False
 
 
+def has_plan(addr):
+    req = urllib.request.Request(f"http://{addr}/plan", data=b"{}", method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=10)
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code != 404
+    except OSError:
+        return False
+
+
 def probe(addr, *args, wait=None, timeout=None):
     cmd = [sys.executable, "-m", "reins.client", addr]
     if wait:
@@ -86,8 +97,12 @@ def main(argv=None):
                    help="spawn a fresh agent every N advancing decisions with persistent mission_log.md (0 = off)")
     p.add_argument("--max-context", type=int, default=0,
                    help="spawn a fresh agent with mission_log.md once active context reaches this many tokens (0 = off)")
+    p.add_argument("--guarded-cruise", action="store_true",
+                   help="enable guarded closed-loop TransFuser v6 autopilot (`tfv6_cruise`) with LLM fallback (requires --config bev)")
     a = p.parse_args(argv)
     cfg = CONFIGS[a.config]
+    if a.guarded_cruise and not cfg["bev"]:
+        sys.exit("--guarded-cruise requires --config bev (TransFuser v6 camera ring and /plan service)")
 
     session = (a.session or REPO / "sessions" /
                f"{datetime.datetime.now():%Y%m%d_%H%M%S}_route_{a.route}_{a.config}").resolve()
@@ -101,6 +116,8 @@ def main(argv=None):
                  + (" with the BEV segmentation service" if cfg["bev"] else ""))
     if cfg["bev"] and not has_scene(perception):
         sys.exit(f"the perception service at {perception} has no BEV segmentation service (--tfv6-addr)")
+    if a.guarded_cruise and not has_plan(perception):
+        sys.exit(f"the perception service at {perception} has no TFv6 /plan endpoint (restart perception & tfv6 servers)")
 
     agent = agents.get(a.agent) if a.agent != "none" else None
     if agent and not agent.available():
@@ -110,7 +127,8 @@ def main(argv=None):
     env = {**os.environ, "BENCHMARK": a.benchmark, "ACCESS": cfg["track"], "GPU_RANK": str(a.gpu),
            "CARLA_PORT": str(a.carla_port), "PROBE_PORT": str(a.probe_port), "PID_PRESET": "plus",
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
-           "TFV6_CAMERAS": "1" if cfg["bev"] else "0"}
+           "TFV6_CAMERAS": "1" if cfg["bev"] else "0",
+           "TFV6_CRUISE_ADDR": perception if a.guarded_cruise else ""}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
     with (session / "launcher.log").open("w") as log:
         launcher = subprocess.Popen(["bash", str(REPO / "scripts/run_session.sh"), a.route, str(session)],
@@ -134,7 +152,8 @@ def main(argv=None):
         abort(f"session reports access={access}, expected {cfg['track']}")
 
     meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
-                perception_addr=perception, started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+                perception_addr=perception, guarded_cruise=bool(a.guarded_cruise),
+                started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
     if agent is None:
         meta.update(agent="none (route follower)")
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
@@ -152,15 +171,17 @@ def main(argv=None):
     if chunked:
         text = prompt.build_stateless_prefix(agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
                                              cfg["library"], cfg["bev"], cfg["track"] == "privileged",
-                                             reset_every=a.reset_every, max_context=a.max_context)
+                                             reset_every=a.reset_every, max_context=a.max_context,
+                                             guarded_cruise=a.guarded_cruise)
         cont_text = prompt.build_stateless_continuation_prefix(
             agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
             cfg["library"], cfg["bev"], cfg["track"] == "privileged",
             reset_every=a.reset_every, max_context=a.max_context,
+            guarded_cruise=a.guarded_cruise,
         )
     else:
         text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
-                            cfg["bev"], cfg["track"] == "privileged")
+                            cfg["bev"], cfg["track"] == "privileged", guarded_cruise=a.guarded_cruise)
         cont_text = ""
         (session / "prompt.txt").write_text(text)
     (session / "driver.json").write_text(json.dumps(meta, indent=1))

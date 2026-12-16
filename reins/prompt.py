@@ -54,6 +54,43 @@ BEV = """This session also runs TransFuser v6 perception: lib/scene.py (see the 
 boxes and a bird's-eye map of road, lane markings and traffic lights.
 """
 
+GUARDED_CRUISE = """
+## Dual-System Guarded Autopilot (`tfv6_cruise`)
+This session provides a fast System-1 closed-loop autopilot command: `tfv6_cruise` (powered by the
+3-model TransFuser v6 ensemble running at 5 Hz on live cameras + speedometer + sparse GPS route).
+- **Use `tfv6_cruise` by default for routine driving** (straight/curved lane following, normal car
+  following, cruising between events): e.g.
+  `probe(command="tfv6_cruise", arguments={"max_ticks": 200, "percept": true, "why": "..."})`.
+  Optional parameters: `max_ticks` (1–600, default 200 = 10 s), `max_speed` (default 10.0 m/s cap),
+  `wake_on_signal` (default true), `wake_on_maneuver` (default true), `wake_on_hazard` (default true),
+  `max_speed_std` (default 1.8 m/s), `max_route_spread` (default 1.2 m), `stall_ticks` (default 40).
+- **Automatic System-2 fallback:** `tfv6_cruise` monitors sensors-only watchdogs every 4 ticks (0.2 s) and
+  immediately pauses and returns control (`reason: "tfv6_guard:<trigger>"` plus `result.tfv6_cruise`)
+  whenever it detects:
+  - `hazard_ahead`: pedestrian, cyclist, cone/obstacle, emergency vehicle (`special`), or stopped lane-blocker.
+  - `signal_ahead`: red traffic light or stop sign within 24 m.
+  - `ensemble_uncertain`: the 3 TransFuser checkpoints disagree on speed or path.
+  - `maneuver_ahead`: upcoming non-lane-follow route command (`LEFT`/`RIGHT`/`CHANGELANE*`) within 22 m.
+  - `stalled`: speed < 0.3 m/s for 40 cruise ticks (2 s).
+- **Waiting at red lights (`hold(..., wake_on_green=true)`):** Once stopped cleanly before a red
+  traffic light, do NOT poll `hold(ticks=60)` twenty times! Instead call
+  `probe(command="hold", arguments={"ticks": 1500, "wake_on_green": true, "percept": true, "why": "..."})`.
+  It holds full brake, polls TransFuser v6 every 1.0 s, and immediately wakes you
+  (`reason: "tfv6_guard:signal_green"` or `"tfv6_guard:hazard_ahead"`) the moment the light turns
+  green or an emergency vehicle appears.
+- **How to combine System 1 & System 2:** When `tfv6_cruise` wakes you on a guard trigger, inspect the
+  scene and handle the non-routine event yourself with `apply_plan` or `hold` (red lights, stop signs,
+  tight turns, blocked-lane overtakes, yielding to pedestrians/emergency vehicles; when woken on
+  `ensemble_uncertain` with a fast vehicle closing from behind, check `CAM_BACK` for flashing police
+  or ambulance lights). Once clear and back in routine lane-following, delegate back to `tfv6_cruise`
+  instead of micromanaging open road with short 20-tick `apply_plan` bursts. If you just cleared a
+  stop sign or want TFv6 to finish a gentle maneuver without re-triggering, drive 15–25 ticks past it
+  with `apply_plan` (or pass `wake_on_signal=false` / `wake_on_maneuver=false` for a short 30–50 tick burst).
+"""
+
+GUARDED_CRUISE_SHORT = """- **Guarded Autopilot (`tfv6_cruise` & `hold(wake_on_green=true)`):** Delegate routine lane/car following to `tfv6_cruise(max_ticks=200, percept=true, why=...)` instead of short `apply_plan` bursts. Once stopped at a red light, use `hold(ticks=1500, wake_on_green=true, percept=true, why=...)` instead of polling 60 ticks at a time (it wakes automatically on green or emergency vehicles). Handle tricky moments with `apply_plan`/`hold`, then return to `tfv6_cruise` once clear.
+"""
+
 PRIVILEGED = """
 This session has the privileged extras (OPERATOR_GUIDE.md §8e): every actor's type and how it
 treats you, the scorer's rules with its live state, the scenarios ahead, and the predict and
@@ -62,7 +99,7 @@ plan_check commands for where your own car will go.
 
 
 def build(agent, leaderboard: str, track: str, perception_addr: str = "", library=False, bev=False,
-          privileged=False) -> str:
+          privileged=False, guarded_cruise=False) -> str:
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
     text = BASE.format(leaderboard=leaderboard, track=track, probe=n["probe"], read=n["read"], only=only)
@@ -75,6 +112,8 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
         text += LIBRARY
     if bev:
         text += BEV
+    if guarded_cruise:
+        text += GUARDED_CRUISE
     return text
 
 
@@ -175,7 +214,8 @@ def _chunk_notes(reset_every: int, write_mission_log: str, max_context: int = 0)
 
 
 def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
-                           bev=False, privileged=False, reset_every: int = 1, max_context: int = 0) -> str:
+                           bev=False, privileged=False, reset_every: int = 1, max_context: int = 0,
+                           guarded_cruise: bool = False) -> str:
     """Full Spawn #1 prompt prefix with all reference docs inlined."""
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
@@ -205,6 +245,8 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
         text += "A perception library is already installed at lib (its README.md is inlined below).\n"
     if bev:
         text += BEV
+    if guarded_cruise:
+        text += GUARDED_CRUISE
 
     sections = [
         ("driving_loop.md", DOCS["driving_loop"]),
@@ -220,7 +262,7 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
 
 def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, perception_addr: str = "",
                                         library=False, bev=False, privileged=False, reset_every: int = 1,
-                                        max_context: int = 0) -> str:
+                                        max_context: int = 0, guarded_cruise: bool = False) -> str:
     """Slim prompt prefix for spawns >= 2 (avoids re-paying 30k uncached doc tokens per spawn)."""
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
@@ -241,6 +283,8 @@ def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, per
         run_script=n["run_script"], write_mission_log=n["write_mission_log"],
         only=only, addr=perception_addr or "127.0.0.1:8795",
     )
+    if guarded_cruise:
+        text += GUARDED_CRUISE_SHORT
     if privileged:
         text += PRIVILEGED
     return text
@@ -261,9 +305,12 @@ def _format_history_lines(history: list[dict]) -> str:
         rem = rt.get("distance_remaining_m")
         why = str(args.get("why") or "").replace("\n", " ")[:180]
         tgt = f" tgt_v={args['target_speed']}" if "target_speed" in args else ""
+        req_t = args.get("ticks", args.get("max_ticks", "?"))
+        tc = res.get("tfv6_cruise") or {}
+        detail = f" [{tc['trigger_detail']}]" if tc.get("trigger_detail") else ""
         lines.append(
-            f"- {cmd}{tgt} req_ticks={args.get('ticks', '?')} -> adv={res.get('ticks_advanced', '?')} "
-            f"({res.get('reason', '?')}), end_step={st.get('step', '?')}, v={spd} m/s, "
+            f"- {cmd}{tgt} req_ticks={req_t} -> adv={res.get('ticks_advanced', '?')} "
+            f"({res.get('reason', '?')}{detail}), end_step={st.get('step', '?')}, v={spd} m/s, "
             f"lat={lat} m, rem={rem} m | why: {why}"
         )
     return "\n".join(lines)
