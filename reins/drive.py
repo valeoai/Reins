@@ -31,7 +31,7 @@ class IsolationError(RuntimeError):
 
 
 def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin_text, allowed, timeout=None,
-              usage_out=None):
+              usage_out=None, context_file: Path | None = None):
     """Stream the agent's events to `transcript`; return (exit code, tool results, final text)."""
     results, final = [], None
     with transcript.open("w") as out, stderr.open("w") as err, subprocess.Popen(
@@ -48,6 +48,10 @@ def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin
                 if row is None:
                     continue
                 final = agent.final_text(row) or final
+                if context_file is not None:
+                    ctx = agent.context_tokens(row)
+                    if ctx:
+                        context_file.write_text(str(ctx))
                 if usage_out is not None:
                     u = agent.usage(row)
                     if u:
@@ -190,9 +194,9 @@ def _prerun_analyze(session: Path, code: Path, perception: str, frames_dir: str)
 
 
 def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, perception: str, model: str,
-                    effort: str, prefix: str, continuation_prefix: str = "", reset_every: int = 1,
-                    max_spawns: int = 500) -> int:
-    """Drive a route by spawning a fresh agent every `reset_every` decisions with persistent mission_log.md."""
+                    effort: str, prefix: str, continuation_prefix: str = "", reset_every: int = 0,
+                    max_context: int = 0, max_spawns: int = 500) -> int:
+    """Drive a route by spawning a fresh agent per chunk (decision cap and/or context-token cap) with mission_log.md."""
     session, code = session.resolve(), code.resolve()
     ticks_dir = session / "ticks"
     logs_dir = session / "mission_logs"
@@ -215,9 +219,11 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
 
         initial_percept_path = home / "initial_percept.json"
         step_state_path = home / "step_state.json"
+        context_file_path = home / "context_tokens.txt"
         mcp_argv = mcp_server.command(
             session, addr, code, perception,
-            mission_log=True, max_advances=reset_every,
+            mission_log=True, max_advances=reset_every, max_context=max_context,
+            context_file=context_file_path, auto_analyze=True,
             initial_percept=initial_percept_path, step_state=step_state_path,
         )
         allowed = set(mcp_server.TOOLS_WITH_MISSION_LOG)
@@ -228,14 +234,15 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
         meta.update(
             agent=agent.name, agent_cli=agent.version(), model=model,
             reasoning_effort=effort or "model-default", isolation_check="passed",
-            mode="stateless_mission_log_v2", reset_every=reset_every,
+            mode="stateless_mission_log_v3", reset_every=reset_every, max_context=max_context,
             static_prefix_sha256=hashlib.sha256(prefix.encode()).hexdigest(),
             continuation_prefix_sha256=hashlib.sha256(cont_prefix.encode()).hexdigest(),
             driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
                                 for k, p in mcp_server.DOCS.items()},
         )
         meta_path.write_text(json.dumps(meta, indent=1))
-        print(f"    {agent.name} isolation check passed; driving (chunked reset_every={reset_every})", flush=True)
+        print(f"    {agent.name} isolation check passed; driving (chunked reset_every={reset_every}, max_context={max_context})",
+              flush=True)
 
         recent_history: list[dict] = []
         no_advance_streak = 0
@@ -253,6 +260,7 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
             initial_percept_path.write_text(json.dumps(percept_reply, separators=(",", ":")))
             if step_state_path.exists():
                 step_state_path.unlink()
+            context_file_path.write_text("0")
 
             pre_out, code_imgs = ("", [])
             if tick_idx > 0:
@@ -273,7 +281,8 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
             tick_usage: dict[str, int] = {}
             rc, _, final = run_agent(
                 agent, agent.command(home, full_prompt, model, effort), env, work,
-                t_jsonl, t_stderr, agent.stdin(full_prompt), allowed, usage_out=tick_usage,
+                t_jsonl, t_stderr, agent.stdin(full_prompt), allowed,
+                usage_out=tick_usage, context_file=context_file_path,
             )
             last_rc = rc
             with combined_transcript.open("a") as ct:

@@ -226,6 +226,31 @@ def test_stateless_mission_log_initial_percept_and_max_advances(tmp_path, monkey
     d2.call("write_mission_log", {"content": "# Updated\nAfter advance"})
     assert (code / "mission_log.md").read_text() == "# Updated\nAfter advance"
 
+    # Context-token cap triggers _reins_tick_done and auto_analyze runs analyze.py on percept replies.
+    ctx_file = tmp_path / "ctx.txt"
+    ctx_file.write_text("40000")
+    (code / "analyze.py").write_text("import sys\nprint('AUTO_OK', sys.argv[1])\n")
+
+    class PerceptStub:
+        def __init__(self, addr):
+            pass
+        def call(self, cmd, **kwargs):
+            return {"ok": True, "result": {"reason": "ticks", "ticks_advanced": 10},
+                    "status": {"step": 20}, "frames_dir": str(frame), "files": [cam.name]}
+        def close(self):
+            pass
+
+    monkeypatch.setattr("reins.mcp_server.ProbeClient", PerceptStub)
+    d3 = DriverTools(s, "127.0.0.1:9999", code, mission_log=True, max_context=90_000,
+                     context_file=ctx_file, auto_analyze=True, step_state=step_state)
+    ra = json.loads(d3.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "a"}})[0]["text"])
+    assert "AUTO_OK" in ra.get("_reins_analyze_stdout", "") and "_reins_tick_done" not in ra
+    ctx_file.write_text("95000")
+    rb = json.loads(d3.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "b"}})[0]["text"])
+    assert rb.get("_reins_tick_done") is True
+    with pytest.raises(PermissionError):
+        d3.call("probe", {"command": "apply_plan", "arguments": {"ticks": 10, "why": "c"}})
+
 
 @pytest.mark.parametrize("name", sorted(agents.AGENTS))
 def test_stateless_prompt_prefix_inlines_docs_and_is_stable(name):

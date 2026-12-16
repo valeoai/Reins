@@ -81,6 +81,10 @@ class Agent:
         """Token usage dict reported on this streamed row, if any."""
         return None
 
+    def context_tokens(self, row: Dict) -> Optional[int]:
+        """Active context size (input + cache_read) reported on an intermediate turn, if any."""
+        return None
+
     # helpers -----------------------------------------------------------------------------------------
     @staticmethod
     def parse(line: str) -> Optional[Dict]:

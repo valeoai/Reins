@@ -99,9 +99,11 @@ of driving_loop. Map shell and file-reading examples in those documents to the c
 2. **Write a reusable `analyze.py` on Spawn #1:** Your private code directory persists across all
    spawns. Save your primary scene-analysis script as `analyze.py` taking `<frames_dir>` as its first
    CLI argument (`sys.argv[1]`) and printing concise metric ego-frame tables (TFv6 boxes/velocities,
-   lane fit, clearances, optional `bev_latest.png`). On every subsequent spawn, the harness will
-   **automatically pre-run `analyze.py <frames_dir>`** and include its output at the bottom of your
-   prompt so you wake up with full metric awareness on turn 0.
+   lane fit, clearances) AND saving **one compact tiled composite PNG** (`scene_view.png`: `CAM_FRONT`
+   on top + downscaled `CAM_BACK` and BEV below) so you only need to view **1 image** per routine step.
+   The harness **automatically runs `analyze.py <frames_dir>`** both before every subsequent spawn AND
+   inside every intermediate `apply_plan(..., percept=true)` reply (`_reins_analyze_stdout` and
+   `_reins_code_images`) — do NOT manually re-run `analyze.py` on a frame that was already analyzed!
 3. **Driving loop within this spawn ({step_limit_phrase}):**
    {multi_step_note}
    - Each advancing reply includes `_reins_advances_remaining` (or `_reins_tick_done: true` on the
@@ -139,12 +141,14 @@ and pre-run `analyze.py` output are all attached below.
   fits lane edges, `lib/objects.py` calls Depth Pro 2 + SAM 3 at `http://{addr}`, `lib/zoom.py` crops.
 
 ## Anti-Paranoia & Efficiency Rules (IMPORTANT)
-- **Trust your prior self & pre-run `analyze.py`:** The `mission_log.md`, kinematic tail, and
-  pre-run `analyze.py` output below are fresh from THIS exact paused step. Do NOT re-run `analyze.py`
-  on the same frame or re-read static docs.
-- **Lean visual check:** Open `CAM_FRONT.jpg` (and `bev_latest.png` if freshly generated) first.
-  Skip opening `CAM_BACK`, side cameras, zoom crops, or `clearance` unless `analyze.py`, `mission_log`,
-  or `CAM_FRONT` indicates a rear/lateral hazard, lane change, emergency vehicle, or ambiguous signal.
+- **Trust your prior self & auto-run `analyze.py`:** The `mission_log.md`, kinematic tail, and
+  pre-run `analyze.py` output below (and `_reins_analyze_stdout` / `_reins_code_images` returned on
+  intermediate `apply_plan(percept=true)` replies) are fresh from THIS exact paused step. Do NOT
+  re-run `analyze.py` on the same frame or re-read static docs.
+- **Lean single-image visual check:** If `analyze.py` generated a tiled `scene_view.png` (listed in
+  `_reins_code_images`), open ONLY that 1 image with `read_file`; otherwise open `CAM_FRONT.jpg` first.
+  Skip opening separate side/rear cameras or zoom crops unless `analyze.py` or `mission_log` flags
+  a rear/lateral hazard, lane change, emergency vehicle, or ambiguous light/sign.
 - **Drive {step_limit_phrase}:** {multi_step_note}
 - **Handoff:** {handoff_timing} Keep `mission_log.md` <= 2 KB (compact bullets: Maneuver, Tracked
   Actors, Timers & Signals, Scripts, Next Check). When `_reins_tick_done` is returned (or `route_end`),
@@ -152,27 +156,39 @@ and pre-run `analyze.py` output are all attached below.
 """
 
 
-def _chunk_notes(reset_every: int, write_mission_log: str) -> tuple[str, str]:
-    if reset_every == 1:
+def _chunk_notes(reset_every: int, write_mission_log: str, max_context: int = 0) -> tuple[str, str]:
+    if reset_every == 1 and not max_context:
         return (
             "Issue ONE advancing command (`apply_plan`/`hold`/`set_control`) without `percept: true` (the harness fetches the next percept automatically).",
             f"Call `{write_mission_log}` right before committing your single advancing command (you may update it once more after if surprised).",
         )
+    if reset_every > 1:
+        ctx_note = f" (or earlier if context reaches {max_context // 1000}k tokens)" if max_context else ""
+        return (
+            f"You have up to {reset_every} advancing decisions in this spawn{ctx_note}. Pass `percept: true` on `apply_plan` — the harness automatically runs `analyze.py` on each new frame and attaches `_reins_analyze_stdout` + `_reins_code_images` directly to the reply. On the final decision (`_reins_advances_remaining == 1`), you may omit `percept: true`.",
+            f"Do NOT call `{write_mission_log}` on intermediate decisions. Call `{write_mission_log}` ONCE when `_reins_tick_done: true` is returned (or right before your final decision), then end your turn.",
+        )
     return (
-        f"You have {reset_every} advancing decisions in this spawn. On decisions 1..{reset_every - 1}, pass `percept: true` on `apply_plan` (and run `analyze.py` on the returned `frames_dir`) to continue smoothly without resetting. On the FINAL decision (#{reset_every}, when `_reins_advances_remaining == 1`), omit `percept: true`.",
-        f"Do NOT call `{write_mission_log}` on intermediate decisions 1..{reset_every - 1}. Call `{write_mission_log}` ONCE on the final decision (#{reset_every}), either right before or right after the final advance returns `_reins_tick_done: true`.",
+        f"Drive continuously with `apply_plan(..., percept=true)` until the harness returns `_reins_tick_done: true` (when context reaches ~{max_context // 1000}k tokens). The harness automatically runs `analyze.py` on each new frame and attaches `_reins_analyze_stdout` + `_reins_code_images` directly to the reply.",
+        f"Do NOT call `{write_mission_log}` on intermediate decisions. When `_reins_tick_done: true` is returned, call `{write_mission_log}` ONCE (<= 2 KB) and end your turn.",
     )
 
 
 def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
-                           bev=False, privileged=False, reset_every: int = 1) -> str:
+                           bev=False, privileged=False, reset_every: int = 1, max_context: int = 0) -> str:
     """Full Spawn #1 prompt prefix with all reference docs inlined."""
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
-    step_phrase = "decision" if reset_every == 1 else f"{reset_every} decisions"
-    step_limit_phrase = "ONE advancing decision" if reset_every == 1 else f"up to {reset_every} advancing decisions"
+    if reset_every == 1 and not max_context:
+        step_phrase, step_limit_phrase = "decision", "ONE advancing decision"
+    elif reset_every > 1:
+        step_phrase = f"{reset_every} decisions" + (f" or {max_context // 1000}k tokens" if max_context else "")
+        step_limit_phrase = f"up to {reset_every} advancing decisions"
+    else:
+        step_phrase = f"~{max_context // 1000}k context tokens"
+        step_limit_phrase = "decisions until `_reins_tick_done: true`"
     lib_ref = ", and lib/README.md" if library else ""
-    multi_note, handoff_timing = _chunk_notes(reset_every, n["write_mission_log"])
+    multi_note, handoff_timing = _chunk_notes(reset_every, n["write_mission_log"], max_context=max_context)
     text = STATELESS_BASE.format(
         leaderboard=leaderboard, track=track, step_phrase=step_phrase,
         step_limit_phrase=step_limit_phrase, lib_ref=lib_ref,
@@ -203,13 +219,20 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
 
 
 def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, perception_addr: str = "",
-                                        library=False, bev=False, privileged=False, reset_every: int = 1) -> str:
+                                        library=False, bev=False, privileged=False, reset_every: int = 1,
+                                        max_context: int = 0) -> str:
     """Slim prompt prefix for spawns >= 2 (avoids re-paying 30k uncached doc tokens per spawn)."""
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
-    step_phrase = "decision" if reset_every == 1 else f"{reset_every} decisions"
-    step_limit_phrase = "ONE advancing decision" if reset_every == 1 else f"up to {reset_every} advancing decisions"
-    multi_note, handoff_timing = _chunk_notes(reset_every, n["write_mission_log"])
+    if reset_every == 1 and not max_context:
+        step_phrase, step_limit_phrase = "decision", "ONE advancing decision"
+    elif reset_every > 1:
+        step_phrase = f"{reset_every} decisions" + (f" or {max_context // 1000}k tokens" if max_context else "")
+        step_limit_phrase = f"up to {reset_every} advancing decisions"
+    else:
+        step_phrase = f"~{max_context // 1000}k context tokens"
+        step_limit_phrase = "decisions until `_reins_tick_done: true`"
+    multi_note, handoff_timing = _chunk_notes(reset_every, n["write_mission_log"], max_context=max_context)
     text = CONTINUATION_BASE.format(
         leaderboard=leaderboard, track=track, step_phrase=step_phrase,
         step_limit_phrase=step_limit_phrase,

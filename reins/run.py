@@ -83,7 +83,9 @@ def main(argv=None):
     p.add_argument("--gpu", type=int, default=int(os.environ.get("GPU_RANK", 0)))
     p.add_argument("--load-timeout", type=int, default=900)
     p.add_argument("--reset-every", type=int, default=0,
-                   help="spawn a fresh agent every N advancing decisions with persistent mission_log.md (0 = single session)")
+                   help="spawn a fresh agent every N advancing decisions with persistent mission_log.md (0 = off)")
+    p.add_argument("--max-context", type=int, default=0,
+                   help="spawn a fresh agent with mission_log.md once active context reaches this many tokens (0 = off)")
     a = p.parse_args(argv)
     cfg = CONFIGS[a.config]
 
@@ -146,13 +148,15 @@ def main(argv=None):
     code.mkdir()
     if cfg["library"]:
         shutil.copytree(LIBRARY, code / "lib", ignore=shutil.ignore_patterns("__pycache__"))
-    if a.reset_every > 0:
+    chunked = a.reset_every > 0 or a.max_context > 0
+    if chunked:
         text = prompt.build_stateless_prefix(agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
                                              cfg["library"], cfg["bev"], cfg["track"] == "privileged",
-                                             reset_every=a.reset_every)
+                                             reset_every=a.reset_every, max_context=a.max_context)
         cont_text = prompt.build_stateless_continuation_prefix(
             agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
-            cfg["library"], cfg["bev"], cfg["track"] == "privileged", reset_every=a.reset_every,
+            cfg["library"], cfg["bev"], cfg["track"] == "privileged",
+            reset_every=a.reset_every, max_context=a.max_context,
         )
     else:
         text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
@@ -162,9 +166,10 @@ def main(argv=None):
     (session / "driver.json").write_text(json.dumps(meta, indent=1))
     confinement_check(session, code, perception) or abort("the code tool is not confined")
     try:
-        if a.reset_every > 0:
+        if chunked:
             rc = drive_stateless(agent, session, addr, code, perception, a.model, a.effort, text,
-                                 continuation_prefix=cont_text, reset_every=a.reset_every)
+                                 continuation_prefix=cont_text, reset_every=a.reset_every,
+                                 max_context=a.max_context)
         else:
             rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
     except IsolationError as e:

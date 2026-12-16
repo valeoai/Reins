@@ -210,3 +210,13 @@ class Gemini(Agent):
             if isinstance(u, dict):
                 return {k: int(v) for k, v in u.items() if isinstance(v, (int, float))}
         return None
+
+    def context_tokens(self, row):
+        if row.get("event") == "step_update":
+            su = row.get("step_update") or {}
+            if su.get("step_type") == "agent_response" and su.get("state") == "DONE":
+                u = su.get("usage") or {}
+                ctx = int(u.get("input_tokens", 0) or 0) + int(u.get("cache_read_tokens", 0) or 0)
+                if ctx > 0:
+                    return ctx
+        return None
