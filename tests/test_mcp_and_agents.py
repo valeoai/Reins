@@ -273,3 +273,36 @@ def test_stateless_prompt_prefix_inlines_docs_and_is_stable(name):
     )
     assert p1.startswith(prefix) and p2.startswith(cont)
     assert "analyze.py" in p2 and "memo" in p2 and "TFV6: 0 vehicles" in p2 and "bev_latest.png" in p2
+
+
+def test_context_tokens_and_usage_parity_across_adapters():
+    # Claude: exact per-turn context from assistant message.usage, cumulative usage on result.
+    cl = agents.get("claude")
+    assert cl.context_tokens({
+        "type": "assistant",
+        "message": {"usage": {"input_tokens": 120, "cache_creation_input_tokens": 6000, "cache_read_input_tokens": 85000}},
+    }) == 91120
+    assert cl.usage({
+        "type": "result",
+        "usage": {"input_tokens": 500, "cache_creation_input_tokens": 12000, "cache_read_input_tokens": 200000, "output_tokens": 4000},
+    })["cache_read_input_tokens"] == 200000
+
+    # Codex: running token estimate seeded from stdin prompt + streamed item.completed + exact turn.completed usage.
+    cx = agents.get("codex")
+    cx.stdin("x" * 4000)  # ~1000 + 1000 overhead = 2000
+    assert cx.context_tokens({"type": "turn.started"}) == 2000
+    c1 = cx.context_tokens({
+        "type": "item.completed",
+        "item": {"type": "mcp_tool_call", "arguments": {"path": "CAM_FRONT.jpg"},
+                 "result": {"content": [{"type": "image", "data": "abc"}, {"type": "text", "text": "y" * 400}]}},
+    })
+    assert c1 > 3600
+    assert cx.usage({"type": "turn.completed", "usage": {"input_tokens": 50000, "cached_input_tokens": 40000, "output_tokens": 1200}})["cached_input_tokens"] == 40000
+
+    # Gemini: exact per-turn context from step_update DONE usage.
+    gm = agents.get("gemini")
+    assert gm.context_tokens({
+        "event": "step_update",
+        "step_update": {"step_type": "agent_response", "state": "DONE",
+                        "usage": {"input_tokens": 3500, "cache_read_tokens": 92000}},
+    }) == 95500
