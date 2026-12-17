@@ -216,6 +216,68 @@ def test_mcp_and_prompt_and_cli_integration():
     with pytest.raises(SystemExit, match="requires --config bev"):
         run.main(["25378", "--agent", "gemini", "--config", "cam", "--guarded-cruise"])
 
+    # Exception guard mode prompt wiring.
+    p_exc = prompt.build_stateless_prefix(
+        gem, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True,
+        max_context=95000, guarded_cruise=True, guard_mode="exception",
+    )
+    assert "Exception Fallback" in p_exc
+    assert "Do NOT cap `max_speed`" in p_exc
+    c_exc = prompt.build_stateless_continuation_prefix(
+        gem, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True,
+        max_context=95000, guarded_cruise=True, guard_mode="exception",
+    )
+    assert "Exception-Only Autopilot" in c_exc
+
+
+def test_exception_guard_mode():
+    cfg = dict(tfv6_guard.EXCEPTION_GUARD_CFG)
+
+    # Routine red light, stop sign, walker, stopped car, and upcoming maneuver do NOT wake in exception mode.
+    p_busy = _base_plan(boxes=[
+        {"class": "walker", "fwd": 10.0, "left": 1.0, "length_m": 0.6, "width_m": 0.6, "speed_mps": 1.0},
+        {"class": "vehicle", "fwd": 8.0, "left": 0.1, "length_m": 4.5, "width_m": 2.0, "speed_mps": 0.0},
+        {"class": "stop_sign", "fwd": 12.0, "left": -3.0, "length_m": 0.5, "width_m": 0.5, "speed_mps": 0.0},
+    ])
+    p_busy["bev_hazards"]["red_light_fwd_m"] = 10.0
+    p_busy["bev_hazards"]["red_light_cells"] = 20
+    trig, _ = tfv6_guard.evaluate_guards(
+        p_busy, speed_mps=4.0, cruise_stall_ticks=0,
+        nav_maneuver={"command": "LEFT", "distance_m": 15.0}, cfg=cfg,
+    )
+    assert trig is None
+
+    # Stopped at a red light for 60 ticks does NOT trigger stall (uses stall_ticks_red=600).
+    trig, _ = tfv6_guard.evaluate_guards(
+        p_busy, speed_mps=0.0, cruise_stall_ticks=60, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig is None
+    # Stuck at a red light for 600 ticks DOES trigger stall.
+    trig, detail = tfv6_guard.evaluate_guards(
+        p_busy, speed_mps=0.0, cruise_stall_ticks=600, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig == "stalled" and "red light" in detail
+
+    # Stopped with NO red light for 60 ticks DOES trigger stall (deadlock/lane blocker).
+    trig, detail = tfv6_guard.evaluate_guards(
+        _base_plan(), speed_mps=0.0, cruise_stall_ticks=60, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig == "stalled" and "red light" not in detail
+
+    # Emergency (`special`) vehicle still wakes immediately even when wake_on_hazard=False.
+    trig, detail = tfv6_guard.evaluate_guards(
+        _base_plan(boxes=[{"class": "special", "fwd": -32.0, "left": 0.5, "length_m": 5.5, "width_m": 2.2}]),
+        speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig == "hazard_ahead" and "special" in detail
+
+    # Ensemble epistemic disagreement still wakes immediately.
+    trig, _ = tfv6_guard.evaluate_guards(
+        _base_plan(speed_std_mps=2.5, member_speeds_mps=[0.0, 5.0, 5.2]),
+        speed_mps=6.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig == "ensemble_uncertain"
+
 
 def test_lidar_radar_transforms_and_buffer():
     # Sensor counts strictly within Bench2Drive & LB2 SENSORS limits (<=8 RGB, <=2 LiDAR, <=4 Radar).

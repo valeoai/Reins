@@ -92,6 +92,51 @@ This session provides a fast System-1 closed-loop autopilot command: `tfv6_cruis
 GUARDED_CRUISE_SHORT = """- **Guarded Autopilot (`tfv6_cruise` & `hold(wake_on_green=true)`):** Delegate routine lane/car following to `tfv6_cruise(max_ticks=200, percept=true, why=...)` instead of short `apply_plan` bursts. Once stopped at a red light, use `hold(ticks=1500, wake_on_green=true, percept=true, why=...)` instead of polling 60 ticks at a time (it wakes automatically on green or emergency vehicles). Handle tricky moments with `apply_plan`/`hold`, then return to `tfv6_cruise` once clear.
 """
 
+GUARDED_CRUISE_EXCEPTION = """
+## Dual-System Autopilot with Exception Fallback (`tfv6_cruise`)
+This session provides a high-capability System-1 closed-loop autopilot command: `tfv6_cruise` (powered
+by the full 3-seed TransFuser v6 ensemble running at 5 Hz on live sensors + speedometer + sparse GPS).
+It autonomously handles lane following, car following, traffic lights, stop signs, turns, merges, and
+highway speeds with **no artificial speed cap**.
+- **Default to `tfv6_cruise` immediately:** Whenever the current scene is normal (including at the start
+  of the route or after a `ticks` wakeup on an open road), call:
+  `probe(command="tfv6_cruise", arguments={"max_ticks": 600, "percept": true, "why": "..."})`.
+  - **Do NOT cap `max_speed`** unless actively inching around a tight obstacle (leaving `max_speed` unset
+    lets the autopilot match highway/interurban traffic flow cleanly).
+  - **Do NOT override `wake_on_signal`, `wake_on_maneuver`, or `wake_on_hazard` to `true`** — let
+    System 1 handle routine lights, stop signs, turns, and normal traffic autonomously.
+  - **Defer writing `analyze.py` until needed:** On routine starts you do NOT need to write/run
+    `analyze.py` before launching `tfv6_cruise` — inspect `CAM_FRONT.jpg` (and `CAM_BACK.jpg` if
+    relevant) and engage `tfv6_cruise(max_ticks=600, percept=true)`. Only write/run scripts when an
+    exception wakes you and you need quantitative geometry for a manual maneuver.
+- **Automatic exception-only System-2 fallback:** `tfv6_cruise` monitors sensors-only exception watchdogs
+  at 5 Hz and immediately pauses and returns control (`reason: "tfv6_guard:<trigger>"` plus
+  `result.tfv6_cruise`) ONLY when System 1 needs human-level reasoning:
+  - `hazard_ahead` (emergency/`special` vehicle within 40 m front or rear — System 1 stays in lane and
+    cannot pull over; you must yield cleanly into the right lane/shoulder until it passes!).
+  - `ensemble_uncertain` (the 3 TransFuser checkpoints significantly disagree on speed or path — common
+    when an emergency vehicle is closing rapidly from behind, at a high-conflict unprotected turn/merge,
+    or near an unusual obstacle).
+  - `stalled` (speed < 0.3 m/s for 3 s without a red light ahead, or 30 s at a red light — e.g. blocked
+    lane behind a double-parked car/construction or yield deadlock).
+- **How to resolve an exception (System 2):**
+  1. First check `CAM_FRONT.jpg` and **`CAM_BACK.jpg`** (especially on `ensemble_uncertain` or
+     `special` triggers — look for flashing police/ambulance lights approaching from behind!).
+  2. If an emergency vehicle is approaching, yield decisively into the adjacent right lane/shoulder
+     with `apply_plan` / `hold` until it clears, then return to `tfv6_cruise`.
+  3. If `stalled` behind a lane blocker (double-parked car, cones, accident), use `lib/scene.py` /
+     `lib/lanes.py` to check oncoming clearance and overtake manually with `apply_plan`, then hand back
+     to `tfv6_cruise(max_ticks=600, percept=true)` once back in lane.
+  4. If woken on `ensemble_uncertain` at a high-conflict merge/turn or near an unusual hazard, judge the
+     gap carefully with `apply_plan` (or `hold(ticks=1500, wake_on_green=true)` if stopped at a red
+     light), then hand back to `tfv6_cruise(max_ticks=600, percept=true)` immediately once clear!
+  5. If `ensemble_uncertain` was a brief harmless hesitation on an open road with no emergency vehicle
+     and no conflict, simply resume `tfv6_cruise(max_ticks=600, percept=true)`.
+"""
+
+GUARDED_CRUISE_EXCEPTION_SHORT = """- **Exception-Only Autopilot (`tfv6_cruise`):** Default immediately to `tfv6_cruise(max_ticks=600, percept=true, why=...)` with NO `max_speed` cap and NO extra wake flags. System 1 handles routine driving, signals, and turns autonomously, waking you only on emergency vehicles (`special`), 3-seed `ensemble_uncertain`, or `stalled` deadlocks. On any wake, check `CAM_FRONT` + `CAM_BACK` (yield for emergency vehicles!), resolve the exception cleanly with `apply_plan`/`hold`, and hand back to `tfv6_cruise(max_ticks=600, percept=true)` immediately once clear.
+"""
+
 PRIVILEGED = """
 This session has the privileged extras (OPERATOR_GUIDE.md §8e): every actor's type and how it
 treats you, the scorer's rules with its live state, the scenarios ahead, and the predict and
@@ -100,7 +145,7 @@ plan_check commands for where your own car will go.
 
 
 def build(agent, leaderboard: str, track: str, perception_addr: str = "", library=False, bev=False,
-          privileged=False, guarded_cruise=False) -> str:
+          privileged=False, guarded_cruise=False, guard_mode: str = "strict") -> str:
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
     text = BASE.format(leaderboard=leaderboard, track=track, probe=n["probe"], read=n["read"], only=only)
@@ -114,7 +159,7 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
     if bev:
         text += BEV
     if guarded_cruise:
-        text += GUARDED_CRUISE
+        text += GUARDED_CRUISE_EXCEPTION if guard_mode == "exception" else GUARDED_CRUISE
     return text
 
 
@@ -216,7 +261,7 @@ def _chunk_notes(reset_every: int, write_mission_log: str, max_context: int = 0)
 
 def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
                            bev=False, privileged=False, reset_every: int = 1, max_context: int = 0,
-                           guarded_cruise: bool = False) -> str:
+                           guarded_cruise: bool = False, guard_mode: str = "strict") -> str:
     """Full Spawn #1 prompt prefix with all reference docs inlined."""
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
@@ -247,7 +292,7 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
     if bev:
         text += BEV
     if guarded_cruise:
-        text += GUARDED_CRUISE
+        text += GUARDED_CRUISE_EXCEPTION if guard_mode == "exception" else GUARDED_CRUISE
 
     sections = [
         ("driving_loop.md", DOCS["driving_loop"]),
@@ -263,7 +308,8 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
 
 def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, perception_addr: str = "",
                                         library=False, bev=False, privileged=False, reset_every: int = 1,
-                                        max_context: int = 0, guarded_cruise: bool = False) -> str:
+                                        max_context: int = 0, guarded_cruise: bool = False,
+                                        guard_mode: str = "strict") -> str:
     """Slim prompt prefix for spawns >= 2 (avoids re-paying 30k uncached doc tokens per spawn)."""
     n = agent.tool_names
     only = agent.prompt_note or "Use only the carla tools."
@@ -285,7 +331,7 @@ def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, per
         only=only, addr=perception_addr or "127.0.0.1:8795",
     )
     if guarded_cruise:
-        text += GUARDED_CRUISE_SHORT
+        text += GUARDED_CRUISE_EXCEPTION_SHORT if guard_mode == "exception" else GUARDED_CRUISE_SHORT
     if privileged:
         text += PRIVILEGED
     return text

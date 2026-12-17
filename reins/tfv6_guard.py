@@ -23,12 +23,34 @@ DEFAULT_GUARD_CFG: Dict[str, Any] = {
     "wake_on_signal": True,
     "wake_on_maneuver": True,
     "wake_on_hazard": True,
+    "wake_on_emergency": True,
     "signal_dist_m": 24.0,
     "maneuver_dist_m": 22.0,
     "hazard_dist_m": 18.0,
+    "emergency_dist_m": 35.0,
     "max_speed_std": 1.8,
     "max_route_spread": 1.2,
     "stall_ticks": 40,
+}
+
+EXCEPTION_GUARD_CFG: Dict[str, Any] = {
+    "wake_on_signal": False,
+    "wake_on_maneuver": False,
+    "wake_on_hazard": False,
+    "wake_on_emergency": True,
+    "signal_dist_m": 26.0,
+    "maneuver_dist_m": 22.0,
+    "hazard_dist_m": 18.0,
+    "emergency_dist_m": 40.0,
+    "max_speed_std": 1.8,
+    "max_route_spread": 1.2,
+    "stall_ticks": 60,
+    "stall_ticks_red": 600,
+}
+
+GUARD_MODES: Dict[str, Dict[str, Any]] = {
+    "strict": DEFAULT_GUARD_CFG,
+    "exception": EXCEPTION_GUARD_CFG,
 }
 
 
@@ -114,7 +136,19 @@ def evaluate_guards(
     boxes: List[Dict[str, Any]] = list(plan_resp.get("boxes") or [])
     bev: Dict[str, Any] = dict(plan_resp.get("bev_hazards") or {})
 
-    # 1. Hazards ahead (pedestrians, cyclists, cones/debris, emergency vehicles, or stopped lane-blocker).
+    # 1a. Emergency (`special`) vehicles anywhere nearby — active even when routine hazard wake is off.
+    if cfg.get("wake_on_emergency", True):
+        e_dist = float(cfg.get("emergency_dist_m", 35.0))
+        for b in boxes:
+            if float(b.get("length_m", 1.0)) < 0.2 or float(b.get("width_m", 1.0)) < 0.2:
+                continue
+            if str(b.get("class", "")) == "special":
+                fwd = float(b.get("fwd", 999.0))
+                left = float(b.get("left", 999.0))
+                if abs(fwd) <= e_dist and abs(left) <= 12.0:
+                    return "hazard_ahead", f"special vehicle at fwd={fwd:.1f}m left={left:.1f}m"
+
+    # 1b. Routine hazards ahead (pedestrians, cyclists, cones/debris, or stopped lane-blocker).
     if cfg.get("wake_on_hazard", True):
         h_dist = float(cfg.get("hazard_dist_m", 18.0))
         for b in boxes:
@@ -125,8 +159,6 @@ def evaluate_guards(
             fwd = float(b.get("fwd", 999.0))
             left = float(b.get("left", 999.0))
             bspd = float(b.get("speed_mps", 0.0))
-            if cls == "special" and abs(fwd) <= 35.0 and abs(left) <= 12.0:
-                return "hazard_ahead", f"special vehicle at fwd={fwd:.1f}m left={left:.1f}m"
             if cls in _VULNERABLE_CLASSES and -1.0 <= fwd <= h_dist and abs(left) <= 4.0:
                 return "hazard_ahead", f"{cls} at fwd={fwd:.1f}m left={left:.1f}m"
             if cls in ("vehicle", "parking") and 0.0 < fwd <= 12.0 and abs(left) <= 1.8 and bspd < 0.8:
@@ -171,10 +203,15 @@ def evaluate_guards(
     if cfg.get("wake_on_maneuver", True) and nav_maneuver is not None:
         return "maneuver_ahead", f"{nav_maneuver['command']} in {nav_maneuver['distance_m']}m"
 
-    # 5. Stalled / stuck during cruise.
+    # 5. Stalled / stuck during cruise (respects longer patience while waiting at a red light).
     stall_lim = int(cfg.get("stall_ticks", 40))
-    if stall_lim > 0 and cruise_stall_ticks >= stall_lim and speed_mps < 0.3:
-        return "stalled", f"speed={speed_mps:.2f}m/s for {cruise_stall_ticks} cruise ticks"
+    if stall_lim > 0 and speed_mps < 0.3:
+        red_fwd = bev.get("red_light_fwd_m")
+        at_red = red_fwd is not None and float(red_fwd) <= float(cfg.get("signal_dist_m", 24.0))
+        eff_lim = int(cfg.get("stall_ticks_red", stall_lim)) if at_red else stall_lim
+        if eff_lim > 0 and cruise_stall_ticks >= eff_lim:
+            suffix = " (at red light)" if at_red else ""
+            return "stalled", f"speed={speed_mps:.2f}m/s for {cruise_stall_ticks} cruise ticks{suffix}"
 
     return None, ""
 

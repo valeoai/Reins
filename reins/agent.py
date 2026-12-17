@@ -272,6 +272,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         else:
             self._tfv6_cameras = []
         self._tfv6_cruise_addr = os.environ.get("TFV6_CRUISE_ADDR", "").strip()
+        mode = os.environ.get("TFV6_GUARD_MODE", "strict").strip().lower()
+        self._tfv6_guard_mode = mode if mode in tfv6_guard.GUARD_MODES else "strict"
         self._tfv6_state: Optional[Dict[str, Any]] = None
         self._lidar_buf = tfv6_sensors.LidarRadarBuffer(stack_size=5) if self._tfv6_lidar else None
         if self._tfv6_cameras:
@@ -764,17 +766,23 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if name == "tfv6_cruise":
             if not self._tfv6_cruise_addr or not self._tfv6_cameras:
                 return {"ok": False, "error": "tfv6_cruise is not enabled in this session (requires --guarded-cruise with --config bev)"}
-            max_ticks = max(1, min(600, int(cmd.get("max_ticks", 200))))
-            max_speed = 10.0 if cmd.get("max_speed") is None else max(0.0, float(cmd["max_speed"]))
-            gcfg = dict(tfv6_guard.DEFAULT_GUARD_CFG)
-            for k in ("wake_on_signal", "wake_on_maneuver", "wake_on_hazard"):
+            is_exc = self._tfv6_guard_mode == "exception"
+            default_ticks = 600 if is_exc else 200
+            max_ticks = max(1, min(1200, int(cmd.get("max_ticks", default_ticks))))
+            if cmd.get("max_speed") is None:
+                max_speed = None if is_exc else 10.0
+            else:
+                max_speed = max(0.0, float(cmd["max_speed"]))
+            gcfg = dict(tfv6_guard.GUARD_MODES.get(self._tfv6_guard_mode, tfv6_guard.DEFAULT_GUARD_CFG))
+            for k in ("wake_on_signal", "wake_on_maneuver", "wake_on_hazard", "wake_on_emergency"):
                 if k in cmd and cmd[k] is not None:
                     gcfg[k] = bool(cmd[k])
-            for k in ("signal_dist_m", "maneuver_dist_m", "hazard_dist_m", "max_speed_std", "max_route_spread"):
+            for k in ("signal_dist_m", "maneuver_dist_m", "hazard_dist_m", "emergency_dist_m", "max_speed_std", "max_route_spread"):
                 if k in cmd and cmd[k] is not None:
                     gcfg[k] = float(cmd[k])
-            if "stall_ticks" in cmd and cmd["stall_ticks"] is not None:
-                gcfg["stall_ticks"] = max(0, int(cmd["stall_ticks"]))
+            for k in ("stall_ticks", "stall_ticks_red"):
+                if k in cmd and cmd[k] is not None:
+                    gcfg[k] = max(0, int(cmd[k]))
             spd0 = float((self._ego or {}).get("speed", 0.0))
             state: Dict[str, Any] = {
                 "guard_cfg": gcfg,
@@ -950,9 +958,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             return "tfv6_guard:server_error"
 
         gcfg = st["guard_cfg"]
-        nav_maneuver = tfv6_guard.next_maneuver_ahead(
-            self._route_options, self._route_cum, self._route_s,
-            route_idx=self._route_idx, max_dist_m=float(gcfg.get("maneuver_dist_m", 22.0)),
+        nav_maneuver = (
+            tfv6_guard.next_maneuver_ahead(
+                self._route_options, self._route_cum, self._route_s,
+                route_idx=self._route_idx, max_dist_m=float(gcfg.get("maneuver_dist_m", 22.0)),
+            )
+            if gcfg.get("wake_on_maneuver", True)
+            else None
         )
         trigger, detail = tfv6_guard.evaluate_guards(
             resp, speed_mps=spd, cruise_stall_ticks=st["cruise_stall_ticks"],
