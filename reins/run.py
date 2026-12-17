@@ -60,6 +60,31 @@ def has_scene(addr):
         return False
 
 
+def has_plan(addr):
+    req = urllib.request.Request(f"http://{addr}/plan", data=b"{}", method="POST")
+    try:
+        urllib.request.urlopen(req, timeout=10)
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code != 404
+    except OSError:
+        return False
+
+
+def tfv6_info(addr):
+    """Query TFv6 server capabilities (use_lidar, use_radar, num_cameras) via perception server."""
+    try:
+        with urllib.request.urlopen(f"http://{addr}/tfv6_health", timeout=5) as r:
+            data = json.loads(r.read())
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+    except OSError:
+        pass
+    except ValueError:
+        pass
+    return {}
+
+
 def probe(addr, *args, wait=None, timeout=None):
     cmd = [sys.executable, "-m", "reins.client", addr]
     if wait:
@@ -82,8 +107,14 @@ def main(argv=None):
     p.add_argument("--probe-port", type=int, default=int(os.environ.get("PROBE_PORT", 8790)))
     p.add_argument("--gpu", type=int, default=int(os.environ.get("GPU_RANK", 0)))
     p.add_argument("--load-timeout", type=int, default=900)
+    p.add_argument("--guarded-cruise", action="store_true",
+                   help="enable guarded closed-loop TransFuser v6 autopilot (`tfv6_cruise`) with LLM fallback (requires --config bev)")
+    p.add_argument("--guard-mode", choices=("strict", "exception"), default="strict",
+                   help="watchdog profile for --guarded-cruise: strict (wake on signal/maneuver/hazard) or exception (wake only on emergency/uncertainty/stall, unconstrained speed)")
     a = p.parse_args(argv)
     cfg = CONFIGS[a.config]
+    if a.guarded_cruise and not cfg["bev"]:
+        sys.exit("--guarded-cruise requires --config bev (TransFuser v6 camera ring and /plan service)")
 
     session = (a.session or REPO / "sessions" /
                f"{datetime.datetime.now():%Y%m%d_%H%M%S}_route_{a.route}_{a.config}").resolve()
@@ -97,16 +128,29 @@ def main(argv=None):
                  + (" with the BEV segmentation service" if cfg["bev"] else ""))
     if cfg["bev"] and not has_scene(perception):
         sys.exit(f"the perception service at {perception} has no BEV segmentation service (--tfv6-addr)")
+    if a.guarded_cruise and not has_plan(perception):
+        sys.exit(f"the perception service at {perception} has no TFv6 /plan endpoint (restart perception & tfv6 servers)")
 
     agent = agents.get(a.agent) if a.agent != "none" else None
     if agent and not agent.available():
         sys.exit(f"{agent.cli} is not on PATH")
 
-    print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}\n    session: {session}")
+    tf_info = tfv6_info(perception) if cfg["bev"] else {}
+    use_lidar = bool(tf_info.get("use_lidar", False))
+    use_radar = bool(tf_info.get("use_radar", False))
+    num_tf_cams = int(tf_info.get("num_cameras", 6))
+    print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}"
+          + (f" [tfv6={tf_info.get('checkpoint', '?')} lidar={int(use_lidar)} radar={int(use_radar)}]" if cfg["bev"] else "")
+          + f"\n    session: {session}")
     env = {**os.environ, "BENCHMARK": a.benchmark, "ACCESS": cfg["track"], "GPU_RANK": str(a.gpu),
            "CARLA_PORT": str(a.carla_port), "PROBE_PORT": str(a.probe_port), "PID_PRESET": "plus",
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
-           "TFV6_CAMERAS": "1" if cfg["bev"] else "0"}
+           "TFV6_CAMERAS": "1" if cfg["bev"] else "0",
+           "TFV6_LIDAR": "1" if use_lidar else "0",
+           "TFV6_RADAR": "1" if use_radar else "0",
+           "TFV6_NUM_CAMERAS": str(num_tf_cams),
+           "TFV6_CRUISE_ADDR": perception if a.guarded_cruise else "",
+           "TFV6_GUARD_MODE": a.guard_mode if a.guarded_cruise else "strict"}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
     with (session / "launcher.log").open("w") as log:
         launcher = subprocess.Popen(["bash", str(REPO / "scripts/run_session.sh"), a.route, str(session)],
@@ -130,12 +174,16 @@ def main(argv=None):
         abort(f"session reports access={access}, expected {cfg['track']}")
 
     meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
-                perception_addr=perception, started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+                perception_addr=perception, guarded_cruise=bool(a.guarded_cruise),
+                guard_mode=a.guard_mode if a.guarded_cruise else "",
+                tfv6_checkpoint=tf_info.get("checkpoint", ""), tfv6_lidar=use_lidar, tfv6_radar=use_radar,
+                started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
     if agent is None:
-        meta.update(agent="none (route follower)")
+        policy = "tfv6" if a.guarded_cruise else "route"
+        meta.update(agent=f"none ({'pure tfv6' if policy == 'tfv6' else 'route follower'})")
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
         with (session / "driver_stdout.log").open("w") as out:
-            subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", "route"],
+            subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", policy],
                            stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONPATH": str(REPO)})
         return finish(launcher, session, addr, 0)
 
@@ -145,7 +193,8 @@ def main(argv=None):
     if cfg["library"]:
         shutil.copytree(LIBRARY, code / "lib", ignore=shutil.ignore_patterns("__pycache__"))
     text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
-                        cfg["bev"], cfg["track"] == "privileged")
+                        cfg["bev"], cfg["track"] == "privileged", guarded_cruise=a.guarded_cruise,
+                        guard_mode=a.guard_mode)
     (session / "prompt.txt").write_text(text)
     (session / "driver.json").write_text(json.dumps(meta, indent=1))
     confinement_check(session, code, perception) or abort("the code tool is not confined")
