@@ -38,7 +38,12 @@ CONFIGS = {
     "bev":    dict(track="sensors", perception=True, bev=True, library=True),
     "gt":     dict(track="privileged", perception=False, bev=False, library=False),
 }
-LEADERBOARD = {"bench2drive": "Bench2Drive", "fail2drive": "Fail2Drive"}
+LEADERBOARD = {
+    "bench2drive": "Bench2Drive",
+    "fail2drive": "Fail2Drive",
+    "longest6": "CARLA Leaderboard 2.0 (Longest6 v2)",
+    "town13": "CARLA Leaderboard 2.0 (Town13 Val)",
+}
 
 
 def healthy(addr, path="/health"):

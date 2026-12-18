@@ -13,6 +13,8 @@
 #                          stock CARLA 0.9.15 at CARLA_ROOT  (scripts/setup_bench2drive.sh)
 #   fail2drive             the vendored Fail2Drive at third_party/fail2drive, against the F2D CARLA build
 #                          with the 30 novel assets at F2D_CARLA_ROOT  (scripts/setup_fail2drive.sh)
+#   longest6 / town13      official CARLA Leaderboard 2.0 at third_party/lead/3rd_party, against the
+#                          stock CARLA 0.9.15 at CARLA_ROOT  (scripts/setup_leaderboard2.sh or --bev)
 #
 # Both forks ship packages literally named `leaderboard` and `srunner`, and importing the wrong one
 # does not raise -- it silently scores the route under the other benchmark's rules. So switching
@@ -38,12 +40,14 @@ export REPO_ROOT
 export BENCHMARK="${BENCHMARK:-bench2drive}"
 export B2D_ROOT="$REPO_ROOT/third_party/Bench2Drive"
 export F2D_ROOT="$REPO_ROOT/third_party/fail2drive"
+export LB2_ROOT="$REPO_ROOT/third_party/lead/3rd_party"
 
-# CARLA_ROOT means a different install per benchmark, so switching benchmarks in a live shell must
-# not inherit the other one's. Without this, re-sourcing with BENCHMARK=bench2drive after a
-# fail2drive shell would point the stock leaderboard at the F2D build.
+# Fail2Drive uses its own CARLA build (F2D_CARLA_ROOT), while bench2drive/longest6/town13 share
+# stock CARLA 0.9.15 (CARLA_ROOT). Clear CARLA_ROOT when switching to/from fail2drive.
 if [ -n "${PROBE_BENCHMARK_ACTIVE:-}" ] && [ "$PROBE_BENCHMARK_ACTIVE" != "$BENCHMARK" ]; then
-    unset CARLA_ROOT
+    if [ "$PROBE_BENCHMARK_ACTIVE" = fail2drive ] || [ "$BENCHMARK" = fail2drive ]; then
+        unset CARLA_ROOT
+    fi
 fi
 export PROBE_BENCHMARK_ACTIVE="$BENCHMARK"
 
@@ -85,8 +89,20 @@ case "$BENCHMARK" in
         fi
         unset _probe_npy
         ;;
+    longest6|town13)
+        export CARLA_ROOT="${CARLA_ROOT:-$HOME/carla}"
+        export LEADERBOARD_ROOT="$LB2_ROOT/leaderboard"
+        export SCENARIO_RUNNER_ROOT="$LB2_ROOT/scenario_runner"
+        if [ ! -d "$LEADERBOARD_ROOT/leaderboard" ] || [ ! -d "$SCENARIO_RUNNER_ROOT/srunner" ]; then
+            echo "ERROR: CARLA Leaderboard 2.0 not found at $LB2_ROOT. Run:  bash scripts/setup_leaderboard2.sh" >&2
+            return 1
+        fi
+        if [ ! -x "$CARLA_ROOT/CarlaUE4.sh" ]; then
+            echo "WARNING: no CARLA at CARLA_ROOT=$CARLA_ROOT (install: CARLA_ROOT=... bash scripts/setup_carla.sh)" >&2
+        fi
+        ;;
     *)
-        echo "ERROR: BENCHMARK must be bench2drive or fail2drive, got '$BENCHMARK'" >&2
+        echo "ERROR: BENCHMARK must be bench2drive, fail2drive, longest6 or town13, got '$BENCHMARK'" >&2
         return 1
         ;;
 esac
@@ -123,7 +139,8 @@ while [ -n "$_probe_rest" ]; do
     case "$_probe_head" in
         "" | "$REPO_ROOT" \
            | "$B2D_ROOT/leaderboard" | "$B2D_ROOT/scenario_runner" \
-           | "$F2D_ROOT/leaderboard" | "$F2D_ROOT/scenario_runner") continue ;;
+           | "$F2D_ROOT/leaderboard" | "$F2D_ROOT/scenario_runner" \
+           | "$LB2_ROOT/leaderboard" | "$LB2_ROOT/scenario_runner") continue ;;
     esac
     _probe_keep="${_probe_keep:+$_probe_keep:}$_probe_head"
 done
