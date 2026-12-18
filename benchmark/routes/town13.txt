@@ -1,0 +1,21 @@
+# CARLA Leaderboard 2.0 Town13 Validation split (20 routes in Town13, 5.7-11.3 km each).
+0  # Town13
+1  # Town13
+2  # Town13
+3  # Town13
+4  # Town13
+5  # Town13
+6  # Town13
+7  # Town13
+8  # Town13
+9  # Town13
+10  # Town13
+11  # Town13
+12  # Town13
+13  # Town13
+14  # Town13
+15  # Town13
+16  # Town13
+17  # Town13
+18  # Town13
+19  # Town13

@@ -38,6 +38,12 @@ def doctor(args):
     good &= ok(n == 220, f"Bench2Drive routes split ({n}/220)", "bash scripts/setup_bench2drive.sh")
     f2d = Path(os.environ.get("F2D_CARLA_ROOT", Path.home() / "f2d_carla"))
     ok((f2d / "CarlaUE4.sh").exists(), f"Fail2Drive CARLA at {f2d} (optional)", "bash scripts/setup_fail2drive.sh")
+    lb2 = REPO / "third_party/lead/3rd_party/leaderboard/leaderboard"
+    n_l6 = len(list((REPO / "third_party/lead/data/benchmark_routes/longest6").glob("*.xml")))
+    n_t13 = len(list((REPO / "third_party/lead/data/benchmark_routes/Town13").glob("*.xml")))
+    ok(lb2.is_dir() and n_l6 == 36 and n_t13 == 20,
+       f"CARLA Leaderboard 2.0: Longest6 v2 ({n_l6}/36) + Town13 Val ({n_t13}/20) (optional)",
+       "bash scripts/setup_leaderboard2.sh")
     gpu = shutil.which("nvidia-smi") and subprocess.run(["nvidia-smi", "-L"], capture_output=True).returncode == 0
     good &= ok(bool(gpu), "NVIDIA GPU visible", "CARLA renders on the GPU")
     for port in (int(os.environ.get("CARLA_PORT", 20000)), int(os.environ.get("PROBE_PORT", 8790))):
