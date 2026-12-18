@@ -110,8 +110,10 @@ def main(argv=None):
                    help="spawn a fresh agent with mission_log.md once active context reaches this many tokens (0 = off)")
     p.add_argument("--guarded-cruise", action="store_true",
                    help="enable guarded closed-loop TransFuser v6 autopilot (`tfv6_cruise`) with LLM fallback (requires --config bev)")
-    p.add_argument("--guard-mode", choices=("strict", "exception"), default="strict",
-                   help="watchdog profile for --guarded-cruise: strict (wake on signal/maneuver/hazard) or exception (wake only on emergency/uncertainty/stall, unconstrained speed)")
+    p.add_argument("--guard-mode", choices=("strict", "exception", "decision"), default="strict",
+                   help="watchdog profile for --guarded-cruise: strict, exception, or decision (adds System-1.5 multimodal watchdog)")
+    p.add_argument("--decision-addr", default=os.environ.get("REINS_DECISION_ADDR", "127.0.0.1:8786"),
+                   help="localhost address of the System-1.5 decision_server.py microservice (used with --guard-mode decision)")
     a = p.parse_args(argv)
     cfg = CONFIGS[a.config]
     if a.guarded_cruise and not cfg["bev"]:
@@ -131,6 +133,8 @@ def main(argv=None):
         sys.exit(f"the perception service at {perception} has no BEV segmentation service (--tfv6-addr)")
     if a.guarded_cruise and not has_plan(perception):
         sys.exit(f"the perception service at {perception} has no TFv6 /plan endpoint (restart perception & tfv6 servers)")
+    if a.guarded_cruise and a.guard_mode == "decision" and not healthy(a.decision_addr):
+        sys.exit(f"no System-1.5 decision service at {a.decision_addr}: start bash scripts/start_decision.sh")
 
     agent = agents.get(a.agent) if a.agent != "none" else None
     if agent and not agent.available():
@@ -151,8 +155,11 @@ def main(argv=None):
            "TFV6_RADAR": "1" if use_radar else "0",
            "TFV6_NUM_CAMERAS": str(num_tf_cams),
            "TFV6_CRUISE_ADDR": perception if a.guarded_cruise else "",
-           "TFV6_GUARD_MODE": a.guard_mode if a.guarded_cruise else "strict"}
+           "TFV6_GUARD_MODE": a.guard_mode if a.guarded_cruise else "strict",
+           "REINS_DECISION_ADDR": a.decision_addr if (a.guarded_cruise and a.guard_mode == "decision") else ""}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
+    # Security: never expose the System-1.5 API key to CARLA or driving agent subprocesses.
+    env.pop("REINS_DECISION_API_KEY", None)
     with (session / "launcher.log").open("w") as log:
         launcher = subprocess.Popen(["bash", str(REPO / "scripts/run_session.sh"), a.route, str(session)],
                                     stdout=log, stderr=subprocess.STDOUT, env=env)
@@ -177,6 +184,7 @@ def main(argv=None):
     meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
                 perception_addr=perception, guarded_cruise=bool(a.guarded_cruise),
                 guard_mode=a.guard_mode if a.guarded_cruise else "",
+                decision_addr=a.decision_addr if (a.guarded_cruise and a.guard_mode == "decision") else "",
                 tfv6_checkpoint=tf_info.get("checkpoint", ""), tfv6_lidar=use_lidar, tfv6_radar=use_radar,
                 started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
     if agent is None:

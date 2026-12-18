@@ -274,6 +274,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._tfv6_cruise_addr = os.environ.get("TFV6_CRUISE_ADDR", "").strip()
         mode = os.environ.get("TFV6_GUARD_MODE", "strict").strip().lower()
         self._tfv6_guard_mode = mode if mode in tfv6_guard.GUARD_MODES else "strict"
+        self._decision_addr = os.environ.get("REINS_DECISION_ADDR", "").strip()
         self._tfv6_state: Optional[Dict[str, Any]] = None
         self._lidar_buf = tfv6_sensors.LidarRadarBuffer(stack_size=5) if self._tfv6_lidar else None
         if self._tfv6_cameras:
@@ -649,6 +650,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "max_route_spread_m": _r(st["max_route_spread"], 2),
                 "trigger": st.get("trigger"),
                 "trigger_detail": st.get("trigger_detail", ""),
+                "decision_calls": st.get("decision_calls", 0),
+                "decision_cautious_hits": st.get("decision_cautious_hits", 0),
+                "decision_suppressed_uncertain": st.get("decision_suppressed_uncertain", 0),
             }
             self._tfv6_state = None
             self._mode = "hold"
@@ -766,7 +770,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if name == "tfv6_cruise":
             if not self._tfv6_cruise_addr or not self._tfv6_cameras:
                 return {"ok": False, "error": "tfv6_cruise is not enabled in this session (requires --guarded-cruise with --config bev)"}
-            is_exc = self._tfv6_guard_mode == "exception"
+            is_exc = self._tfv6_guard_mode in ("exception", "decision")
             default_ticks = 600 if is_exc else 200
             max_ticks = max(1, min(1200, int(cmd.get("max_ticks", default_ticks))))
             if cmd.get("max_speed") is None:
@@ -774,13 +778,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             else:
                 max_speed = max(0.0, float(cmd["max_speed"]))
             gcfg = dict(tfv6_guard.GUARD_MODES.get(self._tfv6_guard_mode, tfv6_guard.DEFAULT_GUARD_CFG))
-            for k in ("wake_on_signal", "wake_on_maneuver", "wake_on_hazard", "wake_on_emergency"):
+            for k in ("wake_on_signal", "wake_on_maneuver", "wake_on_hazard", "wake_on_emergency", "vet_uncertainty"):
                 if k in cmd and cmd[k] is not None:
                     gcfg[k] = bool(cmd[k])
-            for k in ("signal_dist_m", "maneuver_dist_m", "hazard_dist_m", "emergency_dist_m", "max_speed_std", "max_route_spread"):
+            for k in ("signal_dist_m", "maneuver_dist_m", "hazard_dist_m", "emergency_dist_m", "max_speed_std", "max_route_spread", "cautious_speed_mps"):
                 if k in cmd and cmd[k] is not None:
                     gcfg[k] = float(cmd[k])
-            for k in ("stall_ticks", "stall_ticks_red"):
+            for k in ("stall_ticks", "stall_ticks_red", "decision_every_ticks", "cautious_hold_ticks"):
                 if k in cmd and cmd[k] is not None:
                     gcfg[k] = max(0, int(cmd[k]))
             spd0 = float((self._ego or {}).get("speed", 0.0))
@@ -798,6 +802,12 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "last_brake_prob": 0.0,
                 "trigger": None,
                 "trigger_detail": "",
+                "cautious_until_tick": 0,
+                "last_decision_tick": 0,
+                "decision_calls": 0,
+                "decision_cautious_hits": 0,
+                "decision_suppressed_uncertain": 0,
+                "last_nav_cmd": "LANEFOLLOW",
             }
             self._tfv6_replan(state)
             self._tfv6_state = state
@@ -896,6 +906,17 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             raise RuntimeError("failed to JPEG-encode TFV6_rgb frame")
         return buf.tobytes()
 
+    def _encode_camera_jpeg(self, cam_id: str, max_width: int = 800) -> Optional[bytes]:
+        if self._last_input is None or cam_id not in self._last_input:
+            return None
+        img = np.ascontiguousarray(self._last_input[cam_id][1][:, :, :3])
+        h, w = img.shape[:2]
+        if max_width > 0 and w > max_width:
+            nh = max(1, int(round(h * max_width / w)))
+            img = cv2.resize(img, (max_width, nh), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        return buf.tobytes() if ok else None
+
     def _tfv6_lidar_radar_b64(self) -> Tuple[Optional[str], Optional[str]]:
         if self._lidar_buf is None:
             return None, None
@@ -926,7 +947,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         ts = float(resp.get("target_speed_mps", 0.0))
         if state["max_speed_cap"] is not None:
             ts = min(ts, state["max_speed_cap"])
+        cur_tick = int((self._advance or {}).get("ticks", 0))
+        if cur_tick < int(state.get("cautious_until_tick", 0)):
+            ts = min(ts, float(state["guard_cfg"].get("cautious_speed_mps", 5.0)))
         self._plan_speed = max(0.0, ts)
+        state["last_nav_cmd"] = cmd
         state["replan_calls"] += 1
         state["last_target_speed"] = self._plan_speed
         state["last_brake_prob"] = float(resp.get("brake_prob", 0.0))
@@ -970,6 +995,62 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             resp, speed_mps=spd, cruise_stall_ticks=st["cruise_stall_ticks"],
             nav_maneuver=nav_maneuver, cfg=gcfg,
         )
+        # Hard local guards (emergency box, stall, strict signal/maneuver/hazard) wake immediately.
+        if trigger is not None and trigger != "ensemble_uncertain":
+            st["trigger"] = trigger
+            st["trigger_detail"] = detail
+            return f"tfv6_guard:{trigger}"
+
+        # System-1.5 multimodal Decision API watchdog (vetting uncertainty + 1 Hz OOD/semantic heartbeat).
+        use_decision = self._tfv6_guard_mode == "decision" and bool(self._decision_addr)
+        if use_decision:
+            dec_every = int(gcfg.get("decision_every_ticks", 20))
+            need_vet = trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True))
+            need_poll = dec_every > 0 and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= dec_every
+            if need_vet or need_poll:
+                front_jpg = self._encode_camera_jpeg("CAM_FRONT")
+                back_jpg = self._encode_camera_jpeg("CAM_BACK")
+                if front_jpg is not None:
+                    telem = {
+                        "speed_mps": round(spd, 2),
+                        "nav_command": st.get("last_nav_cmd", "LANEFOLLOW"),
+                        "tfv6_target_speed_mps": round(float(resp.get("target_speed_mps", 0.0)), 2),
+                        "tfv6_member_speeds_mps": resp.get("member_speeds_mps") or [],
+                        "stall_s": round(st["cruise_stall_ticks"] / 20.0, 2),
+                    }
+                    if need_vet:
+                        telem["uncertain_trigger"] = detail
+                    try:
+                        dresp = tfv6_guard.request_decision(self._decision_addr, front_jpg, back_jpg, telem)
+                        st["decision_calls"] = int(st.get("decision_calls", 0)) + 1
+                        st["last_decision_tick"] = a["ticks"]
+                        action = str(dresp.get("action", "keep"))
+                        d_detail = str(dresp.get("detail", ""))
+                        if action == "wake":
+                            st["trigger"] = "decision_wake"
+                            st["trigger_detail"] = f"{d_detail} [vetted {detail}]" if need_vet else d_detail
+                            return "tfv6_guard:decision_wake"
+                        if action == "cautious":
+                            st["decision_cautious_hits"] = int(st.get("decision_cautious_hits", 0)) + 1
+                            hold_t = int(gcfg.get("cautious_hold_ticks", 40))
+                            caut_v = float(gcfg.get("cautious_speed_mps", 5.0))
+                            st["cautious_until_tick"] = max(int(st.get("cautious_until_tick", 0)), a["ticks"] + hold_t)
+                            if self._plan_speed is not None:
+                                self._plan_speed = min(self._plan_speed, caut_v)
+                            if need_vet:
+                                st["decision_suppressed_uncertain"] = int(st.get("decision_suppressed_uncertain", 0)) + 1
+                            return None
+                        # action == "keep"
+                        if need_vet:
+                            st["decision_suppressed_uncertain"] = int(st.get("decision_suppressed_uncertain", 0)) + 1
+                        return None
+                    except Exception as exc:
+                        # Fail-safe: if vetting uncertainty fails, wake System 2; on routine heartbeat, keep cruising.
+                        if need_vet:
+                            st["trigger"] = trigger
+                            st["trigger_detail"] = f"{detail} (decision_err={type(exc).__name__})"
+                            return f"tfv6_guard:{trigger}"
+
         if trigger is not None:
             st["trigger"] = trigger
             st["trigger_detail"] = detail

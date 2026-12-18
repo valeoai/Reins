@@ -48,9 +48,18 @@ EXCEPTION_GUARD_CFG: Dict[str, Any] = {
     "stall_ticks_red": 600,
 }
 
+DECISION_GUARD_CFG: Dict[str, Any] = {
+    **EXCEPTION_GUARD_CFG,
+    "decision_every_ticks": 20,
+    "vet_uncertainty": True,
+    "cautious_speed_mps": 5.0,
+    "cautious_hold_ticks": 40,
+}
+
 GUARD_MODES: Dict[str, Dict[str, Any]] = {
     "strict": DEFAULT_GUARD_CFG,
     "exception": EXCEPTION_GUARD_CFG,
+    "decision": DECISION_GUARD_CFG,
 }
 
 
@@ -293,4 +302,45 @@ def request_plan(
         out = json.loads(r.read())
     if not out.get("ok"):
         raise RuntimeError(f"tfv6 /plan error: {out.get('error')}")
+    return out
+
+
+def request_decision(
+    addr: str,
+    front_jpg: bytes,
+    back_jpg: Optional[bytes],
+    telemetry: Dict[str, Any],
+    *,
+    resolution: str = "medium",
+    thresholds: Optional[Dict[str, float]] = None,
+    timeout: float = 12.0,
+) -> Dict[str, Any]:
+    """Send a synchronous POST /decide request to the isolated System-1.5 decision server."""
+    images: List[Dict[str, Any]] = [{
+        "label": "FRONT (CAM_FRONT)",
+        "data_b64": base64.b64encode(front_jpg).decode(),
+        "mime_type": "image/jpeg",
+        "resolution": resolution,
+    }]
+    if back_jpg:
+        images.append({
+            "label": "REAR (CAM_BACK)",
+            "data_b64": base64.b64encode(back_jpg).decode(),
+            "mime_type": "image/jpeg",
+            "resolution": resolution,
+        })
+    body: Dict[str, Any] = {"images": images, "telemetry": telemetry}
+    if thresholds:
+        body["thresholds"] = thresholds
+    payload = json.dumps(body).encode()
+    req = urllib.request.Request(
+        f"http://{addr}/decide",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
+        out = json.loads(r.read())
+    if not out.get("ok"):
+        raise RuntimeError(f"decision /decide error: {out.get('error')}")
     return out

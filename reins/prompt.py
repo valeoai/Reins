@@ -137,6 +137,18 @@ highway speeds with **no artificial speed cap**.
 GUARDED_CRUISE_EXCEPTION_SHORT = """- **Exception-Only Autopilot (`tfv6_cruise`):** Default immediately to `tfv6_cruise(max_ticks=600, percept=true, why=...)` with NO `max_speed` cap and NO extra wake flags. System 1 handles routine driving, signals, and turns autonomously, waking you only on emergency vehicles (`special`), 3-seed `ensemble_uncertain`, or `stalled` deadlocks. On any wake, check `CAM_FRONT` + `CAM_BACK` (yield for emergency vehicles!), resolve the exception cleanly with `apply_plan`/`hold`, and hand back to `tfv6_cruise(max_ticks=600, percept=true)` immediately once clear.
 """
 
+GUARDED_CRUISE_DECISION = GUARDED_CRUISE_EXCEPTION + """- **System-1.5 Multimodal Watchdog (`decision_wake`):** A calibrated vision-language decision watchdog
+  also monitors `CAM_FRONT` + `CAM_BACK` at 1 Hz (and vets ensemble uncertainty). It automatically
+  throttles System 1 to cautious speed (~5 m/s) in tight corridors without waking you, and wakes you
+  with `reason: "tfv6_guard:decision_wake"` + calibrated probabilities (`result.tfv6_cruise.trigger_detail`)
+  whenever it spots an emergency vehicle, an unusual/OOD obstacle, a physically blocked lane, a sign or
+  message board requiring reading, or a high-conflict unprotected turn/merge. Trust `trigger_detail` as
+  your starting focus, inspect the cameras, resolve the exception cleanly, and return to `tfv6_cruise`.
+"""
+
+GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Default immediately to `tfv6_cruise(max_ticks=600, percept=true, why=...)` with NO `max_speed` cap. System 1 drives autonomously while System 1.5 monitors `CAM_FRONT`+`CAM_BACK` at 1 Hz, throttling to cautious speed in tight corridors and waking you (`decision_wake`, `hazard_ahead`, or `stalled`) with a calibrated diagnosis only for true exceptions (emergency vehicles, OOD obstacles, blocked lanes, readable signs/text, or high-conflict merges). Resolve the exception cleanly and immediately resume `tfv6_cruise(max_ticks=600, percept=true)`.
+"""
+
 PRIVILEGED = """
 This session has the privileged extras (OPERATOR_GUIDE.md §8e): every actor's type and how it
 treats you, the scorer's rules with its live state, the scenarios ahead, and the predict and
@@ -159,7 +171,12 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
     if bev:
         text += BEV
     if guarded_cruise:
-        text += GUARDED_CRUISE_EXCEPTION if guard_mode == "exception" else GUARDED_CRUISE
+        if guard_mode == "decision":
+            text += GUARDED_CRUISE_DECISION
+        elif guard_mode == "exception":
+            text += GUARDED_CRUISE_EXCEPTION
+        else:
+            text += GUARDED_CRUISE
     return text
 
 
@@ -292,7 +309,12 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
     if bev:
         text += BEV
     if guarded_cruise:
-        text += GUARDED_CRUISE_EXCEPTION if guard_mode == "exception" else GUARDED_CRUISE
+        if guard_mode == "decision":
+            text += GUARDED_CRUISE_DECISION
+        elif guard_mode == "exception":
+            text += GUARDED_CRUISE_EXCEPTION
+        else:
+            text += GUARDED_CRUISE
 
     sections = [
         ("driving_loop.md", DOCS["driving_loop"]),
@@ -331,7 +353,12 @@ def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, per
         only=only, addr=perception_addr or "127.0.0.1:8795",
     )
     if guarded_cruise:
-        text += GUARDED_CRUISE_EXCEPTION_SHORT if guard_mode == "exception" else GUARDED_CRUISE_SHORT
+        if guard_mode == "decision":
+            text += GUARDED_CRUISE_DECISION_SHORT
+        elif guard_mode == "exception":
+            text += GUARDED_CRUISE_EXCEPTION_SHORT
+        else:
+            text += GUARDED_CRUISE_SHORT
     if privileged:
         text += PRIVILEGED
     return text
