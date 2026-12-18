@@ -207,11 +207,14 @@ def cumulative_arclength(route_xy: np.ndarray) -> np.ndarray:
 
 
 def project_on_route(route_xy: np.ndarray, point_xy: Sequence[float], hint_idx: int = 0,
-                     window: int = -1) -> Tuple[int, float, float]:
-    """Project a point onto a dense route polyline.
+                     window: int = -1, max_ahead_m: Optional[float] = None,
+                     max_behind_m: Optional[float] = None,
+                     cum: Optional[np.ndarray] = None) -> Tuple[int, float, float]:
+    """Project a point onto a route polyline (dense or sparse).
 
-    Searches segments ``[hint_idx - 10, hint_idx + window]`` (``window < 0`` = to the end) so a
-    route that loops back near itself does not snap the ego to a later/earlier pass.
+    Searches segments ``[hint_idx - 10, hint_idx + window]`` (``window < 0`` = to the end),
+    optionally further bounded in metres by ``max_behind_m`` / ``max_ahead_m`` so a long
+    sparse route that loops back near itself does not snap the ego to a later/earlier pass.
 
     Returns ``(segment_index, arclength_s, lateral_offset_m)``; lateral is signed in the CARLA
     left-handed sense converted to "left of the route direction is positive".
@@ -219,8 +222,24 @@ def project_on_route(route_xy: np.ndarray, point_xy: Sequence[float], hint_idx: 
     r = np.asarray(route_xy, dtype=np.float64)
     assert r.ndim == 2 and len(r) >= 2, "route needs >= 2 points"
     p = np.asarray(point_xy, dtype=np.float64)[:2]
-    lo = max(0, hint_idx - 10)
-    hi = len(r) - 1 if window < 0 else min(len(r) - 1, hint_idx + window)
+    n_seg = len(r) - 1
+    hint = max(0, min(hint_idx, n_seg - 1))
+    lo = max(0, hint - 10)
+    hi = n_seg if window < 0 else min(n_seg, hint + window)
+    if cum is None:
+        cum = cumulative_arclength(r)
+    if max_behind_m is not None:
+        s_hint = float(cum[hint])
+        lo_m = hint
+        while lo_m > lo and s_hint - float(cum[lo_m - 1]) <= max_behind_m:
+            lo_m -= 1
+        lo = max(lo, min(lo_m, max(0, hint - 1)))
+    if max_ahead_m is not None:
+        s_hint = float(cum[hint])
+        hi_m = min(n_seg, hint + 1)
+        while hi_m < hi and float(cum[hi_m]) - s_hint < max_ahead_m:
+            hi_m += 1
+        hi = min(hi, max(hi_m, min(n_seg, hint + 2)))
     a, b = r[lo:hi], r[lo + 1:hi + 1]
     ab = b - a
     denom = np.maximum(np.sum(ab * ab, axis=1), 1e-12)
@@ -229,7 +248,7 @@ def project_on_route(route_xy: np.ndarray, point_xy: Sequence[float], hint_idx: 
     d2 = np.sum((proj - p) ** 2, axis=1)
     k = int(np.argmin(d2))
     seg = lo + k
-    s = float(cumulative_arclength(r)[seg] + t[k] * math.sqrt(denom[k]))
+    s = float(cum[seg] + t[k] * math.sqrt(denom[k]))
     # CARLA left-handed: right of direction (dx,dy) is (-dy,dx); left is (dy,-dx).
     dirv = ab[k] / math.sqrt(denom[k])
     off = p - proj[k]

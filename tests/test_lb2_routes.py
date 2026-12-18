@@ -62,3 +62,30 @@ def test_env_sh_switches_cleanly_to_lb2(bench):
     assert sr_root.endswith("third_party/lead/3rd_party/scenario_runner")
     assert "third_party/Bench2Drive" not in py_path
     assert "third_party/fail2drive" not in py_path
+
+
+def test_project_on_route_arclength_bound_prevents_loop_snap():
+    """Sparse LB2 routes (~40 m/seg) that loop back near start must not snap to the later pass."""
+    import numpy as np
+    from reins import geometry as geo
+
+    # 2.0 km square loop with 50 m sparse spacing (41 points < route_search_window=300).
+    side = np.linspace(0.0, 500.0, 11)
+    pts = np.vstack([
+        np.column_stack([side, np.zeros_like(side)]),
+        np.column_stack([np.full_like(side[1:], 500.0), side[1:]]),
+        np.column_stack([side[-2::-1], np.full_like(side[1:], 500.0)]),
+        np.column_stack([np.zeros_like(side[1:]), side[-2::-1]]),
+    ])
+    cum = geo.cumulative_arclength(pts)
+    # Ego starts near (0, 0) slightly closer to the return leg (0, 0.2) than the outgoing leg (0, 0).
+    ego_xy = (0.0, 0.2)
+    # Without arclength bound, window=300 covers the whole sparse loop and snaps to the end (~2000 m)!
+    seg_unbound, s_unbound, _ = geo.project_on_route(pts, ego_xy, hint_idx=0, window=300)
+    assert s_unbound > 1900.0
+    # With arclength bound (150 m ahead, 30 m behind), stays cleanly at segment 0!
+    seg_bound, s_bound, _ = geo.project_on_route(
+        pts, ego_xy, hint_idx=0, window=300, max_ahead_m=150.0, max_behind_m=30.0, cum=cum,
+    )
+    assert seg_bound == 0
+    assert s_bound < 5.0

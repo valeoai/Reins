@@ -1022,7 +1022,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if self._route is None or self._ego is None:
             return
         self._route_idx, self._route_s, self._route_lat = geo.project_on_route(
-            self._route, (self._ego["x"], self._ego["y"]), hint_idx=self._route_idx, window=self._route_window
+            self._route, (self._ego["x"], self._ego["y"]),
+            hint_idx=self._route_idx, window=self._route_window,
+            max_ahead_m=150.0, max_behind_m=30.0, cum=self._route_cum,
         )
 
     def _route_ahead_distance(self, xy: Tuple[float, float], yaw_deg: float, max_offset_m: float) -> Optional[float]:
