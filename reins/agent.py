@@ -999,7 +999,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             ts = min(ts, state["max_speed_cap"])
         cur_tick = int((self._advance or {}).get("ticks", 0))
         if cur_tick < int(state.get("cautious_until_tick", 0)):
-            ts = min(ts, float(state["guard_cfg"].get("cautious_speed_mps", 5.0)))
+            ts = tfv6_guard.apply_cautious_cap(ts, state["guard_cfg"])
         self._plan_speed = max(0.0, ts)
         state["last_nav_cmd"] = cmd
         state["replan_calls"] += 1
@@ -1082,11 +1082,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                             return "tfv6_guard:decision_wake"
                         if action == "cautious":
                             st["decision_cautious_hits"] = int(st.get("decision_cautious_hits", 0)) + 1
-                            hold_t = int(gcfg.get("cautious_hold_ticks", 40))
-                            caut_v = float(gcfg.get("cautious_speed_mps", 5.0))
+                            hold_t = int(gcfg.get("cautious_hold_ticks", 20))
                             st["cautious_until_tick"] = max(int(st.get("cautious_until_tick", 0)), a["ticks"] + hold_t)
                             if self._plan_speed is not None:
-                                self._plan_speed = min(self._plan_speed, caut_v)
+                                self._plan_speed = tfv6_guard.apply_cautious_cap(self._plan_speed, gcfg)
                             if need_vet:
                                 st["decision_suppressed_uncertain"] = int(st.get("decision_suppressed_uncertain", 0)) + 1
                             return None

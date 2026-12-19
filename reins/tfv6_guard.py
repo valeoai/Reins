@@ -44,6 +44,7 @@ EXCEPTION_GUARD_CFG: Dict[str, Any] = {
     "emergency_dist_m": 40.0,
     "max_speed_std": 1.8,
     "max_route_spread": 1.2,
+    "hard_route_spread": 2.5,
     "stall_ticks": 60,
     "stall_ticks_red": 600,
 }
@@ -52,9 +53,22 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
     **EXCEPTION_GUARD_CFG,
     "decision_every_ticks": 20,
     "vet_uncertainty": True,
-    "cautious_speed_mps": 5.0,
-    "cautious_hold_ticks": 40,
+    "cautious_speed_mps": 5.5,
+    "cautious_speed_factor": 0.85,
+    "cautious_min_speed_mps": 6.5,
+    "cautious_hold_ticks": 20,
 }
+
+
+def apply_cautious_cap(target_speed_mps: float, cfg: Dict[str, Any]) -> float:
+    """Apply relative speed moderation in cautious mode without tripping minimum-speed infractions."""
+    ts = max(0.0, float(target_speed_mps))
+    factor = float(cfg.get("cautious_speed_factor", 0.85))
+    floor = float(cfg.get("cautious_min_speed_mps", 6.5))
+    cap_slow = float(cfg.get("cautious_speed_mps", 5.5))
+    if ts > 7.5:
+        return min(ts, max(floor, ts * factor))
+    return min(ts, cap_slow)
 
 GUARD_MODES: Dict[str, Dict[str, Any]] = {
     "strict": DEFAULT_GUARD_CFG,
@@ -200,6 +214,11 @@ def evaluate_guards(
     min_member_speed = min(member_speeds) if member_speeds else 0.0
     max_std = float(cfg.get("max_speed_std", 1.8))
     max_spread = float(cfg.get("max_route_spread", 1.2))
+    hard_spread = float(cfg.get("hard_route_spread", 0.0))
+    # Severe spatial route disagreement (e.g. highway fork split) cannot be vetted by a mapless VLM:
+    # emit `route_uncertain` so it bypasses visual suppression and wakes System 2 directly.
+    if hard_spread > 0.0 and route_spread >= hard_spread and max_spread < 100.0:
+        return "route_uncertain", f"route_spread={route_spread:.2f}m >= {hard_spread:.2f}m (hard fork/path split)"
     if speed_std > max_std and (min_member_speed < 4.5 or speed_std > 3.0):
         return "ensemble_uncertain", (
             f"speed_std={speed_std:.2f}m/s > {max_std:.2f} "

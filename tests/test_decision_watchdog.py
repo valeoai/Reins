@@ -65,21 +65,56 @@ def test_routing_policy_keep_cautious_and_wake():
     act, trig, det = evaluate_routing_policy(_clean_answers(routing_action=_ans_choice(0.10, 0.80, 0.10)))
     assert act == "cautious" and trig == "decision_cautious" and "cautious" in det
 
-    # Emergency vehicle behind (even at moderate 0.40 prob) -> immediate wake.
-    act, trig, det = evaluate_routing_policy(_clean_answers(emergency_vehicle=_ans_bool(0.42)))
+    # Marginal routine traffic (0.58 merge / 0.60 wake / 0.50 white van) -> keep autopilot (no false wake!).
+    act, trig, _ = evaluate_routing_policy(
+        _clean_answers(
+            emergency_vehicle=_ans_bool(0.50),
+            high_conflict_merge=_ans_bool(0.62),
+            readable_sign_or_text=_ans_bool(0.70),
+            routing_action=_ans_choice(0.35, 0.05, 0.60),
+        )
+    )
+    assert act == "keep" and trig == ""
+
+    # High-confidence emergency vehicle -> immediate wake.
+    act, trig, det = evaluate_routing_policy(_clean_answers(emergency_vehicle=_ans_bool(0.65)))
     assert act == "wake" and trig == "decision_wake" and "emergency_vehicle" in det
 
     # OOD obstacle -> immediate wake.
     act, trig, det = evaluate_routing_policy(_clean_answers(ood_obstacle=_ans_bool(0.73)))
     assert act == "wake" and trig == "decision_wake" and "ood_obstacle" in det
 
-    # Readable sign/detour text -> immediate wake.
-    act, trig, det = evaluate_routing_policy(_clean_answers(readable_sign_or_text=_ans_bool(0.68)))
+    # High-confidence actionable detour/message board -> immediate wake.
+    act, trig, det = evaluate_routing_policy(_clean_answers(readable_sign_or_text=_ans_bool(0.88)))
     assert act == "wake" and trig == "decision_wake" and "readable_sign_or_text" in det
 
-    # Blocked lane -> immediate wake.
-    act, trig, det = evaluate_routing_policy(_clean_answers(lane_blocked=_ans_bool(0.60)))
+    # Physically blocked lane -> immediate wake.
+    act, trig, det = evaluate_routing_policy(_clean_answers(lane_blocked=_ans_bool(0.80)))
     assert act == "wake" and trig == "decision_wake" and "lane_blocked" in det
+
+
+def test_relative_cautious_cap_and_hard_route_spread():
+    cfg = tfv6_guard.DECISION_GUARD_CFG
+    # Fast arterial/highway (15 m/s) -> 0.85x = 12.75 m/s (stays above CARLA 80% min-speed threshold).
+    assert tfv6_guard.apply_cautious_cap(15.0, cfg) == pytest.approx(12.75)
+    assert tfv6_guard.apply_cautious_cap(8.0, cfg) == pytest.approx(6.8)
+    # Slow tight urban street (6.5 m/s) -> capped gently at 5.5 m/s.
+    assert tfv6_guard.apply_cautious_cap(6.5, cfg) == pytest.approx(5.5)
+    assert tfv6_guard.apply_cautious_cap(3.0, cfg) == pytest.approx(3.0)
+
+    # Severe spatial fork disagreement (>= 2.5 m) returns `route_uncertain` (bypasses VLM suppression).
+    trig, det = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 4.2, "speed_std_mps": 0.2, "member_speeds_mps": [10.0, 10.0, 10.0], "boxes": [], "bev_hazards": {}},
+        speed_mps=10.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig == "route_uncertain" and "4.20m" in det
+
+    # Mild route spread (1.5 m) still returns `ensemble_uncertain` (vetted by System 1.5).
+    trig2, _ = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 1.5, "speed_std_mps": 0.2, "member_speeds_mps": [10.0, 10.0, 10.0], "boxes": [], "bev_hazards": {}},
+        speed_mps=10.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig2 == "ensemble_uncertain"
 
 
 def test_backend_registry_extensibility():

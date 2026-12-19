@@ -42,16 +42,18 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
     "readable_sign_or_text": QuestionSpec(
         kind="bool",
         instructions=(
-            "Is there a traffic sign, electronic message board, construction/detour sign, or "
-            "lane-control text ahead whose wording or symbol carries an instruction requiring "
-            "reading or semantic comprehension (beyond standard traffic lights and stop signs)?"
+            "Is there an unusual, actionable text sign, electronic message board, construction/detour "
+            "notice, or road-closed/lane-control sign ahead whose wording requires semantic reading "
+            "to override normal driving? (Answer FALSE for routine speed limit, street name, stop, "
+            "yield, or standard directional signs.)"
         ),
     ),
     "high_conflict_merge": QuestionSpec(
         kind="bool",
         instructions=(
-            "Are we actively entering an unprotected turn, lane merge, or intersection where "
-            "fast oncoming or cross traffic creates a tight, high-risk gap-timing conflict?"
+            "Are we actively entering an extreme, high-conflict unprotected turn or merge where "
+            "fast oncoming or cross traffic poses an imminent collision risk that normal gap-following "
+            "cannot handle?"
         ),
     ),
     "routing_action": QuestionSpec(
@@ -59,32 +61,35 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
         instructions="Choose the best driving-system mode for this scene.",
         criteria={
             "keep_autopilot": (
-                "Routine lane/car following, open road, normal traffic light/stop sign, or "
-                "benign traffic where closed-loop autopilot is safe at normal speed."
+                "Routine lane/car following, open road, normal highway driving, standard turns/merges, "
+                "traffic lights, stop signs, or normal urban traffic where the 20 Hz closed-loop "
+                "autopilot is safe at normal speed."
             ),
             "cautious_autopilot": (
-                "Tight corridor, parked cars, construction cones, or pedestrians nearby where "
-                "closed-loop autopilot can stay in control safely at a reduced speed cap (~5 m/s)."
+                "Tight corridor with close pedestrians, parked cars with open doors or occluded edges, "
+                "or construction cones immediately beside our lane where mildly moderating autopilot "
+                "speed improves safety."
             ),
             "wake_system2": (
-                "Genuine exception requiring high-level reasoning: yield to an emergency vehicle, "
-                "navigate an unusual/OOD obstacle or animal, overtake a blocked lane, read a "
-                "semantic/detour sign, or resolve a high-conflict unprotected turn/merge."
+                "ONLY a true semantic exception the closed-loop autopilot cannot resolve on its own: "
+                "yielding to an emergency vehicle, navigating an unusual/OOD obstacle or animal, "
+                "overtaking a physically blocked lane into opposing traffic, or reading a road-closed/"
+                "detour message board. Do NOT wake for routine turns, merges, or normal traffic."
             ),
         },
     ),
 }
 
 DEFAULT_ROUTING_THRESHOLDS: Dict[str, float] = {
-    "emergency_vehicle": 0.35,
-    "ood_obstacle": 0.45,
-    "lane_blocked": 0.55,
-    "readable_sign_or_text": 0.55,
-    "high_conflict_merge": 0.60,
-    "wake_system2": 0.55,
-    "cautious_autopilot": 0.45,
-    "cautious_merge": 0.35,
-    "cautious_blocked": 0.30,
+    "emergency_vehicle": 0.60,
+    "ood_obstacle": 0.65,
+    "lane_blocked": 0.75,
+    "readable_sign_or_text": 0.85,
+    "high_conflict_merge": 0.92,
+    "wake_system2": 0.75,
+    "cautious_autopilot": 0.65,
+    "cautious_merge": 0.70,
+    "cautious_blocked": 0.55,
 }
 
 
