@@ -33,6 +33,7 @@ def main() -> int:
     ap.add_argument("--policy", choices=sorted(WHY), required=True)
     ap.add_argument("--ticks", type=int, default=40, help="ticks per command (default %(default)s)")
     ap.add_argument("--speed", type=float, default=5.0, help="route policy: target speed, m/s")
+    ap.add_argument("--replan-every", type=int, default=1, help="tfv6 policy: ticks between TFv6 replans (1=20Hz LEAD parity)")
     ap.add_argument("--wait", type=float, default=900.0)
     args = ap.parse_args()
 
@@ -43,8 +44,9 @@ def main() -> int:
     while True:
         if args.policy == "tfv6":
             reply = probe.call(
-                "tfv6_cruise", max_ticks=400, max_speed=100.0, replan_every=4,
-                wake_on_signal=False, wake_on_maneuver=False, wake_on_hazard=False,
+                "tfv6_cruise", max_ticks=600, max_speed=100.0, replan_every=args.replan_every,
+                creeping=True, wake_on_signal=False, wake_on_maneuver=False,
+                wake_on_hazard=False, wake_on_emergency=False,
                 max_speed_std=999.0, max_route_spread=999.0, stall_ticks=0,
                 percept=False, why=WHY["tfv6"],
             )

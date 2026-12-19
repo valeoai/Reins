@@ -109,6 +109,15 @@ class TFv6:
         with open(os.path.join(checkpoint, "config.json")) as f:
             self.cfg = TrainingConfig(json.load(f))
         self.device = torch.device(device)
+        # Pre-Ampere GPUs (e.g. Turing / RTX 2080 Ti, sm_75) lack hardware bfloat16 Tensor Cores and
+        # software-emulate bfloat16 autocast ~1.5x slower with higher rounding error than native fp32.
+        if (
+            self.device.type == "cuda"
+            and bool(getattr(self.cfg, "use_mixed_precision_training", False))
+            and getattr(self.cfg, "torch_float_type", None) == torch.bfloat16
+            and torch.cuda.get_device_capability(self.device)[0] < 8
+        ):
+            self.cfg.use_mixed_precision_training = False
         self.inf = OpenLoopInference(self.cfg, OpenLoopConfig(raise_error_on_missing_key=False), checkpoint,
                                      self.device, prefix="model")
         self.checkpoint = checkpoint

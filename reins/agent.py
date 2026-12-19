@@ -51,7 +51,7 @@ from reins import privileged_extras as px  # noqa: E402
 from reins.motion_model import MotionModel, box_corners, poly_distance  # noqa: E402
 from reins.pid import PIDController  # noqa: E402
 from reins.server import CommandServer  # noqa: E402
-from reins import tfv6_guard, tfv6_sensors  # noqa: E402
+from reins import tfv6_control, tfv6_guard, tfv6_sensors  # noqa: E402
 
 # dense = the sensors view plus ground-truth depth + instance segmentation arrays (reins/gt_dense.py).
 # Not Bench2Drive-eligible: an upper bound for pixel-level perception, its own result bucket.
@@ -276,6 +276,16 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._tfv6_guard_mode = mode if mode in tfv6_guard.GUARD_MODES else "strict"
         self._decision_addr = os.environ.get("REINS_DECISION_ADDR", "").strip()
         self._tfv6_state: Optional[Dict[str, Any]] = None
+        self._tfv6_ego_wps: Optional[np.ndarray] = None
+        self._tfv6_route_planner: Optional[tfv6_control.LeadRoutePlanner] = None
+        self._tfv6_ctrl: Optional[tfv6_control.LeadClosedLoopController] = (
+            tfv6_control.LeadClosedLoopController(
+                enable_stop_sign=True,
+                enable_creeping=os.environ.get("TFV6_CREEPING", "0") == "1",
+            )
+            if self._tfv6_cruise_addr
+            else None
+        )
         self._lidar_buf = tfv6_sensors.LidarRadarBuffer(stack_size=5) if self._tfv6_lidar else None
         if self._tfv6_cameras:
             if len(self._tfv6_cameras) == 3:
@@ -415,6 +425,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._route = np.asarray(pts, dtype=np.float64)
             self._route_options = opts
             self._route_cum = geo.cumulative_arclength(self._route)
+            self._tfv6_route_planner = tfv6_control.LeadRoutePlanner(self._route, self._route_options)
 
     def set_scenario(self, scenario) -> None:
         """Called by the patched evaluator before the first tick: enables the live score."""
@@ -484,6 +495,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             l2 = input_data["TFV6_LIDAR_2"][1] if "TFV6_LIDAR_2" in input_data else None
             rads = [input_data[f"TFV6_RADAR_{i}"][1] if f"TFV6_RADAR_{i}" in input_data else None for i in range(1, 5)]
             self._lidar_buf.push(l1, l2, rads, self._ego["speed"], self._ego["yaw"], self._sim_time)
+        if self._ego is not None:
+            if self._tfv6_route_planner is not None:
+                self._tfv6_route_planner.update((self._ego["x"], self._ego["y"]))
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.update_ego_motion(self._ego["speed"], self._ego["yaw"], self._sim_time)
         self._last_t = self._sim_time
         self._update_route_progress()
         self._stopped_run = self._stopped_run + 1 if speed < self._stopped_speed else 0
@@ -762,6 +778,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 self._pred_log.write(json.dumps({"step": self.step, "decision": self._decision_i + 1, "ticks": ticks,
                                                  "ego_world": [e["x"], e["y"], e["yaw"]], "poses": pred["poses"]}) + "\n")
                 self._pred_log.flush()
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.reset_lateral()
             self._plan_done = False
             self._tfv6_state = None
             self._mode = "plan"
@@ -788,10 +806,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 if k in cmd and cmd[k] is not None:
                     gcfg[k] = max(0, int(cmd[k]))
             spd0 = float((self._ego or {}).get("speed", 0.0))
+            default_replan = max(1, int(os.environ.get("TFV6_REPLAN_EVERY", "1")))
+            if self._tfv6_ctrl is not None and bool(cmd.get("creeping", False)) and self._tfv6_ctrl.force_move is None:
+                self._tfv6_ctrl.force_move = tfv6_control.LeadForceMovePostProcessor()
             state: Dict[str, Any] = {
                 "guard_cfg": gcfg,
                 "max_speed_cap": max_speed,
-                "replan_every": max(1, int(cmd.get("replan_every", 4))),
+                "replan_every": max(1, int(cmd.get("replan_every", default_replan))),
                 "replan_calls": 0,
                 "min_speed": spd0,
                 "max_speed": spd0,
@@ -823,10 +844,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "steer hard while stopped against something")
             ticks = int(cmd["ticks"])
             assert ticks >= 1, "set_control: ticks must be >= 1"
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.reset_lateral()
             self._raw, self._mode, self._tfv6_state = raw, "raw", None
             self._start_advance("ticks", cmd, n=ticks)
             return None
         if name == "hold":
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.reset_lateral()
             self._mode, self._plan_world, self._plan_speed, self._tfv6_state = "hold", None, None, None
             self._track_pose = None
             if cmd.get("ticks"):
@@ -874,6 +899,22 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             return control
         if self._mode not in ("plan", "tfv6") or self._plan_world is None:
             control.brake = 1.0
+            return control
+
+        if self._mode == "tfv6" and self._tfv6_ctrl is not None:
+            replan_every = int((self._tfv6_state or {}).get("replan_every", 1))
+            if replan_every == 1 and self._tfv6_ego_wps is not None and len(self._tfv6_ego_wps) >= 2:
+                plan_ego = self._tfv6_ego_wps
+            elif self._plan_world is not None:
+                p = self._track_pose or e
+                plan_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_world)
+            else:
+                control.brake = 1.0
+                return control
+            latest_lidar = self._lidar_buf.latest_lidar_xyz() if self._lidar_buf is not None else None
+            ts = float(self._plan_speed) if self._plan_speed is not None else 0.0
+            steer, throttle, brake = self._tfv6_ctrl.step(plan_ego, ts, e["speed"], latest_lidar_xyz=latest_lidar)
+            control.steer, control.throttle, control.brake = steer, throttle, brake
             return control
 
         if self._mode == "tfv6" and self._plan_speed is not None and self._plan_speed < 0.05:
@@ -929,10 +970,15 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         """Run one sensors-only TFv6 /plan query and update the active local plan."""
         e = self._ego
         assert e is not None
-        tp_prev, tp_curr, tp_next, cmd, next_cmd = tfv6_guard.select_target_points(
-            self._route, self._route_options, self._route_cum, self._route_s,
-            (e["x"], e["y"]), e["yaw"],
-        )
+        if self._tfv6_route_planner is not None:
+            tp_prev, tp_curr, tp_next, cmd, next_cmd = self._tfv6_route_planner.select_target_points(
+                (e["x"], e["y"]), e["yaw"],
+            )
+        else:
+            tp_prev, tp_curr, tp_next, cmd, next_cmd = tfv6_guard.select_target_points(
+                self._route, self._route_options, self._route_cum, self._route_s,
+                (e["x"], e["y"]), e["yaw"],
+            )
         lidar_b64, radar_b64 = self._tfv6_lidar_radar_b64()
         resp = tfv6_guard.request_plan(
             self._tfv6_cruise_addr, self._encode_tfv6_jpeg(), e["speed"],
@@ -941,9 +987,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         )
         wps = np.asarray(resp.get("waypoints") or [], dtype=np.float64)
         if wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2:
+            self._tfv6_ego_wps = wps
             self._plan_world = geo.ego_to_world((e["x"], e["y"]), e["yaw"], wps)
-            self._track_pose = {"x": e["x"], "y": e["y"], "yaw": e["yaw"]} if self._dead_reckon_plan else None
+            # Dead-reckon inter-replan tracking (zero GNSS wander) when replan_every > 1.
+            self._track_pose = {"x": e["x"], "y": e["y"], "yaw": e["yaw"]} if self._sensors_only else None
             self._plan_done = False
+        if self._tfv6_ctrl is not None:
+            self._tfv6_ctrl.ingest_plan_boxes(resp.get("boxes") or [])
         ts = float(resp.get("target_speed_mps", 0.0))
         if state["max_speed_cap"] is not None:
             ts = min(ts, state["max_speed_cap"])
@@ -1072,10 +1122,15 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         e = self._ego
         assert e is not None
         try:
-            tp_prev, tp_curr, tp_next, cmd, next_cmd = tfv6_guard.select_target_points(
-                self._route, self._route_options, self._route_cum, self._route_s,
-                (e["x"], e["y"]), e["yaw"],
-            )
+            if self._tfv6_route_planner is not None:
+                tp_prev, tp_curr, tp_next, cmd, next_cmd = self._tfv6_route_planner.select_target_points(
+                    (e["x"], e["y"]), e["yaw"],
+                )
+            else:
+                tp_prev, tp_curr, tp_next, cmd, next_cmd = tfv6_guard.select_target_points(
+                    self._route, self._route_options, self._route_cum, self._route_s,
+                    (e["x"], e["y"]), e["yaw"],
+                )
             lidar_b64, radar_b64 = self._tfv6_lidar_radar_b64()
             resp = tfv6_guard.request_plan(
                 self._tfv6_cruise_addr, self._encode_tfv6_jpeg(), spd,
@@ -1102,10 +1157,17 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _update_route_progress(self) -> None:
         if self._route is None or self._ego is None:
             return
+        # Keep the projection search strictly within 60 m ahead (or anchored near the sequential
+        # LeadRoutePlanner head) so looping LB2 routes like Town03 route 16 cannot snap to the finish.
+        hint = self._route_idx
+        if self._tfv6_route_planner is not None:
+            head = self._tfv6_route_planner.head_idx
+            if abs(hint - head) > 2:
+                hint = head
         self._route_idx, self._route_s, self._route_lat = geo.project_on_route(
             self._route, (self._ego["x"], self._ego["y"]),
-            hint_idx=self._route_idx, window=self._route_window,
-            max_ahead_m=150.0, max_behind_m=30.0, cum=self._route_cum,
+            hint_idx=hint, window=self._route_window,
+            max_ahead_m=60.0, max_behind_m=30.0, cum=self._route_cum,
         )
 
     def _route_ahead_distance(self, xy: Tuple[float, float], yaw_deg: float, max_offset_m: float) -> Optional[float]:

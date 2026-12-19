@@ -159,7 +159,7 @@ def main(argv=None):
            "TFV6_LIDAR": "1" if use_lidar else "0",
            "TFV6_RADAR": "1" if use_radar else "0",
            "TFV6_NUM_CAMERAS": str(num_tf_cams),
-           "TFV6_CRUISE_ADDR": perception if a.guarded_cruise else "",
+           "TFV6_CRUISE_ADDR": (os.environ.get("TFV6_CRUISE_ADDR") or perception) if a.guarded_cruise else "",
            "TFV6_GUARD_MODE": a.guard_mode if a.guarded_cruise else "strict",
            "REINS_DECISION_ADDR": a.decision_addr if (a.guarded_cruise and a.guard_mode == "decision") else ""}
     env.pop("CARLA_PROBE_EXTRA_READ", None)

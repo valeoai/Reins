@@ -213,6 +213,12 @@ class LidarRadarBuffer:
         self._lidar_q.append((lidar.astype(np.float16), self._dr_x, self._dr_y, yaw_rad))
         self._radar_q.append((radar_xyz.astype(np.float16), self._dr_x, self._dr_y, yaw_rad))
 
+    def latest_lidar_xyz(self) -> Optional[np.ndarray]:
+        """Return the most recent single-tick ego-frame LiDAR cloud as float32 (N, 3)."""
+        if not self._lidar_q:
+            return None
+        return self._lidar_q[-1][0].astype(np.float32)
+
     def accumulated(self) -> Tuple[np.ndarray, np.ndarray]:
         """Return ``(lidar_xyz_float16 [M, 3], radar_float32 [300, 5])`` aligned to the latest tick."""
         if not self._lidar_q:
