@@ -35,12 +35,19 @@ import os
 import threading
 import time
 import traceback
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# Cap OpenMP / Numba thread pools before importing numpy/torch/numba so multiple servers + CARLA
+# instances do not thrash 200+ threads per process (~6-18x latency penalty on many-core hosts).
+for _env_k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMBA_NUM_THREADS"):
+    os.environ.setdefault(_env_k, "4")
 
 import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+torch.set_num_threads(int(os.environ["OMP_NUM_THREADS"]))
 
 from lead.common import common_utils, ransac
 from lead.common.constants import (
@@ -405,7 +412,8 @@ def main() -> None:
         a.device = "cuda:0"
     m = TFv6(a.checkpoint, a.device)
     print(f"[tfv6] serving {a.checkpoint} on {a.host}:{a.port}", flush=True)
-    ThreadingHTTPServer((a.host, a.port), make_handler(m)).serve_forever()
+    # Single-thread HTTPServer avoids ThreadingHTTPServer's ~1.3s/request per-thread CUDA/Numba init penalty.
+    HTTPServer((a.host, a.port), make_handler(m)).serve_forever()
 
 
 if __name__ == "__main__":
