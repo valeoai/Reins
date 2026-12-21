@@ -134,5 +134,6 @@ Needs a person: logins, tokens, hardware
 | the configurations | `CONFIGS` in `reins/run.py` |
 | simulator-side commands | `reins/agent.py` (runs inside the leaderboard process; `help` lists commands) |
 | the car's controller | `reins/pid.py`, `reins/config.yaml` |
+| the map-first draft map | `reins/map_builder.py` (daemon side: calls the models), `reins/map_lib/` (what the agent gets: never a model call), config `text_map` |
 
 Tests: `.venv/bin/python -m pytest -q` (no CARLA needed).

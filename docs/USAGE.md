@@ -54,6 +54,28 @@ Add `--benchmark longest6` (36 routes in `benchmark/routes/longest6.txt`) or `--
 benchmarks (after `bash scripts/setup.sh --leaderboard2` or `--bev`). Both use stock CARLA 0.9.15
 with official Leaderboard 2.0 rules (200 m route spacing, 180 s blocked timeout, no 4000-tick cap).
 
+### Map-first (not in the paper)
+
+| `--config` | The agent gets | Extra setup |
+|---|---|---|
+| `map` | a draft **text map** with every percept, made by the daemon from TransFuser v6 and SAM 3 + Depth Pro 2 (road, lanes, road users with their gaps, lights, stop zones, doubts); a library to refine it with code (`reins/map_lib`, no models); **no perception service** of its own | as `bev` |
+| `map-lidar` | the same, with LEAD's two LiDARs and four radars for the daemon's TransFuser (its LiDAR checkpoint), and the draft checked against the LiDAR. The agent never gets a return | as `bev`, with `BEV_CHECKPOINT=<LEAD's noradar_resnet34>` |
+
+Every decision has three steps: the daemon's draft, the agent's refined map (written by its own
+code), and a command that names the refined map (`map=`). The daemon refuses a moving command
+without one. The agent reads `prompts/map_first.md` and `lib/README.md`. To cross moving traffic,
+`crossing` gives start times and `apply_plan start_in=` sets off at one; `apply_plan stop_at=`
+brakes to a stop zone or a point.
+
+Knobs (environment, defaults in brackets): `MAP_SOURCES` (`tfv6,sam3`), `MAP_FORMAT`
+(`lanes`; or `cuts`, `ascii`), `MAP_GATE` (1), `MAP_STOP_ZONES` (1), `MAP_TRACKS` (10: follow road
+users from look to look; 0 = off). They are recorded in `driver.json`. The paper's configurations
+keep their prompt, documents and library: `lib/scene.py` only gains an optional `lidar` argument,
+which their drivers have no use for.
+
+Sensors-track eligibility: the LiDARs and radars are SENSORS-track sensors, and only the daemon's
+TransFuser reads them. Runs with and without the LiDAR are different measurements.
+
 ## Agent families
 
 | `--agent` | CLI | Auth |
@@ -95,7 +117,8 @@ reins/                  the daemon (agent.py runs inside the leaderboard and pau
 reins/adapters/         one adapter per agent family
 reins/driver_lib/       the perception library given to the agent in the CARLA bev configuration
 reins/driver_lib_alpasim/ FlexFuser scene & lights library for AlpaSim bev runs
-prompts/                what the agent reads: driving_loop.md, operator_guide.md, protocol.md
+reins/map_lib/          the map library of the map-first configurations (map_builder.py makes the drafts)
+prompts/                what the agent reads: driving_loop.md, operator_guide.md, protocol.md (and map_first.md)
 benchmark/              route lists (dev10, smoke, Fail2Drive sets) and Fail2Drive scoring notes
 patches/                minimal patches applied to Bench2Drive at setup
 scripts/                setup and launch scripts (local CARLA, AlpaSim, perception, HPC pool)

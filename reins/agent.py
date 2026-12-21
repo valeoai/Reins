@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -45,13 +46,16 @@ from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from reins import crossing as xing  # noqa: E402
 from reins import geometry as geo  # noqa: E402
 from reins.bev import box_polygon, lanes_to_polys, render_bev  # noqa: E402
 from reins.gt_dense import DenseRig, camera_model  # noqa: E402
+from reins import lidar as lidar_rig  # noqa: E402
 from reins import privileged_extras as px  # noqa: E402
 from reins.motion_model import MotionModel, box_corners, poly_distance  # noqa: E402
 from reins.pid import PIDController  # noqa: E402
 from reins.server import CommandServer  # noqa: E402
+from reins.stopping import StopPoint, brake_distance  # noqa: E402
 
 # dense = the sensors view plus ground-truth depth + instance segmentation arrays (reins/gt_dense.py).
 # Not Bench2Drive-eligible: an upper bound for pixel-level perception, its own result bucket.
@@ -105,6 +109,33 @@ _PRIVILEGED_EVENTS = ("collision", "infraction")
 # Commands that decide what the ego does. With require_justification they must carry why="...", and
 # every accepted one is logged to decisions.jsonl / decisions.txt with its outcome.
 _DRIVING_COMMANDS = ("apply_plan", "set_control", "hold", "tick", "run_until_frame", "run_until_event", "shutdown")
+# In a map-first session (config text_map) these need map=<path of the refined map of this look>.
+_MOVING_COMMANDS = ("apply_plan", "set_control", "hold", "tick", "run_until_frame", "run_until_event")
+_MAP_HELP = {
+    "map (on percept replies)": "the DRAFT text map of this look, made from perception models; also "
+        "frames_dir/map.json. Refine it with code before you decide (prompts/map_first.md)",
+    "map=<path>": "REQUIRED on every command that moves the car: the refined map of the CURRENT step, a text "
+        "file in your code dir that starts with `MAP step=<n>` and has a `CHECKED:` line (lib/textmap.py save())",
+}
+_STOP_HELP = {
+    "apply_plan ... stop_at=<Z1 | metres>": "brake so that the car comes to rest at a point of the plan: a stop zone "
+        "of the map by its id (it stops where the stop counts), or the distance ahead of you along the plan where your "
+        "FRONT BUMPER shall be. target_speed is the speed of the approach. If the burst ends before the point, "
+        "status.stop_at says how much is left: give the command again. Once the car has stood there for "
+        "1.5 s the burst ends by itself (reason stopped_at)",
+    "STOP ZONES (part of the map)": "measured and fixed: the refined map must have these lines unchanged (save() does it)",
+}
+_CROSSING_HELP = {
+    "crossing waypoints target_speed [map]": "when to set off along this path, from standstill, to get through moving traffic: "
+        "start times that clear every road user of the map (pass map=<your refined map>: what you added, moved or dropped "
+        "counts), how much room each leaves, what had to be assumed, and until when you could still stop. Nothing moves",
+    "apply_plan ... start_in=<ticks>": "wait that many ticks at a standstill, then drive the plan; `ticks` counts from the start. The "
+        "traffic is checked again while you wait and drive: if a car is now predicted to come closer than abort_below metres "
+        "(default 0.2; 0 = never stop) and the car would stand safer than it drives, it brakes and the reply says reason=aborted and why",
+}
+OFF_LANE_M = 1.1                       # a crossing that ends farther than this beside the route line may end in another lane
+NEARLY_M, NEARLY_TICKS = 3.0, 50       # stop_at: this near the point the burst goes on, for at most this long, until the car has stopped
+_MAP_MAX_BYTES = 100_000
 _ADVANCE_EVENTS = ("stopped", "plan_done") + _PRIVILEGED_EVENTS
 
 
@@ -224,18 +255,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._next_notices: List[str] = []
         self._prev_shown_ids: set = set()
         if self._extras or self._info_extras:
-            pid_cfg = cfg["pid"]
-            name = ("plus" if list(pid_cfg["avoid_speed_band"] or []) and float(pid_cfg["launch_throttle"]) >= 0.99
-                    and abs(float(pid_cfg["speed_scale"]) - 0.5) < 1e-6
-                    else "lead" if str(pid_cfg["long_mode"]).lower() == "lead"
-                    else "pid100" if float(pid_cfg["max_throttle"]) >= 0.99
-                    else "boost" if float(pid_cfg["launch_throttle"]) >= 0.99 else "pid075")
-            table = Path(cfg["privileged_extras"]["controller_model"])
-            if not table.is_absolute():
-                table = Path(__file__).resolve().parents[1] / table
-            self._motion = MotionModel.load(table, name, float(pid_cfg["brake_speed"]), float(pid_cfg["brake_ratio"]),
-                                            cruise_target=PIDController(pid_cfg).cruise_target,
-                                            max_speed=float(pid_cfg["max_speed"]))
+            self._motion = self._motion_model(cfg)
         self._pred_log = None
         self._bev = {k: cfg["bev"][k] for k in ("forward_m", "back_m", "side_m", "px_per_m", "draw_lanes",
                                                 "lane_step_m", "lane_max_nodes")}
@@ -269,12 +289,53 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if self._tfv6_cameras:
             self._cameras = [c for c in self._cameras if c["id"] in ("CAM_FRONT", "CAM_BACK")] + \
                 [dict(c) for c in self._tfv6_cameras]
+        # TFV6_LIDAR=1 (reins.run --config map-lidar): LEAD's two LiDARs and four radars too, for TransFuser's LiDAR
+        # checkpoint, whose LiDAR raster also holds the radar returns. SENSORS-track sensors, but daemon-side only:
+        # they are not cameras, so no list the driver sees and nothing in frames/ has them (reins/lidar.py).
+        self._lidar_rig = lidar_rig.LIDARS + lidar_rig.RADARS if os.environ.get("TFV6_LIDAR", "0") == "1" else []
+        self._lidar: Optional[lidar_rig.LidarRing] = None
         self._percept_cams = list(cfg["percept"]["cams"])
         if self._tfv6_cameras:
             self._percept_cams = ["CAM_FRONT", "TFV6_1", "TFV6_3", "CAM_BACK"]
+        # Map-first sessions: the daemon, not the driver, runs the perception models (map_builder.py).
+        tm = cfg["text_map"]
+        self._map_builder = None
+        self._map_gate = bool(tm["enabled"]) and bool(tm["gate"])
+        self._map_rows: Tuple[int, List[str]] = (-1, [])
+        self._map_accepted: Optional[Dict[str, str]] = None       # the refined map of the command being run
+        if tm["enabled"]:
+            assert self._access == "sensors", "text_map needs access: sensors"
+            assert self._tfv6_cameras or "tfv6" not in tm["sources"], "text_map source tfv6 needs TFV6_CAMERAS=1"
+            from reins.map_builder import MapBuilder
+            ids = [c["id"] for c in self._cameras]
+            sam_cams = [c for c in tm["sam3_cams"]] or [
+                c for c in ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "TFV6_1", "TFV6_3", "CAM_BACK") if c in ids]
+            assert set(sam_cams) <= set(ids), f"text_map.sam3_cams: {sam_cams} not all in {ids}"
+            self._map_cams = sam_cams if "CAM_FRONT" in sam_cams else ["CAM_FRONT", *sam_cams]
+            self._map_builder = MapBuilder({**tm, "sam3_cams": sam_cams}, self._ego_body, self._out / "maps")
+            # Where the driver's refined maps are: its code dir (PROBE_MAP_DIR, set by reins.run). Nothing outside it is read.
+            self._map_dir = Path(os.environ.get("PROBE_MAP_DIR") or self._out / "frames" / "refined").resolve()
+            self._map_dir.mkdir(parents=True, exist_ok=True)
+        assert not tm["lidar_refine"] or self._lidar_rig, "text_map.lidar_refine needs TFV6_LIDAR=1"
+        if self._lidar_rig:
+            assert self._map_builder is not None and "tfv6" in self._map_builder.sources and self._tfv6_cameras, \
+                "TFV6_LIDAR=1 needs a map-first session (text_map) with source tfv6 and TFV6_CAMERAS=1"
+            margin = float(tm["lidar_ego_margin_m"])
+            self._lidar = lidar_rig.LidarRing(max(self._ego_body["front_m"], self._ego_body["rear_m"]) + margin,
+                                              self._ego_body["half_width_m"] + margin)
+        self._stop: Optional[StopPoint] = None                    # the stop_at of the plan in flight
+        self._stop_stand = int(round(float(tm["stop_stand_s"]) / _TICK_S)) + 2          # long enough for a stop zone to count as done
+        self._stop_wait = int(round(float(tm["stop_at_wait_s"]) / _TICK_S))
+        # crossing / start_in: the measured launch of this controller setting (tools/controller_model.json)
+        self._pid_cfg = cfg["pid"]
+        self._start: Optional[Dict[str, Any]] = None              # the timed start in flight
+        self._launch: Optional[MotionModel] = None
+        if self._map_builder is not None and self._map_builder.tracker is not None:
+            self._launch = self._motion_model(cfg)
         self._percept_scale = float(cfg["percept"]["scale"])
         self._percept_on_advance = bool(cfg["percept"]["on_advance"])
-        self._full_res_frames = bool(cfg["code"]["full_res_frames"])
+        # the map's models and the driver's overlay work on the full-size images
+        self._full_res_frames = bool(cfg["code"]["full_res_frames"]) or self._map_builder is not None
         self._gt_dense_scale = float(cfg["gt_dense"]["scale"])
         # dense REQUIRES the arrays; privileged may opt in; sensors never gets them.
         self._want_gt_dense = self._access == "dense" or (self._access == "privileged" and bool(cfg["gt_dense"]["enabled"]))
@@ -351,6 +412,20 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         print(f"[PROBE] session ready (access={self._access}): the sim pauses on the first tick until a "
               "command arrives", flush=True)
 
+    @staticmethod
+    def _motion_model(cfg: Dict[str, Any]) -> MotionModel:
+        pid_cfg = cfg["pid"]
+        name = ("plus" if list(pid_cfg["avoid_speed_band"] or []) and float(pid_cfg["launch_throttle"]) >= 0.99
+                and abs(float(pid_cfg["speed_scale"]) - 0.5) < 1e-6
+                else "lead" if str(pid_cfg["long_mode"]).lower() == "lead"
+                else "pid100" if float(pid_cfg["max_throttle"]) >= 0.99
+                else "boost" if float(pid_cfg["launch_throttle"]) >= 0.99 else "pid075")
+        table = Path(cfg["privileged_extras"]["controller_model"])
+        if not table.is_absolute():
+            table = Path(__file__).resolve().parents[1] / table
+        return MotionModel.load(table, name, float(pid_cfg["brake_speed"]), float(pid_cfg["brake_ratio"]),
+                                cruise_target=PIDController(pid_cfg).cruise_target)
+
     def sensors(self) -> list:
         specs = [
             {"type": "sensor.camera.rgb", "id": c["id"], "x": c["x"], "y": c["y"], "z": c["z"],
@@ -365,6 +440,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
              "roll": 0.0, "pitch": 0.0, "yaw": 0.0, "sensor_tick": 0.01},
             {"type": "sensor.speedometer", "id": "SPEED", "reading_frequency": 20},
         ]
+        specs += [dict(s) for s in self._lidar_rig]
         return specs
 
     def set_global_plan(self, global_plan_gps, global_plan_world_coord) -> None:
@@ -468,6 +544,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if self._want_gt_dense and self._dense_rig is None:
             self._start_dense_rig()
         self._advance_track_pose(speed)
+        if self._map_builder is not None:
+            dt = 0.0 if self._last_t is None else self._sim_time - self._last_t
+            self._map_builder.tick(speed, self._ego["yaw"], dt)
+            if self._lidar is not None:            # every tick: the model sees 5 consecutive ones
+                self._lidar.push(self.step, input_data, self._map_builder.odo.pose)
+            if self._stop is not None:
+                self._stop.tick(speed, dt)
         self._last_t = self._sim_time
         self._update_route_progress()
         self._stopped_run = self._stopped_run + 1 if speed < self._stopped_speed else 0
@@ -477,6 +560,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             reason = self._advance_reason()
             if reason is not None:
                 self._finish_advance(reason)
+            elif self._map_builder is not None and self._map_builder.every:
+                new = self._map_builder.poll()
+                # a timed start looks twice as often, and at every result whether the way is still clear
+                if self._advance["ticks"] % max(1, self._map_builder.every // (2 if self._start else 1)) == 0:
+                    self._map_builder.burst(self._tfv6_jpeg(), self.step, self._sim_time, **self._lidar_look())
+                    new = True
+                if self._start is not None:
+                    self._watch_start(new)
 
         # Paused: serve commands until one advances time. THIS is the daemon.
         if self._advance is None and self._traj_log is not None:
@@ -633,6 +724,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _start_advance(self, kind: str, cmd: Dict[str, Any], **extra: Any) -> None:
         with self._coll_lock():
             coll0 = len(self._collisions)
+        self._archive_map()
         self._advance = {
             "kind": kind,
             "ticks": 0,
@@ -653,7 +745,18 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             n_coll = len(self._collisions)
         if a["stop_on_collision"] and n_coll > a["coll0"]:
             return "collision"
+        if self._start is not None and self._start["aborted"] and self._ego["speed"] < self._stopped_speed:
+            return "aborted"
+        if ((a.get("to_stop") or a.get("event") == "plan_done") and self._stop is not None and self._stop.braking
+                and self._stopped_run >= self._stop_wait):
+            return "stopped_at"
+        if self._start is not None and self._stop is None and self._mode == "plan" and self._plan_done and self._ego["speed"] > 1.0:
+            return "plan_end"                              # out of the crossing and rolling: the next plan comes before it brakes in the lane
         if a["kind"] == "ticks":
+            if (a["ticks"] >= a["n"] and a.get("to_stop") and self._stop is not None and self._mode == "plan"
+                    and (self._stop.braking or self._stop.remaining_m < NEARLY_M) and a["ticks"] < a["n"] + NEARLY_TICKS):
+                # a step or two before the stop point: it stops there first, as a car that still rolls can do nothing else next
+                return "stopped_at" if self._stop.braking and self._stopped_run >= self._stop_stand else None
             return "ticks" if a["ticks"] >= a["n"] else None
         if a["kind"] == "frame":
             return "frame" if self.step >= a["target"] else None
@@ -677,6 +780,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             result: Dict[str, Any] = {"reason": reason, "ticks_advanced": a["ticks"]}
             if a.get("notices"):
                 result["notices"] = a["notices"]
+            if reason == "aborted":
+                result["aborted"] = self._start["aborted"]
+            if reason == "plan_end":
+                result["what_now"] = "the crossing is driven and the car still rolls: give the next plan along this lane now, at the speed of its traffic. Without one it brakes, and the cars behind drive into it"
             if not self._sensors_only:
                 score = self._live_score(detail=True)
                 with self._coll_lock():
@@ -734,10 +841,16 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if name in _DRIVING_COMMANDS and self._require_why and not str(cmd.get("why") or "").strip():
             return {"ok": False, "error": f'{name} needs why="...": what you observed and why this command follows '
                                           "from it (every driving command is logged with its justification)"}
+        if self._map_builder is not None and name in _MOVING_COMMANDS and not (name == "hold" and not cmd.get("ticks")):
+            refused = self._check_map(name, cmd.get("map"))     # with the gate off, only to archive a good one
+            if refused is not None and self._map_gate:
+                return {"ok": False, "error": refused}
         if name == "status":
             return {"ok": True}
         if name == "help":
-            return {"ok": True, "access": self._access, "commands": HELP,
+            return {"ok": True, "access": self._access, "commands": {**HELP, **(_MAP_HELP if self._map_builder else {}),
+                                                                     **(_STOP_HELP if self._stop_at_on() else {}),
+                                                                     **(_CROSSING_HELP if self._launch is not None else {})},
                     "privileged_only": "items marked * and the stop_on_collision flag",
                     "advance_events": [e for e in _ADVANCE_EVENTS if not (self._sensors_only and e in _PRIVILEGED_EVENTS)]}
         if name == "tick":
@@ -780,6 +893,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if name == "percept":
             self._validate_percept_args(cmd)
             return {"ok": True, **self._percept(cmd)}
+        if name == "crossing":
+            try:
+                return {"ok": True, "crossing": self._crossing(cmd)}
+            except ValueError as err:
+                return {"ok": False, "error": f"crossing: {err}"}
         if name == "clearance":
             return {"ok": True, "clearance": self._clearance(cmd)}
         if name in ("predict", "plan_check"):
@@ -806,6 +924,18 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 self._validate_percept_args(cmd, check_waypoints=False)
             e = self._ego
             assert e is not None
+            stop = None
+            if cmd.get("stop_at") is not None:
+                try:
+                    stop, wps = self._stop_point(cmd["stop_at"], wps, cmd.get("target_speed"))
+                except ValueError as err:
+                    return {"ok": False, "error": f"stop_at: {err}"}
+            start = None
+            if cmd.get("start_in") is not None:
+                try:
+                    start = self._timed_start(cmd)
+                except ValueError as err:
+                    return {"ok": False, "error": f"start_in: {err}"}
             pred = None
             if self._pred_log is not None and self._motion is not None:
                 pred = self._motion.predict(wps, e["speed"], plan_speed, self._plan_interval_s, ticks)
@@ -832,7 +962,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 self._pred_log.flush()
             self._plan_done = False
             self._mode = "plan"
-            self._start_advance("ticks", cmd, n=ticks)
+            self._stop = stop
+            if stop is not None and stop.remaining_m < brake_distance(e["speed"]) - 0.3:
+                self._next_notices.append(
+                    f"stop_at={stop.label}: too late to stop there from {e['speed']:.1f} m/s. Braking at once, the car comes to "
+                    f"rest about {brake_distance(e['speed']) - stop.remaining_m:.1f} m past the point")
+            self._start = start
+            self._start_advance("ticks", cmd, n=ticks + (start["wait"] if start else 0), to_stop=stop is not None)
             return None
         if name == "set_control":
             raw = {k: float(cmd[k]) for k in ("steer", "throttle", "brake")}
@@ -849,6 +985,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "automatic). To get unstuck, steer away from the contact and use positive throttle; do not "
                     "steer hard while stopped against something")
             self._raw, self._mode = raw, "raw"
+            self._stop = self._start = None
             self._start_advance("ticks", cmd, n=ticks)
             return None
         if name == "hold":
@@ -863,7 +1000,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     self._validate_percept_args(cmd)
             self._mode, self._plan_world, self._plan_speed = "hold", None, None
             self._plan_start_world, self._plan_spacing_speed, self._plan_seg = None, None, 0
-            self._track_pose = None
+            self._track_pose = self._stop = self._start = None
             if ticks is not None:
                 self._start_advance("ticks", cmd, n=ticks)
                 return None
@@ -876,6 +1013,220 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._server.send({"ok": True, "result": {"reason": "shutdown"}, "status": self._status()})
             raise _ShutdownRequested()
         return {"ok": False, "error": f"unknown command {name!r} (try 'help')"}
+
+    def _stop_at_on(self) -> bool:
+        return self._map_builder is not None and self._map_builder.zones is not None
+
+    def _stop_point(self, given: Any, wps: np.ndarray, target_speed: Any) -> Tuple[StopPoint, np.ndarray]:
+        """(where to stop, the plan lengthened past it) for apply_plan's stop_at. Raises ValueError."""
+        if not self._stop_at_on():
+            raise ValueError("not available in this session")
+        if target_speed is None or float(target_speed) < 0.5:
+            raise ValueError("give target_speed, the speed of the approach (at least 0.5 m/s): the braking at the point is automatic. "
+                             "To stop right now use hold")
+        # The plan as driven from here: past waypoints are skipped as the controller does, and it goes on
+        # straight beyond its last point, so that it never runs out before the stop.
+        pts = np.vstack([np.zeros((1, 2)), wps[int(np.argmin(np.linalg.norm(wps, axis=1))):]])
+        pts = pts[np.concatenate([[True], np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-3])]
+        if len(pts) < 2:
+            raise ValueError("the waypoints do not lead anywhere")
+        zones = self._map_builder.zones
+        zid = str(given).strip().upper()
+        if re.fullmatch(r"Z\d+", zid):
+            z = zones.get(zid)
+            if z is None:
+                raise ValueError(f"no stop zone {zid} (known: {[v['id'] for v in zones.view()] or 'none'}). Metres work too: stop_at=12.5 "
+                                 "puts your front bumper 12.5 m ahead along the plan")
+            if z["state"] == "passed":
+                raise ValueError(f"{zid} is behind you ({z['fwd']:.1f} m) and there is no reverse: nothing more to do for it, drive on as traffic allows")
+            target, back = np.array([z["fwd"], z["left"]]), zones.aim_m
+        else:
+            try:
+                metres = float(given)
+            except (TypeError, ValueError):
+                raise ValueError(f"{given!r} is neither a stop zone of the map (Z1) nor a distance in metres") from None
+            if not 0.0 < metres <= 80.0:
+                raise ValueError(f"{metres:g} m: give the distance ahead of your origin, along the plan, where your front bumper shall be")
+            target, back, zid = None, self._ego_body["front_m"], f"{metres:g} m"
+        d = (pts[-1] - pts[-2]) / np.linalg.norm(pts[-1] - pts[-2])
+        pts = np.vstack([pts, pts[-1] + 60.0 * d])
+        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        if target is not None:
+            t = np.clip(np.einsum("ij,ij->i", target - pts[:-1], np.diff(pts, axis=0)) / seg ** 2, 0.0, 1.0)
+            off = np.linalg.norm(pts[:-1] + t[:, None] * np.diff(pts, axis=0) - target, axis=1)
+            i = int(np.argmin(off))
+            if off[i] > zones.done_m - 0.3:
+                raise ValueError(f"{zid} is not on your plan: the waypoints pass {off[i]:.1f} m beside its centre (fwd {target[0]:.1f}, left {target[1]:+.1f}). "
+                                 "If it belongs to another lane or road, ignore it; if the plan is off your lane, correct the plan")
+            # standing beside the line of the zone costs distance too: stop nearer to level with it
+            back = min(back, math.sqrt(max(0.0, (zones.done_m - 0.6) ** 2 - off[i] ** 2)))
+            metres = float(cum[i] + t[i] * seg[i])
+        # Close points: the controller starts from the nearest one, and with a long last segment that is far
+        # behind the car, so that it would aim behind itself.
+        return StopPoint(metres - back, zid), np.vstack([wps, wps[-1] + np.arange(2.0, 61.0, 2.0)[:, None] * d])
+
+    # ------------------------------------------------------------------ timed starts into traffic (crossing.py)
+    def _crossing_inputs(self, cmd: Dict[str, Any], name: str) -> Tuple[np.ndarray, float, Dict[str, Any], List[int], Dict[int, float]]:
+        """(waypoints, target speed, the map, track numbers the driver took off it)."""
+        if self._launch is None:
+            raise ValueError("not available in this session (it needs tracking)")
+        if self._ego["speed"] > 0.3:
+            raise ValueError(f"only from standstill, and the car does {self._ego['speed']:.1f} m/s")
+        wps = np.asarray(cmd.get("waypoints"), dtype=np.float64)
+        if wps.ndim != 2 or wps.shape[1:] != (2,) or len(wps) < 2 or not np.isfinite(wps).all():
+            raise ValueError("waypoints must be [[fwd,left], ...] with >= 2 points: the path you want to drive")
+        target = float(cmd.get("target_speed") or 0.0)
+        if not 1.0 <= target <= 20.0:
+            raise ValueError("give target_speed, the speed of the crossing (1 to 20 m/s)")
+        if self._map_rows[0] != self.step:
+            raise ValueError("percept first: it needs the traffic of this step")
+        if self._map_builder.seen_t < self._sim_time - 1e-6:
+            raise ValueError("TransFuser did not answer at this look, so road users are missing from its map: hold ticks=4 percept=true and try again")
+        found = json.loads((self._out / "frames" / f"frame_{self.step:05d}" / "map.json").read_text())
+        drafted, draft = found, found["objects"]
+        if cmd.get("map"):
+            refused = self._check_map(name, cmd["map"])
+            data = (self._map_accepted or {}).get(".json")
+            if name == "crossing":
+                self._map_accepted = None                  # nothing moves: nothing to archive
+            if refused is not None:
+                raise ValueError(refused)
+            if data is None:
+                raise ValueError("it reads the .json that save() of lib/textmap.py writes beside your .txt, and there is none: correct the map with textmap and save() it")
+            found = json.loads(data)
+        kept = {(o.get("track") or {}).get("n") for o in found["objects"]}
+        dropped = [o["track"]["n"] for o in draft if o.get("track") and o["track"]["n"] not in kept]
+        still = {r["n"] for r in found.get("remembered") or []}
+        gone = {r["n"]: self._map_builder.seen_t for r in drafted.get("remembered") or [] if r["n"] not in still}
+        return wps, target, found, dropped, gone
+
+    def _crossing(self, cmd: Dict[str, Any]) -> List[str]:
+        wps, target, found, dropped, gone = self._crossing_inputs(cmd, "crossing")
+        b = self._map_builder
+        others = b.others(found["objects"], [*dropped, *gone])
+        holds = [f"your map shows a {d['state'].upper()} light. If it is for your lane, do not go, whatever the times below say."
+                 for d in found.get("lights") or [] if str(d["state"]).lower() in ("red", "yellow", "amber")][:1]
+        holds += [f"{z['id']} is NOT DONE: stop there first (stop_at={z['id']}), then ask again from there." for z in found.get("stop_zones") or []
+                  if z["state"] == "owed" and z["fwd"] > 0.0 and not (z.get("off_route_m") or 0.0) > 4.0][:1]
+        advice = xing.advise(wps, target, others, self._ego_body,
+                             lambda w, v: xing.own_motion(w, 0.0, v, self._pid_cfg, self._launch, self._plan_interval_s))
+        moving = sorted((o for o in advice["asked"]["check"].others if o.speed > 3.0 and o.source != "unseen"), key=lambda o: math.hypot(o.x, o.y))
+        rows = xing.describe(advice, {o.id: b.headways(o) for o in moving}, holds, self._where_it_ends(wps))
+        short = lambda o: o and {"waypoints": np.round(o["waypoints"], 2).tolist(), "target": o["target"], "windows": o["found"]["windows"],
+                                 "best": o["found"]["best"] and {k: o["found"]["best"][k] for k in ("wait", "m", "worst_m")}, "wait_at": o["found"]["wait_at"]}
+        place = short(advice.get("place"))
+        if place:
+            # the place the answer names (checked against the passing cars), not the farther one the path proposed
+            place.update(wait_at=advice.get("wait_at"), proposed_at=place["wait_at"])
+        self._log_crossing({"step": self.step, "asked": short(advice["asked"]), "other": short(advice["other"]), "place": place,
+                            "wait_at": advice.get("wait_at"), "beyond": advice.get("beyond"), "in_the_way": advice.get("in_the_way"), "text": rows})
+        return rows
+
+    def _where_it_ends(self, wps: np.ndarray) -> Optional[str]:
+        """Is the end of a crossing beside the route? The line joins points up to 50 m apart, so it follows the lane only where the
+        road between them is straight: nothing is said where the next stretch bends away, or none tells."""
+        if self._route is None or len(wps) < 2:
+            return None
+        x, y = geo.ego_to_world((self._ego["x"], self._ego["y"]), self._ego["yaw"], wps[-1:])[0]
+        i, _, off = geo.project_on_route(self._route, (x, y), self._route_idx, 200)
+        r = self._route
+        if abs(off) < OFF_LANE_M or abs(off) > 8.0:
+            return None
+        if i + 2 < len(r):
+            a, b = r[i + 1] - r[i], r[i + 2] - r[i + 1]
+            if abs(math.degrees(math.atan2(a[0] * b[1] - a[1] * b[0], float(a @ b)))) > 8.0:
+                return None
+        elif float(np.hypot(*(r[i + 1] - r[i]))) > 30.0:
+            return None
+        return (f"{abs(off):.1f} m to the {'LEFT' if off > 0 else 'RIGHT'} of your route line, which is straight there and runs along the lane to take"
+                + (": that may be the lane of the cars that come out of that road" if off > 0 else ": that may be beside the road or in the next lane")
+                + ". Measure the lane lines of the exit road on the cameras before you go; what the paint shows counts.")
+
+    def _log_crossing(self, row: Dict[str, Any]) -> None:
+        with open(self._out / "maps" / "crossings.jsonl", "a") as f:
+            f.write(json.dumps(row) + "\n")
+
+    def _timed_start(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        wait = int(cmd["start_in"])
+        if not 0 <= wait <= 100:
+            raise ValueError("0 to 100 ticks")
+        wps, target, found, dropped, gone = self._crossing_inputs({**cmd, "map": cmd.get("map")}, "apply_plan")
+        below = 0.2 if cmd.get("abort_below") is None else float(cmd["abort_below"])
+        # What only the driver knows, and those whose speed it corrected: not followed, so taken as on its map all along.
+        # Where it corrected the box of a road user that is followed, the correction goes along.
+        fixed, moved = [], {}
+        pose = self._map_builder.odo.pose
+        for o in found["objects"]:
+            if o["cls"] in ("stop_sign", "traffic_light"):
+                continue
+            at, k, mine = pose.to_world(float(o["fwd"]), float(o["left"])), o.get("track"), set(o.get("mine") or ())
+            if not k or "speed_mps" in mine:
+                fixed.append((o, at))
+                dropped += [k["n"]] if k else []
+            elif mine:
+                was = pose.to_world(k["fwd"], k["left"])
+                moved[k["n"]] = {"shift": (at[0] - was[0], at[1] - was[1]) if mine & {"fwd", "left"} else None,
+                                 "size": (float(o["length_m"]), float(o["width_m"])) if mine & {"length_m", "width_m"} else None}
+        return {"length": xing.length(wps), "path": [pose.to_world(*map(float, q)) for q in wps], "driven0": pose.driven, "at": self.step + wait, "wait": wait, "target": target, "below": below, "fixed": fixed, "h": pose.h, "t": self._sim_time,
+                "dropped": dropped, "gone": gone, "moved": moved, "aborted": None}
+
+    def _watch_start(self, new: bool) -> None:
+        """While waiting for a timed start, and then at every result until the crossing is over: is the way still clear? If
+        not, the car stops, unless it would stand worse than it drives: there is no reverse, and the cars of a lane drive
+        into one that stands there (both collisions of the CARLA test of 2026-12-10 followed a stop on the way)."""
+        s = self._start
+        if s["aborted"] or s["below"] <= 0.0:
+            return
+        b = self._map_builder
+        pose, v0 = b.odo.pose, float(self._ego["speed"])
+        left = s["length"] - (pose.driven - s["driven0"])
+        if self._stop is not None:                         # it ends at the stop point: nothing beyond that matters
+            left = min(left, self._stop.remaining_m)
+            if self._stop.braking:
+                return
+        if left < 0.3:
+            return
+        blind = self._sim_time - b.seen_t
+        if blind > max(1.2, 1.5 * b.every * 0.05) and v0 < 2.0:
+            s["aborted"] = {"because_of": f"no answer from TransFuser for {blind:.1f} s", "when": "while waiting" if self.step < s["at"] else "after setting off",
+                            "what_now": "the car brakes and stays: nobody watches the traffic. Look again"}
+            self._log_crossing({"step": self.step, "watch": True, "blind_s": _r(blind), "aborted": True})
+            return
+        if not (new or self.step == s["at"]):
+            return
+        plan = np.array([pose.to_ego(*q) for q in s["path"]])          # in the frame the others are followed in, without the GNSS
+        i0 = min(int(np.argmin(np.linalg.norm(plan, axis=1))), len(plan) - 2)
+        while i0 < len(plan) - 2 and plan[i0][0] <= 0.0 and plan[i0 + 1][0] > 0.0:
+            i0 += 1
+        fixed = []
+        for o, (x, y) in s["fixed"]:
+            dt, v, yaw = self._sim_time - s["t"], float(o.get("speed_mps") or 0.0), math.radians(float(o.get("yaw_rel_deg") or 0.0)) + s["h"]
+            f, l = pose.to_ego(x + v * dt * math.cos(yaw), y + v * dt * math.sin(yaw))
+            fixed.append({**o, "fwd": f, "left": l, "yaw_rel_deg": None if o.get("yaw_rel_deg") is None else math.degrees(yaw - pose.h)})
+        own = xing.own_motion(plan[i0:], v0, s["target"], self._pid_cfg, self._launch, self._plan_interval_s, curvature=b.odo.curvature)
+        check = xing.Check(own, b.live(fixed, s["dropped"], self._sim_time, s["moved"], s["gone"]), self._ego_body, left)
+        wait = max(0, s["at"] - self.step)
+        r = check.start(wait)
+        # What reaches the car before its brakes would help (a car passing the nose just now) is no reason to brake.
+        soon = v0 / 6.0 if wait == 0 and v0 > 0.5 else 0.0
+        rows = [q for q in r["rows"] if not q["unseen"]]
+        worst = next((q for q in rows if q["t"] >= soon or q["still"]), None)
+        log = {"step": self.step, "watch": True, "wait": wait, "v": _r(v0), "closest": worst}
+        if worst is not None and worst["m"] < s["below"]:
+            room, stay = 99.0, True
+            if wait == 0 and v0 > 0.5 and pose.driven - s["driven0"] > 0.5:    # else it stands where it stood before
+                room, stay = check.standing_room()
+            if not stay:
+                # Past the last place to stop at, it drives on whatever is predicted. Against the recorded true cars all 7 aborts of a rolling car on
+                # 2026-12-10 were false alarms (driving on would have kept 0.26 to 1.1 m), and 3 of them ended
+                # with a car of the lane driving into ours.
+                self._log_crossing({**log, "stop_would_leave_m": _r(room), "drives_on": True})
+                return
+            s["aborted"] = {"because_of": worst["id"], "predicted_m": worst["m"], "its_speed_mps": _r(worst["speed"], 1),
+                            "when": "while waiting" if wait > 0 else "after setting off",
+                            "what_now": "the car brakes and stays; look again and ask for a new crossing"}
+        self._log_crossing({**log, "aborted": bool(s["aborted"])})
 
     # ------------------------------------------------------------------ control
     def _compute_control(self) -> "carla.VehicleControl":
@@ -891,6 +1242,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             control.brake = 1.0
             return control
 
+        if self._start is not None and (self._start["aborted"] or self.step < self._start["at"]):
+            control.brake = 1.0
+            return control
         p = self._track_pose or e
         plan_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_world)
         if self._plan_start_world is not None:
@@ -915,19 +1269,30 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         remaining_s = float(cum[-1] - s_ego)
         on_final_seg = seg >= len(track_ego) - 2
         last = plan_ego[-1]
-        if remaining_s < 1.5 or (on_final_seg and float(np.hypot(last[0], last[1])) < 1.5):
-            self._plan_done = True
+        if self._stop is None and (remaining_s < 1.5 or (on_final_seg and float(np.hypot(last[0], last[1])) < 1.5)):
+            self._plan_done = True                          # with stop_at the plan ends at the stop instead
         if self._plan_done:
             control.brake = 1.0
             return control
         if self.pid.steer_mode == "fixed":
             i0 = min(int(np.argmin(np.linalg.norm(plan_ego, axis=1))), len(plan_ego) - 2)
+            if self._stop is not None:
+                # The approach is slow, so the lookahead is short: start from the first point ahead, or the walk
+                # along the plan begins behind the car and can end there too.
+                while i0 < len(plan_ego) - 2 and plan_ego[i0][0] <= 0.0 and plan_ego[i0 + 1][0] > 0.0:
+                    i0 += 1
             pid_plan = plan_ego[i0:]
             plan_spd = self._plan_speed
         else:
             # Slice from ego's current projected segment (never creating a backward segment).
             pid_plan = track_ego[seg:]
             plan_spd = self._plan_speed if self._plan_speed is not None else self._plan_spacing_speed
+        if self._stop is not None:
+            allowed = self._stop.allowed_speed(e["speed"])
+            if allowed <= 0.0:
+                control.brake = 1.0
+                return control
+            plan_spd = allowed if plan_spd is None else min(plan_spd, allowed)
         steer, throttle, brake, _meta = self.pid.control(pid_plan, e["speed"], plan_spd, self._plan_interval_s)
         control.steer, control.throttle, control.brake = steer, throttle, brake
         gear = self.pid.gear(_meta["desired_speed"], e["speed"])
@@ -1094,6 +1459,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             "route": route,
             "stopped_run_ticks": self._stopped_run,
         }
+        if self._stop is not None:
+            status["stop_at"] = {"point": self._stop.label, "to_go_m": _r(self._stop.remaining_m, 1),
+                                 "braking": self._stop.braking, "standing": self._stopped_run > 0}
+        if self._start is not None:
+            status["start_in"] = {"ticks_to_start": max(0, self._start["at"] - self.step), "aborted": bool(self._start["aborted"])}
         if not self._sensors_only:
             hero = self.hero_actor
             try:
@@ -1114,6 +1484,23 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _yaw_rel_ccw(self, yaw_deg: float) -> float:
         """World yaw -> heading relative to the ego, degrees, positive toward the ego's LEFT."""
         return geo.wrap_deg(-(yaw_deg - self._ego["yaw"]))
+
+    def _route_nodes(self, back_m: float = 15.0, ahead_m: float = 50.0, apart_m: float = 5.0) -> List[List[float]]:
+        """[fwd, left] of the route plan's own points from back_m behind to ahead_m ahead along the route, at least apart_m
+        apart. On the sensors track the plan has a point every 50 m (Bench2Drive) or 200 m (Fail2Drive), and the nav
+        route points between two lie on the straight line from one to the next, metres inside a curve; the plan's points
+        lie on the route's lane. For the map's OFF THE ROUTE reading (map_builder.beside_route), not in the driver's view."""
+        if self._route is None or self._route_cum is None:
+            return []
+        keep: List[int] = []
+        for i in np.nonzero(np.abs(self._route_cum - self._route_s) <= max(back_m, ahead_m))[0]:
+            ahead = float(self._route_cum[i]) - self._route_s
+            if -back_m <= ahead <= ahead_m and (not keep or float(self._route_cum[i] - self._route_cum[keep[-1]]) >= apart_m):
+                keep.append(int(i))
+        if not keep:
+            return []
+        e = self._ego
+        return [[_r(p[0], 1), _r(p[1], 1)] for p in geo.world_to_ego((e["x"], e["y"]), e["yaw"], self._route[keep])]
 
     def _nav(self) -> Optional[Dict[str, Any]]:
         if self._route is None or self._route_cum is None:
@@ -1160,9 +1547,25 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _write_tfv6(self, out_dir: Path) -> None:
         """TransFuser's 6 cameras stitched left to right (its training order), for the TransFuser
         perception service. Not listed in the percept's files."""
+        (out_dir / "TFV6_rgb.jpg").write_bytes(self._tfv6_jpeg())
+
+    def _tfv6_jpeg(self) -> bytes:
         assert self._last_input is not None
         imgs = [np.ascontiguousarray(self._last_input[c["id"]][1][:, :, :3]) for c in self._tfv6_cameras]
-        cv2.imwrite(str(out_dir / "TFV6_rgb.jpg"), np.concatenate(imgs, axis=1), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        ok, buf = cv2.imencode(".jpg", np.concatenate(imgs, axis=1), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        assert ok
+        return buf.tobytes()
+
+    def _lidar_look(self) -> Dict[str, lidar_rig.LidarLook]:
+        """This tick's LiDAR for a TransFuser call (build / burst keyword), in memory only. Without LiDAR nothing: the
+        calls are what they were."""
+        if self._lidar is None:
+            return {}
+        try:
+            return {"lidar": self._lidar.look()}
+        except Exception as e:                     # a look without it: the map says what is missing, the drive goes on
+            print(f"[PROBE] LiDAR look failed: {e!r}", flush=True)
+            return {"lidar": None}
 
     def _write_ego_state(self, out_dir: Path) -> None:
         st = self._sensor_state()
@@ -1388,6 +1791,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             names += self._dense_rig.write(out_dir, cams or [c["id"] for c in self._cameras], self._frame)
         if self._tfv6_cameras:
             self._write_tfv6(out_dir)
+        if self._map_builder is not None:
+            draft = self._draft_map(out_dir)
         if self._ego_state_file and self._sensors_only:
             self._write_ego_state(out_dir)
         if self._truth_log:
@@ -1405,11 +1810,69 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             "files": names,
             "camera_model": str(self._camera_model_path),
         }
+        if self._map_builder is not None:
+            out["map"] = draft                       # a list of lines: one per row of the JSON reply
         # Looking IS the moment a clearance belief is formed, so answering it here costs no extra
         # round trip. Same builder, same access guarantees; it reads only driver-supplied points.
         if cmd.get("points"):
             out["clearance"] = self._clearance(cmd)
         return out
+
+    # ------------------------------------------------------------------ map-first sessions (config text_map)
+    def _draft_map(self, out_dir: Path) -> List[str]:
+        """The draft text map of this tick, from the session's own cameras. Built once per tick."""
+        if self._map_rows[0] != self.step:
+            missing = [c for c in self._map_cams if not (out_dir / f"{c}_full.jpg").exists()]
+            if missing:
+                self._write_cameras(out_dir, missing, 1.0, suffix="_full")
+            assert self._ego is not None
+            rows = self._map_builder.build(out_dir, self.step, self._ego["speed"], self._nav(), self._sim_time,
+                                           route_nodes=self._route_nodes(), **self._lidar_look())
+            self._map_rows = (self.step, rows)
+        return self._map_rows[1]
+
+    def _check_map(self, name: str, given: Any) -> Optional[str]:
+        """Why a moving command may not run yet, or None. It needs the driver's refined map of the
+        current tick, which needs a look at this tick."""
+        self._map_accepted = None
+        how = ("percept, compare its `map` with the camera images, correct it with code (lib/textmap.py), save() it, "
+               "read it, and pass its path as map=...")
+        if not str(given or "").strip():
+            return f"{name} needs map=<path of your refined map of step {self.step}>. First: {how}"
+        if self._map_rows[0] != self.step:
+            return f"{name}: you have not looked at step {self.step} yet, so there is no map of it to refine. First: {how}"
+        path = Path(str(given))
+        path = (path if path.is_absolute() else self._map_dir / path).resolve()
+        if self._map_dir not in path.parents:
+            return f"map={given} is not in your code dir ({self._map_dir})"
+        if not path.is_file() or path.stat().st_size > _MAP_MAX_BYTES:
+            return f"map={given}: no such file, or larger than {_MAP_MAX_BYTES} bytes"
+        text = path.read_text(errors="replace")
+        head = re.match(r"\s*MAP step=(\d+)\b", text)
+        if head is None:
+            return f"map={given} does not start with `MAP step=<n>`: is it the text map (.txt) that textmap's save() wrote?"
+        if int(head.group(1)) != self.step:
+            return (f"map={given} is of step {int(head.group(1))} and the car is now at step {self.step}: the scene has "
+                    f"moved on. Look again: {how}")
+        if not re.search(r"^CHECKED:\s*\S", text, re.M):
+            return (f"map={given} is a draft: it has no `CHECKED: ...` line saying which camera views you compared it with "
+                    "and what you found (save(checked=...) writes it)")
+        rows = {" ".join(row.split()) for row in text.splitlines()}
+        gone = [z for z in self._map_builder.zone_lines if " ".join(z.split()) not in rows]
+        if gone:
+            return (f"map={given}: the STOP ZONES part was changed or left out. Those places are measured and fixed; a refined map keeps "
+                    f"these lines as they are, and what you disagree with goes in a note. Missing: {' | '.join(g.strip() for g in gone)}")
+        self._map_accepted = {".txt": text}
+        data = path.with_suffix(".json")
+        if data.is_file() and data.resolve().parent == path.parent and data.stat().st_size <= 10 * _MAP_MAX_BYTES:
+            self._map_accepted[".json"] = data.read_text(errors="replace")
+        return None
+
+    def _archive_map(self) -> None:
+        """Keep the refined map a command really ran with, as maps/step_<n>.txt and .json."""
+        for suffix, text in (self._map_accepted or {}).items():
+            (self._out / "maps" / f"step_{self.step:05d}{suffix}").write_text(text)
+        self._map_accepted = None
 
     # ------------------------------------------------------------------ sensors-only views
     def _sensor_state(self) -> Dict[str, Any]:
