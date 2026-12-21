@@ -15,7 +15,11 @@ from reins.mcp_server import REPO
 class Codex(Agent):
     name = "codex"
     cli = "codex"
-    tool_names = {t: "carla." + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: "carla." + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
+
+    def __init__(self):
+        self._est_ctx_tokens = 0
+        self._prompt_tokens = 0
 
     def logged_in(self):
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -73,6 +77,9 @@ PYTHONDONTWRITEBYTECODE = "1"
         return cmd
 
     def stdin(self, prompt):
+        # Seed running context estimate (codex exec --json only emits exact usage at turn.completed).
+        self._prompt_tokens = max(1, len(prompt) // 4) + 1000
+        self._est_ctx_tokens = self._prompt_tokens
         return prompt
 
     def events(self, row):
@@ -97,4 +104,49 @@ PYTHONDONTWRITEBYTECODE = "1"
         item = row.get("item", {})
         if row.get("type") == "item.completed" and item.get("type") == "agent_message":
             return item.get("text")
+        return None
+
+    def usage(self, row):
+        if row.get("type") == "turn.completed":
+            u = row.get("usage")
+            if isinstance(u, dict) and u:
+                return {
+                    "input_tokens": int(u.get("input_tokens", 0) or 0),
+                    "cached_input_tokens": int(u.get("cached_input_tokens", 0) or 0),
+                    "output_tokens": int(u.get("output_tokens", 0) or 0),
+                    "reasoning_output_tokens": int(u.get("reasoning_output_tokens", 0) or 0),
+                }
+        return None
+
+    def context_tokens(self, row):
+        rtype = row.get("type")
+        if rtype in {"thread.started", "turn.started"}:
+            self._est_ctx_tokens = self._prompt_tokens
+            return self._est_ctx_tokens or None
+        # Prefer exact per-step usage if a Codex CLI version emits it mid-turn.
+        u = row.get("usage")
+        if isinstance(u, dict) and rtype not in {"turn.completed"}:
+            exact = int(u.get("input_tokens", 0) or 0)
+            if exact > 0:
+                self._est_ctx_tokens = exact
+                return exact
+        if rtype == "item.completed":
+            item = row.get("item") or {}
+            itype = item.get("type")
+            delta = 0
+            if itype in {"agent_message", "reasoning"}:
+                delta += len(str(item.get("text") or "")) // 4
+            elif itype == "mcp_tool_call":
+                delta += len(json.dumps(item.get("arguments") or {})) // 4
+                for block in (item.get("result") or {}).get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
+                        delta += len(str(block.get("text") or "")) // 4
+                    elif btype == "image":
+                        delta += 1600
+            if delta > 0:
+                self._est_ctx_tokens += delta
+                return self._est_ctx_tokens
         return None

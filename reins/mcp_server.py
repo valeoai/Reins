@@ -36,7 +36,11 @@ DOCS = {
     "protocol": REPO / "prompts/protocol.md",
 }
 TOOLS = ("probe", "read", "write_script", "run_script")
+TOOLS_WITH_MISSION_LOG = (*TOOLS, "write_mission_log")
 PREFLIGHT_TOOLS = ("probe", "read")
+MISSION_LOG_FILE = "mission_log.md"
+MAX_MISSION_LOG_BYTES = 4_000
+ADVANCING_COMMANDS = frozenset({"apply_plan", "set_control", "hold", "tick", "run_until_frame", "run_until_event"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 TEXT = {"type": "string"}
 ARRAY = {"type": "array", "items": TEXT}
@@ -53,13 +57,62 @@ def content(text):
 
 
 class DriverTools:
-    def __init__(self, session: Path, addr: str, code: Path, perception: str = "", preflight=False):
+    def __init__(self, session: Path, addr: str, code: Path, perception: str = "", preflight=False,
+                 mission_log=False, max_advances: int = 0, initial_percept: Path | None = None,
+                 step_state: Path | None = None, max_context: int = 0,
+                 context_file: Path | None = None, auto_analyze: bool = False):
         self.frames = (session / "frames").resolve()
         self.addr = addr
         self.code = code.resolve()
         self.perception = perception
         self.preflight = preflight
+        self.mission_log = mission_log
+        self.max_advances = max_advances
+        self.max_context = max_context
+        self.context_file = context_file
+        self.auto_analyze = auto_analyze
+        self.step_state = step_state
+        self.advances = 0
+        self.tick_done = False
+        self.advance_history = []
         self.artifacts = set()
+        if initial_percept is not None and initial_percept.is_file():
+            self.remember(json.loads(initial_percept.read_text()))
+
+    def _current_context(self) -> int:
+        if self.context_file is None or not self.context_file.is_file():
+            return 0
+        try:
+            return int(self.context_file.read_text().strip())
+        except (OSError, ValueError):
+            return 0
+
+    def _run_auto_analyze(self, frames_dir: str) -> tuple[str, list[str]]:
+        script = self.code / "analyze.py"
+        if not self.auto_analyze or not script.is_file() or not frames_dir:
+            return "", []
+        before = {p.name: p.stat().st_mtime_ns for p in self.code.iterdir()
+                  if p.is_file() and p.suffix.lower() in IMAGE_TYPES}
+        try:
+            res = subprocess.run(
+                [sys.executable, "-m", "reins.code_runner", str(script), str(frames_dir)],
+                env=code_env(self.frames, self.code, self.perception), cwd=REPO,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=60,
+            )
+            out = (res.stdout or "").strip()
+            if res.returncode != 0:
+                out = f"(analyze.py exited {res.returncode})\n{out}"
+            if len(out) > 6_000:
+                out = out[:6_000] + "\n... [truncated at 6 KB]"
+        except (OSError, subprocess.SubprocessError) as e:
+            out = f"(analyze.py failed: {e})"
+        fresh = sorted(
+            str(p) for p in self.code.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_TYPES
+            and p.stat().st_mtime_ns > before.get(p.name, -1)
+        )
+        return out, fresh
 
     def tools(self):
         tools = [
@@ -80,6 +133,13 @@ class DriverTools:
                      "arguments. The script can read frames and use the configured perception service.",
                      {"path": TEXT, "args": ARRAY}, ["path"]),
             ])
+            if self.mission_log:
+                tools.append(
+                    tool("write_mission_log", "Overwrite mission_log.md with a compact structured handoff "
+                         "(<= 2 KB / ~35 lines; hard max 4 KB) for the next spawned agent: active maneuver, "
+                         "tracked actors/speeds, timers/signals, script usage, and next check.",
+                         {"content": TEXT}, ["content"])
+                )
         return tools
 
     def remember(self, reply):
@@ -112,12 +172,61 @@ class DriverTools:
             arguments = args.get("arguments", {})
             if not isinstance(arguments, dict) or "cmd" in arguments:
                 raise ValueError("arguments must be an object without a cmd field")
+            if self.tick_done and command in ADVANCING_COMMANDS:
+                raise PermissionError(
+                    "chunk limit reached for this spawn; save mission_log.md and end your turn"
+                )
+            if self.max_advances and self.advances >= self.max_advances and command in ADVANCING_COMMANDS:
+                raise PermissionError(
+                    f"advance limit ({self.max_advances}) reached for this tick; "
+                    "update mission_log if needed and end your turn"
+                )
             client = ProbeClient(self.addr)
             try:
                 reply = client.call(command, **arguments)
             finally:
                 client.close()
             self.remember(reply)
+            if reply.get("ok") and "result" in reply:
+                self.advances += 1
+                entry = {
+                    "command": command,
+                    "arguments": arguments,
+                    "result": reply.get("result"),
+                    "status": reply.get("status"),
+                }
+                self.advance_history.append(entry)
+                if self.step_state is not None:
+                    self.step_state.write_text(json.dumps({
+                        "advances": self.advances,
+                        "command": command,
+                        "arguments": arguments,
+                        "reply": reply,
+                        "history": self.advance_history,
+                    }))
+                if (reply.get("result") or {}).get("reason") != "route_end":
+                    hit_adv = bool(self.max_advances and self.advances >= self.max_advances)
+                    ctx_now = self._current_context()
+                    hit_ctx = bool(self.max_context and ctx_now >= self.max_context)
+                    if hit_adv or hit_ctx:
+                        self.tick_done = True
+                        reply = {
+                            **reply,
+                            "_reins_tick_done": True,
+                            "_reins_handoff": "Chunk limit reached. If you haven't saved mission_log.md for this handoff yet, call write_mission_log now (<=2 KB) and end your turn.",
+                        }
+                    else:
+                        extra = {}
+                        if self.max_advances:
+                            extra["_reins_advances_remaining"] = self.max_advances - self.advances
+                        if self.auto_analyze and reply.get("frames_dir"):
+                            a_out, a_imgs = self._run_auto_analyze(reply["frames_dir"])
+                            if a_out:
+                                extra["_reins_analyze_stdout"] = a_out
+                            if a_imgs:
+                                extra["_reins_code_images"] = a_imgs
+                        if extra:
+                            reply = {**reply, **extra}
             return content(json.dumps(reply, separators=(",", ":")))
         if name == "read":
             path = args["path"]
@@ -155,6 +264,13 @@ class DriverTools:
             if result.returncode:
                 raise ValueError(result.stdout or f"code runner exited {result.returncode}")
             return content(result.stdout)
+        if name == "write_mission_log" and self.mission_log and not self.preflight:
+            body = args["content"]
+            size = len(body.encode("utf-8"))
+            if size > MAX_MISSION_LOG_BYTES:
+                raise ValueError(f"mission log too large ({size} bytes; max {MAX_MISSION_LOG_BYTES} bytes)")
+            (self.code / MISSION_LOG_FILE).write_text(body)
+            return content(f"Mission log saved ({size} bytes)")
         raise PermissionError("tool unavailable")
 
 
@@ -193,13 +309,29 @@ def serve(driver, stdin=sys.stdin, stdout=sys.stdout):
         print(json.dumps(reply), file=stdout, flush=True)
 
 
-def command(session, addr, code, perception="", preflight=False):
+def command(session, addr, code, perception="", preflight=False, mission_log=False,
+            max_advances: int = 0, initial_percept: Path | None = None, step_state: Path | None = None,
+            max_context: int = 0, context_file: Path | None = None, auto_analyze: bool = False):
     """argv (after the interpreter) that starts this server for a session."""
     argv = ["-m", "reins.mcp_server", str(session), addr, "--code", str(code)]
     if perception:
         argv.extend(["--perception", perception])
     if preflight:
         argv.append("--preflight")
+    if mission_log:
+        argv.append("--mission-log")
+    if max_advances:
+        argv.extend(["--max-advances", str(max_advances)])
+    if max_context:
+        argv.extend(["--max-context", str(max_context)])
+    if context_file is not None:
+        argv.extend(["--context-file", str(context_file)])
+    if auto_analyze:
+        argv.append("--auto-analyze")
+    if initial_percept is not None:
+        argv.extend(["--initial-percept", str(initial_percept)])
+    if step_state is not None:
+        argv.extend(["--step-state", str(step_state)])
     return argv
 
 
@@ -232,8 +364,19 @@ def main():
     parser.add_argument("--code", type=Path, required=True)
     parser.add_argument("--perception", default="")
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--mission-log", action="store_true")
+    parser.add_argument("--max-advances", type=int, default=0)
+    parser.add_argument("--max-context", type=int, default=0)
+    parser.add_argument("--context-file", type=Path, default=None)
+    parser.add_argument("--auto-analyze", action="store_true")
+    parser.add_argument("--initial-percept", type=Path, default=None)
+    parser.add_argument("--step-state", type=Path, default=None)
     args = parser.parse_args()
-    serve(DriverTools(args.session, args.addr, args.code, args.perception, args.preflight))
+    serve(DriverTools(args.session, args.addr, args.code, args.perception, args.preflight,
+                      mission_log=args.mission_log, max_advances=args.max_advances,
+                      initial_percept=args.initial_percept, step_state=args.step_state,
+                      max_context=args.max_context, context_file=args.context_file,
+                      auto_analyze=args.auto_analyze))
 
 
 if __name__ == "__main__":
