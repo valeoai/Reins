@@ -26,6 +26,9 @@ bash scripts/start_perception.sh
 .venv/bin/reins summarize sessions/*
 ```
 
+To drive AlpaSim scenes (real drives, reconstructed) instead of CARLA routes, see [ALPASIM.md](ALPASIM.md)
+(`reins run --benchmark alpasim`).
+
 ## Configurations
 
 The paper's perception ladder. Every configuration has the code tool: the agent writes Python
