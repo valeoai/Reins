@@ -26,6 +26,9 @@ bash scripts/start_perception.sh
 .venv/bin/reins summarize sessions/*
 ```
 
+To run CARLA in a job on an HPC cluster while the agent stays on your machine, see [HPC.md](HPC.md)
+(`reins run --hpc-pool`, `reins batch --hpc-lanes`).
+
 ## Configurations
 
 The paper's perception ladder. Every configuration has the code tool: the agent writes Python
