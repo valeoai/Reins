@@ -11,6 +11,22 @@ from pathlib import Path
 from reins.adapters.base import Agent, Event
 from reins.mcp_server import REPO
 
+# Codex CLI 0.178 runs some models (GPT-6.2 Sol) in "code mode": the model writes JavaScript for an `exec` tool,
+# which calls the session's tools. That JavaScript has no imports, no fetch and no file access (checked 2026-12-21:
+# "unsupported import in exec", "fetch is not defined"), and every tool it calls is reported as its own item, which
+# the checks see like any other. So an `exec` item itself is allowed, and so is `wait` (code mode's wait for a
+# running exec to finish); what they call is checked.
+CODE_MODE_TOOLS = {"exec", "wait"}
+
+
+def codex_path(executable):
+    """The default PATH, plus the directories of the codex launcher and of node: the npm launcher starts with
+    `#!/usr/bin/env node`, and node is often outside the default PATH (/opt/node/bin in some images). The shell
+    is off, so the PATH only serves that launcher."""
+    node = shutil.which("node")
+    dirs = [os.path.dirname(p) for p in (executable, node) if p] + os.defpath.split(os.pathsep)
+    return os.pathsep.join(dict.fromkeys(d for d in dirs if d))
+
 
 class Codex(Agent):
     name = "codex"
@@ -28,7 +44,7 @@ class Codex(Agent):
         if source.is_file():
             shutil.copyfile(source, codex_home / "auth.json")
             (codex_home / "auth.json").chmod(0o600)
-        env = {"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": os.defpath,
+        env = {"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": codex_path(shutil.which(self.cli)),
                "TMPDIR": str(home), "LANG": "C.UTF-8"}
         if os.environ.get("OPENAI_API_KEY"):
             env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
@@ -51,6 +67,10 @@ unified_exec = false
 multi_agent_v2 = false
 apps = false
 skip_host_skill_discovery = true
+view_image = false
+image_generation = false
+sleep_tool = false
+goals = false
 
 [mcp_servers.carla]
 command = {json.dumps(sys.executable)}
@@ -80,6 +100,8 @@ PYTHONDONTWRITEBYTECODE = "1"
             return
         item = row.get("item", {})
         if item.get("type") in {"agent_message", "reasoning", "error"}:
+            return
+        if item.get("type") == "tool_call" and item.get("tool") in CODE_MODE_TOOLS:
             return
         if item.get("type") != "mcp_tool_call" or item.get("server") != "carla":
             yield Event(item.get("type", "unknown"))
