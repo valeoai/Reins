@@ -44,7 +44,7 @@ LIGHT_STATES = {"traffic_green": "green", "traffic_red_normal": "red", "traffic_
 MIN_LIGHT_CELLS = 2  # filter single-cell noise blips in the BEV traffic-light mask
 
 
-def _post(frame_dir: str, score_min: float) -> Dict:
+def _post(frame_dir: str, score_min: float, lidar: Optional[Dict] = None) -> Dict:
     addr = os.environ.get("CARLA_PROBE_PERCEPTION_ADDR", "")
     if not addr:
         raise RuntimeError("no perception service in this session")
@@ -52,7 +52,10 @@ def _post(frame_dir: str, score_min: float) -> Dict:
     if not os.path.exists(path):
         raise RuntimeError("this session has no TransFuser camera ring (no TFV6_rgb.jpg in the frame)")
     with open(path, "rb") as f:
-        body = json.dumps({"image_b64": base64.b64encode(f.read()).decode(), "score_min": score_min}).encode()
+        fields = {"image_b64": base64.b64encode(f.read()).decode(), "score_min": score_min}
+    if lidar is not None:                                  # map-first LiDAR sessions (the daemon's map_builder only)
+        fields["lidar"] = lidar
+    body = json.dumps(fields).encode()
     req = urllib.request.Request(f"http://{addr}/scene", data=body, headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -107,8 +110,8 @@ def _light_clusters(mask: np.ndarray, min_cells: int = MIN_LIGHT_CELLS) -> List[
     return clusters
 
 
-def read(frame_dir: str, score_min: float = 0.3) -> Dict:
-    out = _post(frame_dir, score_min)
+def read(frame_dir: str, score_min: float = 0.3, lidar: Optional[Dict] = None) -> Dict:
+    out = _post(frame_dir, score_min, lidar)
     objs = []
     for o in out.get("boxes") or []:
         if o["length_m"] < 0.2 or o["width_m"] < 0.2:          # degenerate placeholders

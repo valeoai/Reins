@@ -40,6 +40,7 @@ DOCS = {
     "driving_loop": REPO / "prompts/driving_loop.md",
     "driving_guide": REPO / "prompts/operator_guide.md",
     "protocol": REPO / "prompts/protocol.md",
+    "map_first": REPO / "prompts/map_first.md",      # map-first sessions only (--config map, map-lidar)
 }
 TOOLS = ("probe", "read", "write_script", "run_script")
 PREFLIGHT_TOOLS = ("probe", "read")
@@ -225,7 +226,9 @@ class DriverTools:
             finally:
                 client.close()
             self.remember(reply)
-            return content(json.dumps(reply, separators=(",", ":")))
+            # A map-first session's text map is laid out in lines: send it as text, not inside the JSON.
+            rows = reply.pop("map", None) if isinstance(reply.get("map"), list) else None
+            return content(json.dumps(reply, separators=(",", ":"))) + (content("\n".join(rows)) if rows else [])
         if name == "read":
             path = args["path"]
             if not isinstance(path, str):
@@ -236,13 +239,13 @@ class DriverTools:
             resolved = self.code_path(requested) if not requested.is_absolute() else requested.resolve()
             mime = IMAGE_TYPES.get(resolved.suffix.lower())
             if self.code in resolved.parents:
-                if resolved.suffix in {".py", ".md"}:
+                if resolved.suffix in {".py", ".md", ".txt", ".json"}:   # .txt/.json: a map-first session's refined maps
                     st = resolved.stat()
                     if not stat.S_ISREG(st.st_mode):
                         raise PermissionError("only regular files may be read")
                     return content(resolved.read_text())
                 if not mime:
-                    raise PermissionError("only scripts, Markdown, and images may be read from the code directory")
+                    raise PermissionError("only scripts, text, JSON, Markdown, and images may be read from the code directory")
             elif self.frames not in resolved.parents or resolved not in self.artifacts:
                 raise PermissionError("only driver documents and returned artifacts may be read")
             st = resolved.stat()

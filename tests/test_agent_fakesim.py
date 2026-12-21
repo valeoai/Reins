@@ -311,6 +311,10 @@ def make_session(tmp_path, monkeypatch):
         agent.set_scenario(scenario)  # the patched evaluator does this before the first tick
 
         state = {"error": None}
+        # LiDAR and radar the rig declares (TFV6_LIDAR=1): a few fixed returns each tick, in each sensor's own frame
+        lidars = [x["id"] for x in agent.sensors() if x["type"] == "sensor.lidar.ray_cast"]
+        radars = [x["id"] for x in agent.sensors() if x["type"] == "sensor.other.radar"]
+        trail = []                                   # the true (x, y, yaw_deg) at each step, as the agent got it
 
         def sim():
             t = 0.0
@@ -326,8 +330,13 @@ def make_session(tmp_path, monkeypatch):
                     compass = math.radians(hero.tf.rotation.yaw + 90.0) % (2 * math.pi)
                     inputs = {"SPEED": (0, {"speed": hero.speed}), "GPS": (0, [lat, lon, 0.0]),
                               "IMU": (0, [0.0, 0.0, 9.81, 0.0, 0.0, 0.0, compass])}
-                    for cam in cfg["cameras"]:
+                    for cam in agent._cameras:               # the rig in use (TFV6_CAMERAS=1 changes it)
                         inputs[cam["id"]] = (0, np.zeros((32, 64, 4), dtype=np.uint8))
+                    for k, name in enumerate(lidars):        # x, y, z, intensity
+                        inputs[name] = (0, np.array([[10.0, 0.5 * k, -2.0, 0.3], [4.0, 6.0, -1.0, 0.5], [-8.0, -3.0, 0.5, 0.9]], np.float32))
+                    for name in radars:                      # depth, altitude, azimuth, velocity (the leaderboard's flip)
+                        inputs[name] = (0, np.array([[20.0, 0.0, 0.1, -1.0], [35.0, 0.01, -0.2, 0.0]], np.float32))
+                    trail.append((hero.tf.location.x, hero.tf.location.y, hero.tf.rotation.yaw))
                     ctl = agent.run_step(inputs, t)
                     dt = 0.05
                     hero.speed = max(0.0, hero.speed + (4.0 * ctl.throttle - 8.0 * ctl.brake) * dt)
@@ -362,7 +371,7 @@ def make_session(tmp_path, monkeypatch):
 
         client.call = call
         sess = types.SimpleNamespace(c=client, hero=hero, world=world, out=session_dir, thread=thread, state=state,
-                                     scenario=scenario, agent=agent)
+                                     scenario=scenario, agent=agent, trail=trail)
         sessions.append(sess)
         return sess
 
@@ -537,6 +546,9 @@ def test_sensors_session(make_session):
     assert st["access"] == "sensors"
     assert not {"speed_limit_mps", "collision_contacts", "score"} & set(st)
     assert s.world.spawned == 0  # no collision sensor
+    # The default rig: cameras, IMU, GNSS, speedometer. No LiDAR or radar unless TFV6_LIDAR=1 (LIDAR=1).
+    assert [x["type"] for x in s.agent.sensors()] == ["sensor.camera.rgb"] * 4 + [
+        "sensor.other.imu", "sensor.other.gnss", "sensor.speedometer"]
 
     obs = c.call("percept")["observe"]
     state = c.call("get_state")["state"]
@@ -1000,6 +1012,477 @@ def test_scenarios_lookahead_around_turn_and_filter_none(make_session, tmp_path)
         _finish(s)
 
 
+def test_map_first_session(make_session, tmp_path, monkeypatch):
+    """The daemon drafts the map; no moving command runs without the driver's refined map of this look."""
+    from test_text_map import FakeService, box
+    service = FakeService([box("vehicle", 20.0, 0.0)])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["sam3"]})
+    c, code = s.c, tmp_path / "code"
+    plan = dict(waypoints=[[3, 0], [6, 0], [9, 0]], target_speed=4, ticks=5)
+
+    r = c.call("apply_plan", **plan)
+    assert r["ok"] is False and "map=" in r["error"] and r["status"]["step"] == 0
+    assert c.call("hold")["ok"]                                       # braking without advancing needs no map
+    (code / "blind.txt").write_text("MAP step=0\nCHECKED: nothing\n")
+    assert "not looked at step 0" in c.call("apply_plan", map="blind.txt", **plan)["error"]   # no look, no map
+    p = c.call("percept")
+    assert isinstance(p["map"], list) and p["map"][0].startswith("MAP step=0 DRAFT")
+    assert service.addr not in json.dumps(p) and "map.json" not in p["files"]
+    n = len(service.calls)
+    assert c.call("percept")["map"] == p["map"] and len(service.calls) == n   # one draft per tick
+    leaked = [k for k in _keys(p) if any(k.startswith(w) for w in _PRIVILEGED_WORDS)]
+    assert not leaked, leaked
+
+    draft = "\n".join(p["map"])
+    (code / "m.txt").write_text(draft)
+    assert "CHECKED" in c.call("apply_plan", map="m.txt", **plan)["error"]     # the draft itself will not do
+    (code / "m.txt").write_text("CHECKED: CAM_FRONT\n" + draft)
+    assert "MAP step" in c.call("apply_plan", map="m.txt", **plan)["error"]
+    (tmp_path / "outside.txt").write_text(draft + "\nCHECKED: CAM_FRONT")
+    (code / "link.txt").symlink_to(tmp_path / "outside.txt")
+    for outside in (str(tmp_path / "outside.txt"), "../outside.txt", "link.txt"):
+        assert "not in your code dir" in c.call("apply_plan", map=outside, **plan)["error"]
+    assert "no such file" in c.call("apply_plan", map="nope.txt", **plan)["error"]
+
+    (code / "m.txt").write_text(draft + "\nCHECKED: CAM_FRONT, nothing on the road\n")
+    assert (tmp_path / "frames" / "frame_00000" / "CAM_FRONT_full.jpg").is_file()   # whatever code.full_res_frames says
+    assert "full_jpg" in (tmp_path / "frames" / "cameras.json").read_text()
+    bad = c.call("apply_plan", map="m.txt", waypoints=[[3, 0]], ticks=5)
+    assert bad["ok"] is False and not list((tmp_path / "maps").glob("step_*"))      # archived only when it ran
+    r = c.call("apply_plan", map=str(code / "m.txt"), percept=True, **plan)
+    assert r["ok"] and r["map"][0].startswith("MAP step=5 DRAFT")     # the next draft comes with the result
+    c.call("percept")
+    stale = c.call("tick", n=2, map="m.txt")
+    assert stale["ok"] is False and "of step 0 and the car is now at step 5" in stale["error"]
+    assert (tmp_path / "maps" / "step_00000.txt").read_text().startswith("MAP step=0")
+    assert "map=<path>" in c.call("help")["commands"]
+    service.fail = {"/segment"}                                       # a dead model never blocks the look
+    (code / "m.txt").write_text(draft.replace("step=0", "step=5") + "\nCHECKED: CAM_FRONT\n")
+    r = c.call("tick", n=1, map="m.txt", percept=True)
+    assert r["ok"] and any(row.startswith("!! SAM 3") for row in r["map"])
+    _finish(s)                                                        # shutdown needs no map
+    service.srv.shutdown()
+
+
+def _lead_past_pose(now, then):
+    """LEAD's BaseAgent.ego_past_positions / ego_past_yaws for one past tick, from true CARLA poses (x, y, yaw_deg)."""
+    yaw_now, yaw_then = math.radians(now[2]), math.radians(then[2])
+    rot = np.array([[math.cos(-yaw_now), -math.sin(-yaw_now)], [math.sin(-yaw_now), math.cos(-yaw_now)]])
+    dx, dy = (np.array(then[:2]) - np.array(now[:2])) @ rot.T
+    return dx, dy, (yaw_then - yaw_now + math.pi) % (2 * math.pi) - math.pi
+
+
+@pytest.mark.parametrize("refine", [False, True])
+def test_map_first_lidar_session(make_session, tmp_path, monkeypatch, refine):
+    """LIDAR=1: LEAD's LiDARs and radars on the rig, their last ticks in every TransFuser call -- looks and bursts --
+    with the car's motion between them as LEAD's own agent computes it, and nothing of them for the driver.
+    MAP_LIDAR=1 on top (refine): every result, looks and bursts, is checked against the cloud of its tick."""
+    from test_text_map import FakeService, box
+    from reins import tfv6_server
+    service = FakeService([box("vehicle", 20.0, 0.0)])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    monkeypatch.setenv("TFV6_LIDAR", "1")
+    code = tmp_path / "code"
+    monkeypatch.setenv("PROBE_MAP_DIR", str(code))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    # the fake sim's LiDARs give 3 returns each: a real tick has thousands, so the check would refuse them as a fault
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"], "gate": False,
+                                          "lidar_refine": refine, "lidar_min_points": 1})
+    c = s.c
+    specs = s.agent.sensors()
+    lidars = [x for x in specs if x["type"] == "sensor.lidar.ray_cast"]
+    radars = [x for x in specs if x["type"] == "sensor.other.radar"]
+    assert [(x["id"], x["x"], x["y"], x["z"], x["roll"], x["pitch"], x["yaw"]) for x in lidars] == [
+        ("lidar1", 0.0, 0.0, 2.5, 0.0, 0.0, -90.0), ("lidar2", 0.0, 0.0, 2.5, 0.0, 0.0, -270.0)]
+    assert [(x["id"], x["x"], x["z"], x["yaw"], x["horizontal_fov"], x["vertical_fov"]) for x in radars] == [
+        ("radar1", 2.6, 0.6, -45.0, 90, 0.1), ("radar2", 2.6, 0.6, 45.0, 90, 0.1),
+        ("radar3", -2.6, 0.6, 135.0, 90, 0.1), ("radar4", -2.6, 0.6, 225.0, 90, 0.1)]
+    assert all(math.sqrt(x["x"] ** 2 + x["y"] ** 2 + x["z"] ** 2) <= 3.0 for x in lidars + radars)   # the leaderboard's limit
+    assert sum(x["type"] == "sensor.camera.rgb" for x in specs) == 8
+
+    p = c.call("percept")
+    first = service.bodies[-1]["lidar"]
+    assert [(t["i"], t["step"], t["dx"], t["dy"], t["dyaw"]) for t in first["ticks"]] == [(0, 0, 0.0, 0.0, 0.0)]
+    pts = tfv6_server.decode_f32(first["ticks"][0]["lidar"]["lidar1"])        # the float32 run_step got, x y z
+    assert np.array_equal(pts, np.array([[10.0, 0.0, -2.0], [4.0, 6.0, -1.0], [-8.0, -3.0, 0.5]], np.float32))
+    assert tfv6_server.decode_f32(first["ticks"][0]["radar"]["radar4"]).shape == (2, 4)
+    n = len(service.bodies)
+    r = c.call("apply_plan", waypoints=[[3, 0], [6, 1], [9, 3], [12, 6]], target_speed=5, ticks=30, percept=True)
+    assert r["ok"] and r["status"]["step"] == 30
+    calls = [b for path, b in zip(service.calls[n:], service.bodies[n:]) if path == "/scene"]
+    assert len(calls) >= 3                                       # bursts at 10 and 20, the look at 30
+    for b in calls:                                              # every call: the last ticks, newest first, none skipped
+        ticks = b["lidar"]["ticks"]
+        now = ticks[0]["step"]
+        assert [t["step"] for t in ticks] == list(range(now, now - 10, -1)) and [t["i"] for t in ticks] == list(range(10))
+        assert all("lidar" in t for t in ticks)                  # the older 5 too: their radar is filtered with it
+        assert tfv6_server.payload_ticks(b["lidar"]) and b["lidar"]["key"] == first["key"]
+    ticks = calls[-1]["lidar"]["ticks"]
+    assert ticks[0]["step"] == 30
+    for t in ticks:                                              # the motion as LEAD's agent has it, from the true poses
+        dx, dy, dyaw = _lead_past_pose(s.trail[30], s.trail[t["step"]])
+        assert (t["dx"], t["dy"]) == (pytest.approx(dx, abs=0.25), pytest.approx(dy, abs=0.25)), t["i"]
+        assert t["dyaw"] == pytest.approx(dyaw, abs=1e-6)
+    assert ticks[9]["dx"] < -1.0 and ticks[9]["dyaw"] > 0.02     # it drove forward, turning left: + in LEAD's sense
+
+    # Nothing of it for the driver: not in a reply, not in the rig it is told about, not in frames/ or its code dir.
+    for reply in (p, r, c.call("get_state"), c.call("status")):
+        text = json.dumps(reply).replace(str(tmp_path), "<session>").lower()      # this test's own name has the word in it
+        for word in ("lidar", "radar"):
+            assert word not in text, text[max(0, text.find(word) - 300):text.find(word) + 50]
+    assert [cam["id"] for cam in c.call("get_state")["state"]["ego_body"]["cameras"]] == [
+        "CAM_FRONT", "CAM_BACK"] + [f"TFV6_{i}" for i in range(1, 7)]
+    for root in (tmp_path / "frames", code):
+        for f in root.rglob("*"):
+            assert "lidar" not in f.name.lower() and "radar" not in f.name.lower(), f
+            if f.suffix in (".json", ".txt"):
+                text = f.read_text().replace(str(tmp_path), "<session>").lower()
+                assert "lidar" not in text and "radar" not in text, f
+    log = tmp_path / "maps" / "lidar.jsonl"
+    if refine:
+        # the box at 20 m has no returns, and neither has the road around it: the beams did not get there, so it stays
+        rows = [json.loads(x) for x in log.read_text().splitlines()]
+        assert [(x["step"], x["look"]) for x in rows if x["step"] in (0, 10, 20, 30)] == [(0, True), (10, False), (20, False), (30, True)]
+        assert all(x["ok"] and x["unsure"] and x["unsure"][0][0] == "vehicle" for x in rows), rows
+        assert {x["unsure"][0][3] for x in rows} == {"not reached"} and not any(x["dropped"] for x in rows)
+        assert p["map"][0].startswith("MAP step=0 DRAFT") and not [ln for ln in p["map"] + r["map"] if ln.startswith("!!")]
+    else:
+        assert not log.exists()
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_map_first_without_the_gate_still_keeps_the_maps(make_session, tmp_path, monkeypatch):
+    from test_text_map import FakeService
+    service = FakeService([])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["sam3"], "gate": False})
+    draft = "\n".join(s.c.call("percept")["map"])
+    (tmp_path / "code" / "m.txt").write_text(draft + "\nCHECKED: CAM_FRONT\n")
+    assert s.c.call("tick", n=1, map="m.txt")["ok"] and s.c.call("tick", n=1)["ok"]
+    assert [p.name for p in (tmp_path / "maps").glob("step_*")] == ["step_00000.txt"]
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_stop_zone_is_remembered_locked_and_stopped_at(make_session, tmp_path, monkeypatch):
+    """A stop sign from first sight to a counted stop: the zone keeps its place on the road, the driver cannot
+    move it, stop_at brakes to it whatever the burst length, and the map says when the stop is made."""
+    from test_text_map import FakeService, box
+    service = FakeService([])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    code = tmp_path / "code"
+    monkeypatch.setenv("PROBE_MAP_DIR", str(code))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", gnss_noise=0.5, text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"],
+                                                          "track_every_ticks": 0})     # the fake boxes do not move during a burst
+    c, hero, ZONE = s.c, s.hero, 25.0                                 # the zone's centre, on the car's line
+    plan = dict(waypoints=[[4, 0], [8, 0]], target_speed=5)           # far too short a plan: stop_at lengthens it
+
+    def look(seen=True, **kw):
+        service.boxes = [box("stop_sign", ZONE - hero.tf.location.y, 0.0, 3.0, 3.0)] if seen else []
+        return c.call("percept", **kw)["map"]
+
+    def refine(rows, change=lambda t: t):
+        (code / "m.txt").write_text(change("\n".join(rows)) + "\nCHECKED: CAM_FRONT\n")
+        return "m.txt"
+
+    def zone(rows):
+        return next((r for r in rows if r.startswith("  Z1 ")), None)
+
+    rows = look()
+    assert "centre at fwd 25.0, left +0.0; seen in 1 look; NOT DONE" in zone(rows) and not any(r.startswith("  S") for r in rows)
+    r = c.call("apply_plan", map=refine(rows, lambda t: t.replace("fwd 25.0", "fwd 31.0")), stop_at="Z1", ticks=20, **plan)
+    assert r["ok"] is False and "STOP ZONES part was changed" in r["error"] and r["status"]["step"] == 0
+    assert "stop zone Z7" in c.call("apply_plan", map=refine(rows), stop_at="Z7", ticks=20, **plan)["error"]
+    assert "target_speed" in c.call("apply_plan", map="m.txt", stop_at="Z1", ticks=20, waypoints=[[4, 0], [8, 0]])["error"]
+    assert "not on your plan" in c.call("apply_plan", map="m.txt", stop_at="Z1", ticks=20, target_speed=5, waypoints=[[3, 3], [4, 9]])["error"]
+    assert "metres" in c.call("apply_plan", map="m.txt", stop_at="there", ticks=20, **plan)["error"]
+
+    r = c.call("apply_plan", map="m.txt", stop_at="Z1", ticks=40, **plan)     # a burst that ends on the way
+    assert r["result"]["reason"] == "ticks" and r["status"]["plan_done"] is False
+    assert 5.0 < r["status"]["stop_at"]["to_go_m"] < 23.5 and r["status"]["speed_mps"] > 3.0
+    rows = look(seen=False)                                           # not detected on this look: still known
+    assert "not in this one" in zone(rows)
+    assert float(zone(rows).split("fwd ")[1].split(",")[0]) == pytest.approx(ZONE - hero.tf.location.y, abs=0.3)
+    r = c.call("apply_plan", map=refine(rows), stop_at="z1", ticks=400, **plan)
+    assert r["result"]["reason"] == "stopped_at" and r["result"]["ticks_advanced"] < 250   # ended by itself
+    assert hero.speed == 0.0 and ZONE - hero.tf.location.y == pytest.approx(1.5, abs=0.6)
+    assert abs(hero.tf.location.x) < 0.6 and abs(hero.tf.rotation.yaw - 90.0) < 8.0        # and in its lane
+    rows = look(seen=False)
+    assert "DONE: you stood still 1." in zone(rows) and "NOT DONE" not in zone(rows)
+    assert c.call("tick", n=10, map=refine(rows))["result"]["ticks_advanced"] == 10        # waiting on is a plain tick
+
+    rows = look(seen=False)                                           # metres: the front bumper at that distance
+    y0 = hero.tf.location.y
+    r = c.call("apply_plan", map=refine(rows), stop_at=12.0, ticks=400, **plan)
+    assert r["result"]["reason"] == "stopped_at" and r["status"]["stop_at"]["point"] == "12 m"
+    assert hero.tf.location.y - y0 + 2.44 == pytest.approx(12.0, abs=0.6)
+    assert zone(look(seen=False)) is None                             # left behind
+    closed = [json.loads(x) for x in (tmp_path / "maps" / "stop_zones.jsonl").read_text().splitlines()]
+    assert [(z["id"], z["done"]) for z in closed] == [("Z1", True)]
+    rows = look(seen=False)                                           # too late to stop there: say so
+    refine(rows)
+    c.call("apply_plan", map="m.txt", ticks=40, waypoints=[[5, 0], [30, 0]], target_speed=6)
+    r = c.call("apply_plan", map=refine(look(seen=False)), stop_at=3.0, ticks=100, **plan)
+    assert any("too late" in n for n in r["result"]["notices"]) and r["result"]["reason"] == "stopped_at"
+    assert "stop_at" not in c.call("hold")["status"]
+
+    turn = [[3 + 7 * math.sin(a), 7 - 7 * math.cos(a)] for a in np.linspace(0.0, math.radians(110), 10)]   # past 90 degrees
+    r = c.call("apply_plan", map=refine(look(seen=False)), stop_at=14.0, ticks=400, waypoints=[[1.5, 0]] + turn, target_speed=3.5)
+    assert r["result"]["reason"] == "stopped_at" and r["result"]["ticks_advanced"] > 40 and r["status"]["stop_at"]["to_go_m"] < 1.0
+    c.call("apply_plan", map=refine(look(seen=False)), stop_at=8.0, ticks=5, **plan)
+    r = c.call("run_until_event", event="plan_done", max_ticks=900, map=refine(look(seen=False)))
+    assert r["result"]["reason"] == "stopped_at"                      # a plan with a stop ends at the stop
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_tracking_asks_during_a_burst_and_keeps_ids(make_session, tmp_path, monkeypatch):
+    """TransFuser is also asked every track_every_ticks of a command; ids last, speeds come from movement, and a
+    failed call in between costs nothing but that sample."""
+    from test_text_map import FakeService, box
+    service = FakeService([box("vehicle", 20.0, 0.0, speed=7.0), box("vehicle", 12.0, 3.5, yaw=180.0, speed=5.0)])     # it says they drive
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"], "gate": False})
+    c = s.c
+    rows = c.call("percept")["map"]
+    ids = {r.split()[0] for r in rows if " vehicle;" in r}
+    assert len(ids) == 2 and all("a guess from one image" in r for r in rows if " vehicle;" in r)
+    n = len(service.calls)
+    rows = c.call("hold", ticks=40, percept=True)["map"]
+    assert len(service.calls) - n == 4                                 # at ticks 10, 20 and 30, and the look at 40
+    assert {r.split()[0] for r in rows if " vehicle;" in r} == ids
+    assert all("standing still for 2 s" in r for r in rows if " vehicle;" in r), rows
+    service.fail = {"/scene"}                                          # the call at tick 50 is made and fails
+    c.call("hold", ticks=15)
+    while len(service.calls) - n < 5:
+        pass
+    service.fail = set()
+    rows = c.call("percept")["map"]
+    assert {r.split()[0] for r in rows if " vehicle;" in r} == ids and not any(r.startswith("!!") for r in rows)
+    log = [json.loads(x) for x in (tmp_path / "maps" / "tracks.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in log] == [0, 10, 20, 30, 40, 50, 55] and [r["ok"] for r in log] == [True] * 5 + [False, True]
+    assert not list((tmp_path / "frames").glob("**/_burst"))             # nothing of it in the driver's frames
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_crossing_names_a_start_and_the_timed_start_is_watched(make_session, tmp_path, monkeypatch):
+    """Oncoming cars 27 m apart at 11 m/s in the next lane: `crossing` finds a start, start_in drives it without contact, and
+    a car that is suddenly faster makes the car brake before it is in the lane."""
+    from reins import map_builder
+    from test_text_map import FakeService, box
+    service = FakeService([])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    real = map_builder.MapBuilder.burst
+    monkeypatch.setattr(map_builder.MapBuilder, "burst", lambda self, *a: (real(self, *a), self.collect()))      # the fake world moves on meanwhile
+    cfg = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())
+    pid = {**cfg["pid"], "launch_throttle": 1.0, "speed_scale": 0.5, "speed_offset": 1.2, "lookahead_min": 2.2, "cruise_brake_ratio": 1.25,
+           "cruise_brake": 0.4, "avoid_speed_band": [5.0, 6.7]}
+    s = make_session("sensors", pid=pid, text_map={**cfg["text_map"], "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"], "gate": False})
+    c, hero, V = s.c, s.hero, {"v": 11.0, "t0": 0.0, "x0": 60.0}
+    agent_t = lambda: c_agent._sim_time
+    import gc
+    from reins.agent import ProbeAgent
+    c_agent = next(o for o in gc.get_objects() if isinstance(o, ProbeAgent))
+
+    def cars():                                                       # world: the ego starts at (0, 0) heading +y, its left is +x
+        y = [V["x0"] + 27.0 * i - V["v"] * (agent_t() - V["t0"]) for i in range(-6, 60)]
+        h = math.radians(hero.tf.rotation.yaw - 90.0)
+        out = []
+        for q in y:
+            dx, dy = 3.5 - hero.tf.location.x, q - hero.tf.location.y
+            f, l = dy * math.cos(h) - dx * math.sin(h), dx * math.cos(h) + dy * math.sin(h)
+            if -25.0 < f < 60.0:
+                out.append(box("vehicle", f, l, yaw=180.0 + math.degrees(h), speed=8.0))       # the single image reads 3 m/s low
+        return out
+
+    service.boxes = cars
+    turn = [[x, 0.0] for x in (1.5, 3.0)] + [[3 + 6.5 * math.sin(a), 6.5 - 6.5 * math.cos(a)] for a in np.linspace(0.1, math.pi / 2, 8)] + [[9.5, 8], [9.5, 10], [9.5, 12], [9.5, 14]]
+    ask = dict(waypoints=turn, target_speed=9.0)
+    assert "percept first" in c.call("crossing", **ask)["error"]
+    c.call("hold", ticks=160, percept=True)                          # the traffic gets measured
+    got = None
+    for _ in range(12):
+        text = "\n".join(c.call("crossing", **ask)["crossing"])
+        rows = [json.loads(x) for x in (tmp_path / "maps" / "crossings.jsonl").read_text().splitlines()]
+        got = rows[-1]["asked"]["best"]
+        if got:
+            break
+        c.call("hold", ticks=7, percept=True)
+    assert got and f"start_in={got['wait']}" in text, text
+    assert c.call("status")["status"]["speed_mps"] == 0.0
+
+    r = c.call("apply_plan", start_in=got["wait"], ticks=10, **ask)
+    assert r["ok"] and r["result"]["ticks_advanced"] == got["wait"] + 10 and r["status"]["start_in"] == {"ticks_to_start": 0, "aborted": False}
+    r = c.call("tick", n=45)
+    assert r["result"]["reason"] in ("ticks", "aborted", "plan_end") and hero.tf.location.y > 1.0 and hero.tf.location.x >= 0.0      # (the fake car is slower than a real one)
+
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_a_timed_start_is_aborted_when_the_way_closes(make_session, tmp_path, monkeypatch):
+    from reins import map_builder
+    from test_text_map import FakeService, box
+    service = FakeService([])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    real = map_builder.MapBuilder.burst
+    monkeypatch.setattr(map_builder.MapBuilder, "burst", lambda self, *a: (real(self, *a), self.collect()))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"], "gate": False})
+    c, hero = s.c, s.hero
+    ahead = [[float(x), 0.0] for x in range(2, 31, 2)]
+    c.call("hold", ticks=30, percept=True)
+    assert "start_in=0" in "\n".join(c.call("crossing", waypoints=ahead, target_speed=5)["crossing"])       # nobody there
+    service.boxes = lambda: [box("vehicle", 9.0 - hero.tf.location.y, 0.0, 4.6, 2.0, yaw=90.0)]             # now somebody stands across the road
+    r = c.call("apply_plan", waypoints=ahead, target_speed=5, start_in=20, ticks=60)
+    assert r["result"]["reason"] == "aborted" and r["result"]["aborted"]["when"] == "while waiting" and hero.tf.location.y < 0.5
+    assert r["result"]["ticks_advanced"] < 20
+    c.call("percept")
+    r = c.call("apply_plan", waypoints=ahead, target_speed=5, start_in=0, ticks=12, abort_below=0)           # the driver may switch it off
+    assert r["result"]["reason"] == "ticks" and r["status"]["speed_mps"] > 0.5
+    # the path is driven to its end long before the ticks are over: the burst ends there, with the car still rolling
+    r = c.call("tick", n=400)
+    assert r["result"]["reason"] == "plan_end" and r["result"]["ticks_advanced"] < 390 and r["status"]["speed_mps"] > 2.0 and "next plan" in r["result"]["what_now"]
+    c.call("percept")
+    assert "only from standstill" in c.call("crossing", waypoints=ahead, target_speed=5)["error"]
+    assert "only from standstill" in c.call("apply_plan", waypoints=ahead, target_speed=5, start_in=5, ticks=5)["error"]
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_the_guard_of_a_timed_start_uses_the_map_and_needs_eyes(make_session, tmp_path, monkeypatch):
+    """What the driver corrected counts in the guard too; without answers from TransFuser nobody sets off; a map without the
+    .json of save() is refused; a red light on the map comes first in the answer."""
+    from reins import map_builder
+    from reins.map_lib import textmap
+    from test_text_map import FakeService, box
+    service = FakeService([box("vehicle", 12.0, -1.6, 4.6, 2.0)])                        # a parked car, its box too far into the way
+    code = tmp_path / "code"
+    for k, v in (("CARLA_PROBE_PERCEPTION_ADDR", ""), ("TFV6_CAMERAS", "1"), ("PROBE_MAP_DIR", str(code)), ("CARLA_PROBE_CODE_DIR", str(code))):
+        monkeypatch.setenv(k, v)
+    code.mkdir(exist_ok=True)
+    real = map_builder.MapBuilder.burst
+    monkeypatch.setattr(map_builder.MapBuilder, "burst", lambda self, *a: (real(self, *a), self.collect()))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"]})
+    c, hero = s.c, s.hero
+    service.boxes = lambda: [box("vehicle", 12.0 - hero.tf.location.y, -1.6, 4.6, 2.0)]
+    ask = dict(waypoints=[[float(x), 0.0] for x in range(2, 23, 2)], target_speed=5)
+
+    def refined(edit=lambda m: None):
+        r = c.call("percept")
+        m = textmap.load(r["frames_dir"])
+        edit(m)
+        m.save(checked="CAM_FRONT")
+        return str(code / f"map_{r['status']['step']:05d}.txt")
+
+    r = c.call("percept")
+    m = textmap.load(r["frames_dir"]); m.save(checked="CAM_FRONT")
+    c.call("hold", ticks=40, percept=True, map=str(code / f"map_{r['status']['step']:05d}.txt"))
+    assert "NO START" in "\n".join(c.call("crossing", map=refined(), **ask)["crossing"])
+    right = refined(lambda m: m.move(m.objects[0]["id"], 12.0, -2.7, note="it stands at the kerb"))
+    assert "start_in=0" in "\n".join(c.call("crossing", map=right, **ask)["crossing"])
+    r = c.call("apply_plan", map=right, start_in=8, ticks=6, **ask)
+    assert r["result"]["reason"] == "ticks" and r["result"]["ticks_advanced"] == 14, r       # not aborted because of the box as TransFuser draws it
+    c.call("hold", ticks=30, map=refined())
+
+    red = refined(lambda m: m.light("red", 9.0, 2.0))
+    assert "FIRST: your map shows a RED light" in "\n".join(c.call("crossing", map=red, **ask)["crossing"])
+    by_hand = code / "mine.txt"
+    by_hand.write_text(Path(red).read_text())
+    assert "save() of lib/textmap.py writes" in c.call("crossing", map=str(by_hand), **ask)["error"]
+
+    right = refined(lambda m: m.move(m.objects[0]["id"], m.objects[0]["fwd"], -2.7))
+    service.fail = {"/scene"}                                                               # from now on no answers
+    r = c.call("apply_plan", map=right, start_in=60, ticks=20, **ask)
+    assert r["result"]["reason"] == "aborted" and "no answer from TransFuser" in r["result"]["aborted"]["because_of"]
+    assert r["result"]["ticks_advanced"] < 40
+    c.call("percept")
+    assert "TransFuser did not answer" in c.call("crossing", **ask)["error"]
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_a_light_set_beside_a_stop_zone_is_accepted(make_session, tmp_path, monkeypatch):
+    from reins.map_lib import textmap
+    from test_text_map import FakeService, box
+    service = FakeService([box("stop_sign", 12.0, 0.0, 3.0, 3.0)])
+    code = tmp_path / "code"
+    for k, v in (("CARLA_PROBE_PERCEPTION_ADDR", ""), ("TFV6_CAMERAS", "1"), ("PROBE_MAP_DIR", str(code)), ("CARLA_PROBE_CODE_DIR", str(code))):
+        monkeypatch.setenv(k, v)
+    code.mkdir(exist_ok=True)
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"]})
+    r = s.c.call("percept")
+    m = textmap.load(r["frames_dir"])
+    m.light("red", 14.0, -3.0)
+    text = m.save(checked="CAM_FRONT")
+    assert "the map also shows a light at Z1" in text
+    r = s.c.call("hold", ticks=2, map=str(code / f"map_{r['status']['step']:05d}.txt"))
+    assert r["ok"], r
+    ask = dict(waypoints=[[float(x), 0.0] for x in range(2, 23, 2)], target_speed=5)
+    s.c.call("percept")
+    assert "FIRST: Z1 is NOT DONE" in "\n".join(s.c.call("crossing", **ask)["crossing"])
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_a_passed_stop_zone_cannot_hold_the_car(make_session, tmp_path, monkeypatch):
+    from test_text_map import FakeService, box
+    service = FakeService([box("stop_sign", 9.0, 0.0, 3.0, 3.0)])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"], "gate": False})
+    c = s.c
+    c.call("percept")
+    service.boxes = []
+    while s.hero.tf.location.y < 11.5:
+        c.call("apply_plan", waypoints=[[4, 0], [8, 0], [12, 0], [16, 0]], target_speed=3, ticks=3)
+    c.call("hold", ticks=20)
+    row = next(r for r in c.call("percept")["map"] if r.startswith("  Z1 "))
+    assert "PASSED: it is behind you" in row and "stop_at" not in row
+    r = c.call("apply_plan", waypoints=[[4, 0], [8, 0]], target_speed=3, ticks=3, stop_at="Z1")
+    assert r["ok"] is False and "behind you" in r["error"]
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_stop_at_belongs_to_sessions_with_stop_zones(make_session):
+    s = make_session("sensors")
+    r = s.c.call("apply_plan", waypoints=[[3, 0], [6, 0]], target_speed=4, ticks=5, stop_at=5)
+    assert r["ok"] is False and "not available" in r["error"] and not any("stop_at" in k for k in s.c.call("help")["commands"])
+    _finish(s)
+
+
+def test_map_first_is_off_by_default_and_sensors_only(make_session):
+    s = make_session("sensors")
+    assert "map" not in s.c.call("percept") and "map=<path>" not in s.c.call("help")["commands"]
+    assert s.c.call("tick", n=1)["ok"]
+    _finish(s)
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    with pytest.raises(AssertionError, match="sensors"):
+        make_session("privileged", text_map={**tm, "enabled": True, "perception_addr": "127.0.0.1:1", "sources": ["sam3"]})
+
+
 def test_notices_for_speed_band_and_negative_throttle(make_session, tmp_path):
     s = make_session("privileged", pid={**yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["pid"], "avoid_speed_band": [5.0, 6.7]})
     c = s.c
@@ -1184,3 +1667,44 @@ def test_percept_accepts_empty_waypoints_and_log_failure_clears_advance(make_ses
         assert r_next["ok"] is True and "status" in r_next and "result" not in r_next
     finally:
         _finish(s)
+
+
+def test_a_stop_that_is_nearly_made_is_made(make_session, tmp_path, monkeypatch):
+    """Both Opus drives of 2026-12-10: the ticks of `stop_at` ran out a metre before the point, the car rolled, and `crossing`
+    wants a standstill."""
+    from test_text_map import FakeService
+    service = FakeService([])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"], "gate": False})
+    c, ahead = s.c, [[float(x), 0.0] for x in range(2, 31, 2)]
+    c.call("percept")
+    for n in range(20, 200, 4):                                      # the number of ticks that ends the burst just before the point
+        r = c.call("apply_plan", waypoints=ahead, stop_at=8.0, target_speed=3, ticks=n)
+        assert r["ok"], r
+        if r["result"]["reason"] == "stopped_at" or r["status"]["stop_at"]["to_go_m"] < 3.0:
+            break
+    assert r["result"]["reason"] == "stopped_at" and r["status"]["speed_mps"] < 0.1, r
+    assert r["result"]["ticks_advanced"] <= n + 41
+    c.call("apply_plan", waypoints=ahead, target_speed=4, ticks=40)
+    r = c.call("apply_plan", waypoints=ahead, stop_at=20.0, target_speed=4, ticks=10)                        # far from the point: as asked
+    assert r["result"]["reason"] == "ticks" and r["result"]["ticks_advanced"] == 10
+    _finish(s)
+    service.srv.shutdown()
+
+
+def test_a_path_that_ends_beside_the_route_is_called_that(make_session):
+    s = make_session("sensors")
+    import gc
+    from reins.agent import ProbeAgent
+    a = next(o for o in gc.get_objects() if isinstance(o, ProbeAgent) and o._ego is not None)
+    s.c.call("percept")
+    ends = lambda left: a._where_it_ends(np.array([[4.0, 0.0], [12.0, left]]))
+    assert ends(0.0) is None and ends(0.8) is None
+    assert "to the LEFT of your route line" in ends(2.0)
+    assert "to the RIGHT of your route line" in ends(-2.0)
+    a._route = np.array([[0.0, 0.0], [0.0, 10.0], [20.0, 40.0], [60.0, 60.0]])           # the road bends behind the next point: no word
+    assert ends(2.0) is None and ends(-2.0) is None
+    _finish(s)

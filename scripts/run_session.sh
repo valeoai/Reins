@@ -28,6 +28,8 @@
 #        stock, which has no tick cap at all. Setting it on either makes scores non-standard.)
 #      SIM_RECORD (1): CARLA recorder log of the whole simulation into SESSION_DIR; 0 turns it off
 #      RECORD_CAMERA_EVERY (config value): log the record.camera_id frame every N ticks to camera_log/
+#      MAP_FIRST=1 + MAP_PERCEPTION_ADDR, MAP_SOURCES, MAP_FORMAT, MAP_GATE, MAP_TRACKS, MAP_STOP_ZONES, MAP_LIDAR:
+#        the map-first keys of config text_map (reins.run --config map and map-lidar set them; MAP_LIDAR=1 = lidar_refine: true)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -125,6 +127,21 @@ fi
 # INFO_EXTRAS=1: camera tracks get rules text, predict / plan_check on their own obstacles
 if [ "${INFO_EXTRAS:-0}" = 1 ]; then
     sed -i -E "/^info_extras:/,/^[a-z]/ s/^  enabled:.*/  enabled: true/" "$SESSION_DIR/config.yaml"
+fi
+# MAP_FIRST=1: map-first sessions (config text_map). The daemon calls the perception service at
+# MAP_PERCEPTION_ADDR itself and gives the driver a draft text map with every percept.
+if [ "${MAP_FIRST:-0}" = 1 ]; then
+    : "${MAP_PERCEPTION_ADDR:?MAP_FIRST=1 needs MAP_PERCEPTION_ADDR=host:port (a running perception service)}"
+    map_set() { sed -i -E "/^text_map:/,/^[a-z]/ s|^  $1:.*|  $1: $2|" "$SESSION_DIR/config.yaml"; }
+    map_set enabled true
+    map_set perception_addr "\"$MAP_PERCEPTION_ADDR\""
+    [ -z "${MAP_SOURCES:-}" ] || map_set sources "[${MAP_SOURCES}]"
+    [ -z "${MAP_FORMAT:-}" ] || map_set format "$MAP_FORMAT"
+    [ -z "${MAP_GATE:-}" ] || map_set gate "$([ "$MAP_GATE" = 1 ] && echo true || echo false)"
+    [ -z "${MAP_TRACKS:-}" ] || map_set track_every_ticks "$MAP_TRACKS"
+    [ -z "${MAP_STOP_ZONES:-}" ] || map_set stop_zones "$([ "$MAP_STOP_ZONES" = 1 ] && echo true || echo false)"
+    # MAP_LIDAR=1 (reins.run --config map-lidar; needs LIDAR=1, i.e. TFV6_LIDAR=1 for the agent): check the draft against the LiDAR
+    [ -z "${MAP_LIDAR:-}" ] || map_set lidar_refine "$([ "$MAP_LIDAR" = 1 ] && echo true || echo false)"
 fi
 # PID_LONG / PID_MAX_THROTTLE: the plan controller's longitudinal setting (tools/controller_model.json)
 if [ -n "${PID_LONG:-}" ]; then
