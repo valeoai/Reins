@@ -11,6 +11,22 @@ from pathlib import Path
 from reins.adapters.base import Agent, Event, copy_secret
 from reins.mcp_server import REPO, TOOLS
 
+# Codex CLI 0.178 runs some models (GPT-6.2 Sol) in "code mode": the model writes JavaScript for an `exec` tool,
+# which calls the session's tools. That JavaScript has no imports, no fetch and no file access (checked 2026-12-21:
+# "unsupported import in exec", "fetch is not defined"), and every tool it calls is reported as its own item, which
+# the checks see like any other. So an `exec` item itself is allowed, and so is `wait` (code mode's wait for a
+# running exec to finish); what they call is checked.
+CODE_MODE_TOOLS = {"exec", "wait"}
+
+
+def codex_path(executable):
+    """The default PATH, plus the directories of the codex launcher and of node: the npm launcher starts with
+    `#!/usr/bin/env node`, and node is often outside the default PATH (/opt/node/bin in some images). The shell
+    is off, so the PATH only serves that launcher."""
+    node = shutil.which("node")
+    dirs = [os.path.dirname(p) for p in (executable, node) if p] + os.defpath.split(os.pathsep)
+    return os.pathsep.join(dict.fromkeys(d for d in dirs if d))
+
 
 class Codex(Agent):
     name = "codex"
@@ -27,15 +43,7 @@ class Codex(Agent):
         source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
         if source.is_file():
             copy_secret(source, codex_home / "auth.json")
-        path_parts = []
-        for exe in (self.cli, "node"):
-            found = shutil.which(exe)
-            if found:
-                parent = str(Path(found).parent)
-                if parent not in path_parts:
-                    path_parts.append(parent)
-        path_parts.append(os.defpath)
-        env = {"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": os.pathsep.join(path_parts),
+        env = {"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": codex_path(shutil.which(self.cli)),
                "TMPDIR": str(home), "LANG": "C.UTF-8"}
         if os.environ.get("OPENAI_API_KEY"):
             env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
@@ -58,6 +66,10 @@ unified_exec = false
 multi_agent_v2 = false
 apps = false
 skip_host_skill_discovery = true
+view_image = false
+image_generation = false
+sleep_tool = false
+goals = false
 
 [mcp_servers.carla]
 command = {json.dumps(sys.executable)}
@@ -90,6 +102,8 @@ PYTHONDONTWRITEBYTECODE = "1"
             return
         item_type = item.get("type")
         if item_type in {"agent_message", "reasoning", "error"}:
+            return
+        if item_type == "tool_call" and item.get("tool") in CODE_MODE_TOOLS:
             return
         if item_type != "mcp_tool_call" or item.get("server") != "carla":
             label = item_type if isinstance(item_type, str) and item_type else "unknown"
