@@ -61,6 +61,11 @@ DENIED = [
     "import numpy as np; print(np.memmap(S + '/secret.npy', mode='r'))",
     "import cv2; print(cv2.imread(S + '/secret.jpg').shape)",
     "import cv2; print(cv2.VideoCapture(S + '/secret.jpg').isOpened())",
+    "import cv2; print(cv2.FileStorage(S + '/secret.json', 0).isOpened())",
+    "import cv2, numpy as np; cv2.imwrite(S + '/new.png', np.zeros((2, 2, 3), np.uint8))",
+    "import carla; print(carla.Client('127.0.0.1', 20000))",
+    "import cv2; print(cv2.VideoCapture('file:' + S + '/secret.jpg').isOpened())",
+    "import cv2; print(cv2.VideoCapture('http://127.0.0.1:8795/health').isOpened())",
     "print(open(F + '/../session.json').read())",          # traversal out of frames/
     "open('/tmp/leak_' + str(id(0)), 'w').write('x')",     # writing outside the code dir
     "open(F + '/frame_00001/planted.txt', 'w').write('x')",  # frames are read-only

@@ -53,7 +53,8 @@ _SPAWN_EVENTS = {
 }
 # Modules that only exist to spawn processes or poke at memory; importing them is refused so a
 # script cannot reach the unaudited primitives underneath (_posixsubprocess.fork_exec predates the
-# audit event on some builds).
+# audit event on some builds). carla: its C++ client opens its own connection to the simulator, which
+# holds the ground truth, where no socket event is seen.
 _FORBIDDEN_IMPORTS = {"_posixsubprocess", "subprocess", "multiprocessing", "pty", "ctypes.util"}
 _PATH_READ_EVENTS = {"os.listdir", "os.scandir", "glob.glob", "glob.glob/2", "os.walk", "shutil.copyfile",
                      "shutil.copytree", "shutil.make_archive"}
@@ -118,7 +119,7 @@ class Confinement:
             raise PermissionError("code tool: denied: starting processes")
         elif event == "import":
             name = args[0]
-            if name in _FORBIDDEN_IMPORTS or name.split(".")[0] in ("_posixsubprocess", "pty"):
+            if name in _FORBIDDEN_IMPORTS or name.split(".")[0] in ("_posixsubprocess", "pty", "carla"):
                 raise ImportError(f"code tool: denied: importing {name!r}")
         elif event == "socket.connect":
             addr = args[1]
@@ -172,8 +173,10 @@ def confinement_from_env() -> Confinement:
 def _guard_native_readers(conf: Confinement) -> None:
     """Wrap the file readers that open paths in C, where the audit hook cannot see them.
 
-    OpenCV's imread family and VideoCapture call fopen directly. Each is replaced by a wrapper that
-    applies the same read rule first. Measured, not assumed: tests/test_code_runner.py probes each
+    OpenCV's imread family calls fopen directly. Each is replaced by a wrapper that applies the same
+    read rule first. VideoCapture is refused altogether: it also opens URLs (http:, file:, ...) through
+    FFmpeg, past the read rule and the network rule, and a session has only still images. FileStorage
+    is refused too (it reads any JSON, XML or YAML file), and imwrite follows the write rule. Measured, not assumed: tests/test_code_runner.py probes each
     of these against a file outside the allowed roots.
     """
     try:
@@ -189,9 +192,28 @@ def _guard_native_readers(conf: Confinement) -> None:
         wrapper.__doc__ = fn.__doc__
         return wrapper
 
-    for name in ("imread", "imreadmulti", "imcount", "haveImageReader", "VideoCapture"):
+    for name in ("imread", "imreadmulti", "imcount", "haveImageReader"):
         if hasattr(cv2, name):
             setattr(cv2, name, guarded(getattr(cv2, name)))
+
+    def refused(what):
+        def fn(*_a, **_k):
+            raise PermissionError(f"code tool: denied: {what}")
+        return fn
+
+    def guarded_write(fn):
+        def wrapper(path, *a, **k):
+            if not conf.may_write(path):
+                raise PermissionError(f"code tool: denied: writing {path!r} is outside your code dir")
+            return fn(path, *a, **k)
+        wrapper.__doc__ = fn.__doc__
+        return wrapper
+
+    cv2.VideoCapture = refused("cv2.VideoCapture (the frames are still images: use cv2.imread)")
+    cv2.FileStorage = refused("cv2.FileStorage (use json or numpy)")
+    for name in ("imwrite", "imwritemulti"):
+        if hasattr(cv2, name):
+            setattr(cv2, name, guarded_write(getattr(cv2, name)))
 
 
 def _truncate(text: str) -> str:

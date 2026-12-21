@@ -28,7 +28,7 @@ import json
 import math
 import os
 import urllib.request
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import cv2
 import numpy as np
@@ -39,7 +39,7 @@ MIN_FWD, MAX_FWD, MIN_RIGHT, MAX_RIGHT, PX_PER_M = -32.0, 64.0, -40.0, 40.0, 4.0
 LIGHT_STATES = {"traffic_green": "green", "traffic_red_normal": "red", "traffic_red_not_normal": "red"}
 
 
-def _post(frame_dir: str, score_min: float) -> Dict:
+def _post(frame_dir: str, score_min: float, lidar: Optional[Dict] = None) -> Dict:
     addr = os.environ.get("CARLA_PROBE_PERCEPTION_ADDR", "")
     if not addr:
         raise RuntimeError("no perception service in this session")
@@ -47,7 +47,10 @@ def _post(frame_dir: str, score_min: float) -> Dict:
     if not os.path.exists(path):
         raise RuntimeError("this session has no TransFuser camera ring (no TFV6_rgb.jpg in the frame)")
     with open(path, "rb") as f:
-        body = json.dumps({"image_b64": base64.b64encode(f.read()).decode(), "score_min": score_min}).encode()
+        fields = {"image_b64": base64.b64encode(f.read()).decode(), "score_min": score_min}
+    if lidar is not None:                                  # map-first LiDAR sessions (the daemon's map_builder only)
+        fields["lidar"] = lidar
+    body = json.dumps(fields).encode()
     req = urllib.request.Request(f"http://{addr}/scene", data=body, headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -75,8 +78,8 @@ def _nearest_point(o: Dict):
     return round(o["fwd"] + c * bx - s * by, 2), round(o["left"] + s * bx + c * by, 2)
 
 
-def read(frame_dir: str, score_min: float = 0.3) -> Dict:
-    out = _post(frame_dir, score_min)
+def read(frame_dir: str, score_min: float = 0.3, lidar: Optional[Dict] = None) -> Dict:
+    out = _post(frame_dir, score_min, lidar)
     objs = []
     for o in out["boxes"]:
         if o["length_m"] < 0.2 or o["width_m"] < 0.2:          # degenerate placeholders
