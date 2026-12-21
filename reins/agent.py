@@ -1055,8 +1055,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         use_decision = self._tfv6_guard_mode == "decision" and bool(self._decision_addr)
         if use_decision:
             dec_every = int(gcfg.get("decision_every_ticks", 20))
+            min_dec_ticks = int(gcfg.get("decision_min_ticks", 0))
             need_vet = trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True))
             need_poll = dec_every > 0 and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= dec_every
+            if a["ticks"] < min_dec_ticks:
+                if need_vet:
+                    st["decision_suppressed_uncertain"] = int(st.get("decision_suppressed_uncertain", 0)) + 1
+                return None
             if need_vet or need_poll:
                 front_jpg = self._encode_camera_jpeg("CAM_FRONT")
                 back_jpg = self._encode_camera_jpeg("CAM_BACK")

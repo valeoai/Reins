@@ -95,26 +95,75 @@ def test_routing_policy_keep_cautious_and_wake():
 
 def test_relative_cautious_cap_and_hard_route_spread():
     cfg = tfv6_guard.DECISION_GUARD_CFG
-    # Fast arterial/highway (15 m/s) -> 0.85x = 12.75 m/s (stays above CARLA 80% min-speed threshold).
-    assert tfv6_guard.apply_cautious_cap(15.0, cfg) == pytest.approx(12.75)
-    assert tfv6_guard.apply_cautious_cap(8.0, cfg) == pytest.approx(6.8)
-    # Slow tight urban street (6.5 m/s) -> capped gently at 5.5 m/s.
-    assert tfv6_guard.apply_cautious_cap(6.5, cfg) == pytest.approx(5.5)
-    assert tfv6_guard.apply_cautious_cap(3.0, cfg) == pytest.approx(3.0)
+    # Decision mode disables artificial speed throttling so TFv6 preserves its trained speed profile.
+    assert cfg["cautious_speed_cap_enabled"] is False
+    assert tfv6_guard.apply_cautious_cap(15.0, cfg) == pytest.approx(15.0)
+    assert tfv6_guard.apply_cautious_cap(6.5, cfg) == pytest.approx(6.5)
 
-    # Severe spatial fork disagreement (>= 2.5 m) returns `route_uncertain` (bypasses VLM suppression).
-    trig, det = tfv6_guard.evaluate_guards(
+    # When explicitly enabled, relative cautious cap scales gently without tripping min-speed infractions.
+    cfg_cap = {**cfg, "cautious_speed_cap_enabled": True}
+    assert tfv6_guard.apply_cautious_cap(15.0, cfg_cap) == pytest.approx(12.75)
+    assert tfv6_guard.apply_cautious_cap(8.0, cfg_cap) == pytest.approx(6.8)
+    assert tfv6_guard.apply_cautious_cap(6.5, cfg_cap) == pytest.approx(5.5)
+    assert tfv6_guard.apply_cautious_cap(3.0, cfg_cap) == pytest.approx(3.0)
+
+    # Decision mode disables hard_route_spread so spatial spread is vetted by System 1.5 instead of waking on turns.
+    assert cfg["hard_route_spread"] == 0.0
+    trig_dec, _ = tfv6_guard.evaluate_guards(
         {"route_spread_m": 4.2, "speed_std_mps": 0.2, "member_speeds_mps": [10.0, 10.0, 10.0], "boxes": [], "bev_hazards": {}},
         speed_mps=10.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
     )
-    assert trig == "route_uncertain" and "4.20m" in det
+    assert trig_dec == "ensemble_uncertain"
 
-    # Mild route spread (1.5 m) still returns `ensemble_uncertain` (vetted by System 1.5).
-    trig2, _ = tfv6_guard.evaluate_guards(
-        {"route_spread_m": 1.5, "speed_std_mps": 0.2, "member_speeds_mps": [10.0, 10.0, 10.0], "boxes": [], "bev_hazards": {}},
-        speed_mps=10.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    # Exception mode (no System 1.5) still keeps hard_route_spread=2.5 -> route_uncertain.
+    trig_exc, det = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 4.2, "speed_std_mps": 0.2, "member_speeds_mps": [10.0, 10.0, 10.0], "boxes": [], "bev_hazards": {}},
+        speed_mps=10.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=tfv6_guard.EXCEPTION_GUARD_CFG,
     )
-    assert trig2 == "ensemble_uncertain"
+    assert trig_exc == "route_uncertain" and "4.20m" in det
+
+
+def test_decision_stall_patience_and_emergency_box_filter():
+    cfg = tfv6_guard.DECISION_GUARD_CFG
+    # Routine 3-10s stop (e.g. stop sign / yield) does NOT wake S2 in decision mode (stall_ticks=240 = 12s).
+    trig, _ = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [0.0, 0.0, 0.0], "boxes": [], "bev_hazards": {}},
+        speed_mps=0.0, cruise_stall_ticks=120, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig is None
+
+    # Genuine 12s stall (240 ticks) with no red light wakes S2.
+    trig2, _ = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [0.0, 0.0, 0.0], "boxes": [], "bev_hazards": {}},
+        speed_mps=0.0, cruise_stall_ticks=240, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig2 == "stalled"
+
+    # Waiting 2-3 cars back in a red-light queue (red_light_fwd_m=32m <= stall_red_dist_m=45m) waits up to 30s (600t).
+    trig3, _ = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [0.0, 0.0, 0.0], "boxes": [], "bev_hazards": {"red_light_fwd_m": 32.0}},
+        speed_mps=0.0, cruise_stall_ticks=300, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig3 is None
+
+    # Low-score or far-lateral `special` detections do NOT falsely wake S2 in decision mode.
+    trig4, _ = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [8.0, 8.0, 8.0], "boxes": [
+            {"class": "special", "fwd": 20.0, "left": 0.5, "score": 0.35, "length_m": 4.5, "width_m": 2.0},
+            {"class": "special", "fwd": 15.0, "left": -11.5, "score": 0.85, "length_m": 4.5, "width_m": 2.0},
+        ], "bev_hazards": {}},
+        speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig4 is None
+
+    # Confident in-corridor special vehicle still wakes S2 immediately.
+    trig5, det5 = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [8.0, 8.0, 8.0], "boxes": [
+            {"class": "special", "fwd": -18.0, "left": 0.2, "score": 0.72, "length_m": 5.5, "width_m": 2.2},
+        ], "bev_hazards": {}},
+        speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig5 == "hazard_ahead" and "special" in det5
 
 
 def test_backend_registry_extensibility():

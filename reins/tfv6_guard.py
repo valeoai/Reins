@@ -51,8 +51,15 @@ EXCEPTION_GUARD_CFG: Dict[str, Any] = {
 
 DECISION_GUARD_CFG: Dict[str, Any] = {
     **EXCEPTION_GUARD_CFG,
+    "hard_route_spread": 0.0,
+    "stall_ticks": 240,
+    "stall_red_dist_m": 45.0,
+    "emergency_score_min": 0.50,
+    "emergency_lat_m": 8.0,
     "decision_every_ticks": 20,
+    "decision_min_ticks": 20,
     "vet_uncertainty": True,
+    "cautious_speed_cap_enabled": False,
     "cautious_speed_mps": 5.5,
     "cautious_speed_factor": 0.85,
     "cautious_min_speed_mps": 6.5,
@@ -61,8 +68,10 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
 
 
 def apply_cautious_cap(target_speed_mps: float, cfg: Dict[str, Any]) -> float:
-    """Apply relative speed moderation in cautious mode without tripping minimum-speed infractions."""
+    """Apply relative speed moderation in cautious mode when enabled."""
     ts = max(0.0, float(target_speed_mps))
+    if not cfg.get("cautious_speed_cap_enabled", True):
+        return ts
     factor = float(cfg.get("cautious_speed_factor", 0.85))
     floor = float(cfg.get("cautious_min_speed_mps", 6.5))
     cap_slow = float(cfg.get("cautious_speed_mps", 5.5))
@@ -162,13 +171,17 @@ def evaluate_guards(
     # 1a. Emergency (`special`) vehicles anywhere nearby — active even when routine hazard wake is off.
     if cfg.get("wake_on_emergency", True):
         e_dist = float(cfg.get("emergency_dist_m", 35.0))
+        e_lat = float(cfg.get("emergency_lat_m", 12.0))
+        e_score = float(cfg.get("emergency_score_min", 0.0))
         for b in boxes:
             if float(b.get("length_m", 1.0)) < 0.2 or float(b.get("width_m", 1.0)) < 0.2:
                 continue
             if str(b.get("class", "")) == "special":
+                if float(b.get("score", 1.0)) < e_score:
+                    continue
                 fwd = float(b.get("fwd", 999.0))
                 left = float(b.get("left", 999.0))
-                if abs(fwd) <= e_dist and abs(left) <= 12.0:
+                if abs(fwd) <= e_dist and abs(left) <= e_lat:
                     return "hazard_ahead", f"special vehicle at fwd={fwd:.1f}m left={left:.1f}m"
 
     # 1b. Routine hazards ahead (pedestrians, cyclists, cones/debris, or stopped lane-blocker).
@@ -231,11 +244,12 @@ def evaluate_guards(
     if cfg.get("wake_on_maneuver", True) and nav_maneuver is not None:
         return "maneuver_ahead", f"{nav_maneuver['command']} in {nav_maneuver['distance_m']}m"
 
-    # 5. Stalled / stuck during cruise (respects longer patience while waiting at a red light).
+    # 5. Stalled / stuck during cruise (respects longer patience while waiting at a red light or red-light queue).
     stall_lim = int(cfg.get("stall_ticks", 40))
     if stall_lim > 0 and speed_mps < 0.3:
         red_fwd = bev.get("red_light_fwd_m")
-        at_red = red_fwd is not None and float(red_fwd) <= float(cfg.get("signal_dist_m", 24.0))
+        red_dist = max(float(cfg.get("signal_dist_m", 24.0)), float(cfg.get("stall_red_dist_m", 0.0)))
+        at_red = red_fwd is not None and float(red_fwd) <= red_dist
         eff_lim = int(cfg.get("stall_ticks_red", stall_lim)) if at_red else stall_lim
         if eff_lim > 0 and cruise_stall_ticks >= eff_lim:
             suffix = " (at red light)" if at_red else ""

@@ -19,16 +19,20 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
     "emergency_vehicle": QuestionSpec(
         kind="bool",
         instructions=(
-            "Is an emergency vehicle (ambulance, police car, or fire truck with flashing lights "
-            "or markings) visible in either the FRONT or REAR camera image that requires yielding?"
+            "Is an active emergency vehicle (ambulance, police car, or fire truck with visible "
+            "flashing lights or emergency markings) actively approaching on the roadway in either "
+            "the FRONT or REAR camera image such that we must yield? (Answer FALSE for ordinary "
+            "vans, buses, trucks, or distant parked vehicles not obstructing or approaching our lane.)"
         ),
     ),
     "ood_obstacle": QuestionSpec(
         kind="bool",
         instructions=(
-            "Is there an unusual or out-of-distribution obstacle on or immediately beside our "
-            "driving lane (such as an animal, fallen tree, hay bales, wall, open car door, "
-            "unfamiliar prop, or road debris) that a standard car-trained autopilot could misclassify?"
+            "Is there an unusual or out-of-distribution obstacle directly ON or encroaching into "
+            "the roadway/driving lane ahead (such as an animal, fallen tree, hay bales, wall, open "
+            "car door, unfamiliar prop, or road debris) that a standard car-trained autopilot could "
+            "misclassify? (Answer FALSE for normal roadside furniture, vending machines, cardboard "
+            "boxes, trash bins, storefronts, streetlights, or signs completely off the roadway on the sidewalk.)"
         ),
     ),
     "lane_blocked": QuestionSpec(
