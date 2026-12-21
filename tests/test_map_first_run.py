@@ -97,6 +97,49 @@ def test_map_reply_is_sent_as_text_and_refined_maps_are_readable(tmp_path, monke
     assert out[0]["text"] == '{"ok":true}' and out[1]["text"] == "MAP step=40 DRAFT\nROAD ..."
 
 
+def test_attach_returns_the_replys_own_images_and_nothing_else(tmp_path, monkeypatch):
+    frame = tmp_path / "frames" / "frame_00040"
+    frame.mkdir(parents=True)
+    for name in ("CAM_FRONT", "CAM_BACK", "TFV6_1", "TFV6_3", "CAM_FRONT_full"):
+        (frame / f"{name}.jpg").write_bytes(name.encode())
+    (tmp_path / "secret.jpg").write_bytes(b"private")
+    (tmp_path / "code").mkdir()
+    sent = []
+
+    class Client:
+        def __init__(self, addr):
+            pass
+
+        def call(self, command, **kw):
+            sent.append(kw)
+            return {"ok": True, "frames_dir": str(frame), "files": [p.name for p in frame.iterdir()],
+                    "map": ["MAP step=40 DRAFT"]}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mcp, "ProbeClient", Client)
+    d = mcp.DriverTools(tmp_path, "", tmp_path / "code")
+    out = d.call("probe", {"command": "apply_plan", "arguments": {"percept": True, "attach": True}})
+    assert "attach" not in sent[-1]                                    # never reaches the daemon
+    assert out[1]["text"] == "MAP step=40 DRAFT"
+    images = [b for b in out if b["type"] == "image"]
+    assert len(images) == 4 and [b["text"] for b in out if b.get("text", "").endswith(":")] == \
+        ["CAM_FRONT:", "CAM_BACK:", "TFV6_1:", "TFV6_3:"]
+    out = d.call("probe", {"command": "hold", "arguments": {"attach": ["CAM_FRONT_full", "../../secret", "LIDAR"]}})
+    assert sum(b["type"] == "image" for b in out) == 1
+    assert "not in this reply: ../../secret, LIDAR" in out[-1]["text"]
+
+
+def test_codex_yield_line_only_for_codex_in_map_first():
+    feats = dict(stop_zones=True, tfv6=True, tracks=True, lidar=False)
+    codex_text = prompt.build(agents.get("codex"), "Bench2Drive", "sensors", "", map_first=feats)
+    claude_text = prompt.build(agents.get("claude"), "Bench2Drive", "sensors", "", map_first=feats)
+    assert '// @exec: {"yield_time_ms": 120000}' in codex_text and "@exec" not in claude_text
+    assert "attach=true" in codex_text and "attach=true" in claude_text
+    assert "@exec" not in prompt.build(agents.get("codex"), "Bench2Drive", "sensors", "127.0.0.1:8795", True, True)
+
+
 def test_codex_code_mode_items_pass_and_other_tools_do_not():
     a = agents.get("codex")
     for tool in ("exec", "wait"):

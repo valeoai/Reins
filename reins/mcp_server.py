@@ -39,6 +39,9 @@ DOCS = {
 TOOLS = ("probe", "read", "write_script", "run_script")
 PREFLIGHT_TOOLS = ("probe", "read")
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+# probe arguments attach=true: the small views map-first drivers opened most (Sol dev10 transcripts, 2026-12-21)
+ATTACH_DEFAULT = ("CAM_FRONT", "CAM_BACK", "TFV6_1", "TFV6_3")
+ATTACH_MAX = 8
 TEXT = {"type": "string"}
 ARRAY = {"type": "array", "items": TEXT}
 
@@ -99,6 +102,33 @@ class DriverTools:
             if self.frames in resolved.parents:
                 self.artifacts.add(resolved)
 
+    def attachments(self, reply, attach):
+        """`attach` on a probe call: the reply's own camera images come back with it, so looking costs no extra step.
+        true = ATTACH_DEFAULT; or a list of camera names from the reply's files (e.g. CAM_FRONT, CAM_FRONT_full)."""
+        if not reply.get("frames_dir") or not reply.get("files"):
+            return content("attach: this reply returned no images (use percept=true on the command)")
+        names = list(ATTACH_DEFAULT) if attach is True else attach
+        if isinstance(names, str):
+            names = [names]
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return content("attach: give true or a list of camera names")
+        files = {Path(f).stem: f for f in reply["files"] if Path(f).suffix.lower() in IMAGE_TYPES}
+        out, missing = [], []
+        for name in names[:ATTACH_MAX]:
+            stem = Path(name).stem
+            if stem not in files:
+                missing.append(name)
+                continue
+            path = (Path(reply["frames_dir"]) / files[stem]).resolve()
+            if path not in self.artifacts:          # only what this reply returned, as for read
+                missing.append(name)
+                continue
+            out += content(f"{stem}:") + [{"type": "image", "mimeType": IMAGE_TYPES[path.suffix.lower()],
+                                           "data": base64.b64encode(path.read_bytes()).decode("ascii")}]
+        if missing:
+            out += content(f"attach: not in this reply: {', '.join(missing)} (it has {', '.join(sorted(files))})")
+        return out
+
     def code_path(self, path):
         resolved = (self.code / path).resolve()
         if self.code not in resolved.parents:
@@ -113,6 +143,8 @@ class DriverTools:
             arguments = args.get("arguments", {})
             if not isinstance(arguments, dict) or "cmd" in arguments:
                 raise ValueError("arguments must be an object without a cmd field")
+            arguments = dict(arguments)
+            attach = arguments.pop("attach", None)    # handled here, never sent to the daemon
             client = ProbeClient(self.addr)
             try:
                 reply = client.call(command, **arguments)
@@ -121,7 +153,8 @@ class DriverTools:
             self.remember(reply)
             # A map-first session's text map is laid out in lines: send it as text, not inside the JSON.
             rows = reply.pop("map", None) if isinstance(reply.get("map"), list) else None
-            return content(json.dumps(reply, separators=(",", ":"))) + (content("\n".join(rows)) if rows else [])
+            out = content(json.dumps(reply, separators=(",", ":"))) + (content("\n".join(rows)) if rows else [])
+            return out + self.attachments(reply, attach) if attach else out
         if name == "read":
             path = args["path"]
             if path in DOCS:

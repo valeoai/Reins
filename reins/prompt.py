@@ -61,7 +61,15 @@ every decision:
 3. DECIDE. Read the refined map and choose the plan from it. Every command that moves the car needs
    map=<path of the refined map of this look>; `why` names what on the map the decision rests on.
 Read lib/README.md before driving. Use percept=true on driving commands, so that each reply brings
-the next draft.
+the next draft. Add attach=true as well and the same reply carries the next look's camera views
+(CAM_FRONT, CAM_BACK, TFV6_1, TFV6_3), so you need no separate {read} for them; attach=[...] names
+other cameras of the reply instead, e.g. ["CAM_FRONT_full", "CAM_BACK"].
+"""
+
+# Codex CLI code mode: a command takes 20-30 s, and an exec that yields earlier costs one `wait` step per poll.
+MAP_CODEX_YIELD = """Start every exec that sends a driving command or `crossing` with the line
+// @exec: {"yield_time_ms": 120000}
+so that its reply comes back in the same step.
 """
 
 MAP_STOP_ZONES = """For stop signs the map has a STOP ZONES part, measured and remembered for you: where the stop counts and
@@ -104,6 +112,8 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
         text += BEV
     if map_first is not None:
         text += MAP_FIRST.format(read=n["read"])
+        if agent.name == "codex":
+            text += MAP_CODEX_YIELD
         if map_first["stop_zones"]:
             text += MAP_STOP_ZONES if map_first["tfv6"] else MAP_STOP_AT
         if map_first["tracks"]:
