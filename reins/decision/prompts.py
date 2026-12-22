@@ -29,9 +29,10 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
         kind="bool",
         instructions=(
             "Is there an unusual or out-of-distribution obstacle directly ON or encroaching into "
-            "the roadway/driving lane ahead (such as an animal, fallen tree, hay bales, wall, open "
+            "the roadway/driving lane ahead (or an animal or living hazard immediately beside our "
+            "lane that could enter the road — such as an animal, fallen tree, hay bales, wall, open "
             "car door, unfamiliar prop, or road debris) that a standard car-trained autopilot could "
-            "misclassify? (Answer FALSE for normal roadside furniture, vending machines, cardboard "
+            "misclassify? (Answer FALSE for inanimate roadside furniture, vending machines, cardboard "
             "boxes, trash bins, storefronts, streetlights, or signs completely off the roadway on the sidewalk.)"
         ),
     ),
