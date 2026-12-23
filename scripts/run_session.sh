@@ -144,7 +144,7 @@ cat > "$SESSION_DIR/session.json" <<EOF
  "routes": "$ROUTES", "access": "$ACCESS_EFFECTIVE", "tm_seed": $TM_SEED, "carla_port": $CARLA_PORT, "probe_addr": "$PROBE_ADDR",
  "max_ticks": ${AGENT_MAX_TICKS:-${PROBE_TICK_BUDGET:-null}}, "sim_record": $SIM_RECORD,
  "camera_every_n_ticks": $(awk '/^ *camera_every_n_ticks:/{print $2}' "$SESSION_DIR/config.yaml"), "started": "$(date -Iseconds)",
- "repo_commit": "$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"}
+ "repo_commit": "$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || cat "$REPO_ROOT/GIT_HEAD_SHA" 2>/dev/null || echo unknown)"}
 EOF
 
 echo "=== CARLA probe session ==="

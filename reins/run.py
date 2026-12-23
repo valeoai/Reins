@@ -3,6 +3,7 @@
     python -m reins.run --agent codex --model gpt-6.2-sol --config bev 2091
     python -m reins.run --agent claude --model claude-opus-5-5 --config cam --benchmark fail2drive Base_Animals_0075
     python -m reins.run --agent none --config cam 2091          # route follower, no LLM: an install check
+    python -m reins.run --agent claude --config bev --hpc-pool POOL 2091   # CARLA in a job on an HPC cluster (docs/HPC.md)
 
 Blocks until the route is scored. A session directory holds everything: result.json (the
 leaderboard's scores), the agent's transcript, every command with its `why`, the frames it saw,
@@ -81,8 +82,14 @@ def main(argv=None):
     p.add_argument("--carla-port", type=int, default=int(os.environ.get("CARLA_PORT", 20000)))
     p.add_argument("--probe-port", type=int, default=int(os.environ.get("PROBE_PORT", 8790)))
     p.add_argument("--gpu", type=int, default=int(os.environ.get("GPU_RANK", 0)))
-    p.add_argument("--load-timeout", type=int, default=900)
+    p.add_argument("--load-timeout", type=int, help="seconds (default 900, or 3600 with --hpc-pool: the job may queue)")
+    p.add_argument("--hpc-pool", default=os.environ.get("HPC_POOL", ""),
+                   help="run CARLA in this pool of a job on an HPC cluster (docs/HPC.md); needs HPC_HOST and HPC_CODE")
+    p.add_argument("--hpc-lane", type=int, default=int(os.environ.get("HPC_LANE", 0)), help="the pool's lane to use")
     a = p.parse_args(argv)
+    if a.hpc_pool and not (os.environ.get("HPC_HOST") and os.environ.get("HPC_CODE")):
+        sys.exit("--hpc-pool needs HPC_HOST (an ssh alias for the cluster) and HPC_CODE (this repository there)")
+    load_timeout = (3600 if a.hpc_pool else 900) if a.load_timeout is None else a.load_timeout
     cfg = CONFIGS[a.config]
 
     session = (a.session or REPO / "sessions" /
@@ -108,29 +115,60 @@ def main(argv=None):
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
            "TFV6_CAMERAS": "1" if cfg["bev"] else "0"}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
-    with (session / "launcher.log").open("w") as log:
-        launcher = subprocess.Popen(["bash", str(REPO / "scripts/run_session.sh"), a.route, str(session)],
-                                    stdout=log, stderr=subprocess.STDOUT, env=env)
+    hpc_name = ""
+    if a.hpc_pool:
+        # The relay answers on the probe port as the daemon would. The session's own launcher.log comes back
+        # from the cluster at the end, hence relay.log for the relay's.
+        hpc_name = f"{session.name}_{datetime.datetime.now():%m%d%H%M%S}"
+        env.update(HPC_POOL=a.hpc_pool, HPC_LANE=str(a.hpc_lane), HPC_NAME=hpc_name, PYTHONPATH=str(REPO))
+        command, log_name = [sys.executable, "-u", "-m", "reins.hpc_relay", a.route, str(session)], "relay.log"
+    else:
+        command, log_name = ["bash", str(REPO / "scripts/run_session.sh"), a.route, str(session)], "launcher.log"
+    with (session / log_name).open("w") as log:
+        launcher = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                    cwd=REPO if a.hpc_pool else None)
 
     def abort(why):
         print(f"    aborting: {why}", file=sys.stderr)
-        probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
-        time.sleep(10)
-        launcher.kill()
-        subprocess.run(["bash", str(REPO / "scripts/clean_carla.sh"), str(a.carla_port)], capture_output=True)
+        if a.hpc_pool:
+            from reins import hpc_relay
+            shut = probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
+            if shut.returncode == 0 and launcher.poll() is None:
+                try:
+                    launcher.wait(timeout=60)   # let the relay pull back logs and result.json
+                except subprocess.TimeoutExpired:
+                    pass
+            if launcher.poll() is None:
+                hpc_relay.cancel(os.environ["HPC_HOST"], os.environ["HPC_CODE"].rstrip("/"),
+                                 a.hpc_pool.rstrip("/"), a.hpc_lane, hpc_name)
+                launcher.terminate()
+                try:
+                    launcher.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    launcher.kill()
+        else:
+            probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
+            time.sleep(10)
+            launcher.kill()
+            subprocess.run(["bash", str(REPO / "scripts/clean_carla.sh"), str(a.carla_port)], capture_output=True)
         sys.exit(1)
 
-    print(f"    waiting for the route to load (log: {session}/launcher.log)")
-    try:
-        reply = probe(addr, "status", wait=a.load_timeout, timeout=a.load_timeout + 60)
-        access = json.loads(reply.stdout)["status"]["access"]
-    except (subprocess.TimeoutExpired, ValueError, KeyError):
-        abort(f"the session did not come up; see {session}/evaluator.log and carla.log")
+    print(f"    waiting for the route to load (log: {session}/{log_name})")
+    deadline, access = time.monotonic() + load_timeout, None
+    while access is None and time.monotonic() < deadline and launcher.poll() is None:
+        try:   # in short waits, so that a session that dies while loading is seen at once
+            reply = probe(addr, "status", wait=30, timeout=90)
+            access = json.loads(reply.stdout)["status"]["access"]
+        except (subprocess.TimeoutExpired, ValueError, KeyError):
+            pass
+    if access is None:
+        abort(f"the session did not come up; see {session}/{log_name}, evaluator.log and carla.log")
     if access != cfg["track"]:
         abort(f"session reports access={access}, expected {cfg['track']}")
 
     meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
-                perception_addr=perception, started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+                perception_addr=perception, simulator=f"{os.environ['HPC_HOST']}:{a.hpc_pool}" if a.hpc_pool else "local",
+                started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
     if agent is None:
         meta.update(agent="none (route follower)")
         (session / "driver.json").write_text(json.dumps(meta, indent=1))

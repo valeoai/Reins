@@ -4,6 +4,7 @@
     reins check-agent claude --model claude-haiku-5-5   isolation preflight on a fake simulator (no CARLA, a few cents)
     reins run 2091 --agent codex --model gpt-6.2-sol --config bev        drive one route
     reins batch benchmark/routes/dev10.txt --agent claude --model claude-opus-5-5 --config depseg
+    reins batch routes.txt --hpc-lanes 4 --out sessions/b2d --agent claude --config bev   CARLA on an HPC cluster (docs/HPC.md)
     reins summarize sessions/*                    driving score, success rate, infractions
 """
 
@@ -84,6 +85,9 @@ def batch(args, rest):
     from reins import run
     routes = [l.split("#")[0].strip() for l in Path(args.routes).read_text().splitlines()]
     routes = [r for r in routes if r]
+    if args.hpc_lanes:
+        from reins import hpc_batch
+        return hpc_batch.run(routes, args.hpc_lanes, args.out, rest, first_lane=args.first_lane, stop_pool=args.stop_pool)
     for i, route in enumerate(routes, 1):
         print(f"--- {i}/{len(routes)}: route {route}")
         try:
@@ -114,7 +118,16 @@ def main():
     if cmd == "batch":
         p = argparse.ArgumentParser(prog="reins batch")
         p.add_argument("routes", help="a file with one route per line")
+        p.add_argument("--hpc-lanes", type=int, default=0,
+                       help="drive this many routes at once in the --hpc-pool job (HPC_POOL), one per lane (docs/HPC.md)")
+        p.add_argument("--first-lane", type=int, default=0, help="with --hpc-lanes: lanes first-lane, first-lane + 1...")
+        p.add_argument("--out", type=Path, help="with --hpc-lanes: one session per route here; run again to drive the rest")
+        p.add_argument("--stop-pool", action="store_true", help="with --hpc-lanes: end the job once every drive is done")
         args, extra = p.parse_known_args(rest)
+        if args.hpc_lanes and not args.out:
+            p.error("--hpc-lanes needs --out")
+        if not args.hpc_lanes and (args.first_lane or args.out or args.stop_pool):
+            p.error("--first-lane, --out and --stop-pool need --hpc-lanes")
         return batch(args, extra)
     if cmd == "summarize":
         return subprocess.call([sys.executable, str(REPO / "tools/summarize_results.py"), *rest])
