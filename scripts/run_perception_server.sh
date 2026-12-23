@@ -4,6 +4,8 @@
 #
 #   bash scripts/run_perception_server.sh          # Depth Pro 2 + SAM 3 on :8795        (config depseg)
 #   BEV=1 bash scripts/run_perception_server.sh    # + the BEV segmentation service, forwarded as /scene (config bev)
+#   SCENE_ADDR=127.0.0.1:8785 bash scripts/run_perception_server.sh   # /scene forwarded to a running service
+#                                                  # (FlexFuser on AlpaSim: docs/ALPASIM.md)
 #
 # Env: PERCEPTION_PORT (8795)  PERCEPTION_HOST (127.0.0.1)  PERCEPTION_DEVICE (cuda:0)
 #      PERCEPTION_SEGMENT_DEVICE (PERCEPTION_DEVICE): SAM 3 on its own GPU, for cards under ~16 GB
@@ -24,6 +26,8 @@ if [ "${BEV:-0}" = 1 ]; then
     BEV_PID=$!
     trap 'kill $BEV_PID 2>/dev/null' EXIT
     TFV6_ARGS=(--tfv6-addr "127.0.0.1:${BEV_PORT:-8785}")
+elif [ -n "${SCENE_ADDR:-}" ]; then
+    TFV6_ARGS=(--tfv6-addr "$SCENE_ADDR")
 fi
 "$PY" "$REPO_ROOT/reins/perception_server.py" --port "${PERCEPTION_PORT:-8795}" \
     --host "${PERCEPTION_HOST:-127.0.0.1}" ${PERCEPTION_SEGMENT_DEVICE:+--segment-device "$PERCEPTION_SEGMENT_DEVICE"} \

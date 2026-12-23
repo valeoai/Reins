@@ -257,6 +257,7 @@ def make_handler(models):
             except Exception as e:
                 self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc(limit=3)})
         def _forward_scene(self, t0: float) -> None:
+            import urllib.error
             import urllib.request
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             if not TFV6_ADDR:
@@ -267,6 +268,11 @@ def make_handler(models):
                 with opener.open(req, timeout=120) as r:
                     out = json.loads(r.read())
                 self._send(200 if out.get("ok") else 500, out)
+            except urllib.error.HTTPError as e:      # the scene service's own error, not just "HTTP Error 500"
+                try:
+                    self._send(e.code, json.loads(e.read()))
+                except ValueError:
+                    self._send(500, {"ok": False, "error": f"scene service: {e}"})
             except Exception as e:
                 self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
     return Handler
