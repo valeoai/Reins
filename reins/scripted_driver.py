@@ -206,7 +206,7 @@ class ScriptedDriver:
         return sp * math.cos(yaw), sp * math.sin(yaw)
 
     # ---- path ------------------------------------------------------------------------------
-    def base_path(self, nav: Dict, lanes: Dict) -> Tuple[List[float], List[float], str]:
+    def base_path(self, nav: Dict, lanes: Dict, update_state: bool = True) -> Tuple[List[float], List[float], str]:
         """(fwd samples, left samples) of the path to drive, and how it was built."""
         rp = [(float(p[0]), float(p[1])) for p in (nav.get("route_points_ego") or [])]
         # Keep route points in polyline order (never sort by fwd, which scrambles sharp turns / U-turns).
@@ -248,16 +248,17 @@ class ScriptedDriver:
             # where the lane says I should be, relative to where the route says: hold against noise
             want = centre - pl[0]
             if abs(want) < 1.8:
-                if self.lat_target is None or abs(want - self.lat_target) <= 0.3:
-                    self.lat_target = want if self.lat_target is None else self.lat_target
-                    self.lat_pending = None
-                elif self.lat_pending is not None and abs(want - self.lat_pending) <= 0.3:
-                    self.lat_target, self.lat_pending = want, None
-                else:
-                    self.lat_pending = want
+                if update_state:
+                    if self.lat_target is None or abs(want - self.lat_target) <= 0.3:
+                        self.lat_target = want if self.lat_target is None else self.lat_target
+                        self.lat_pending = None
+                    elif self.lat_pending is not None and abs(want - self.lat_pending) <= 0.3:
+                        self.lat_target, self.lat_pending = want, None
+                    else:
+                        self.lat_pending = want
                 lane_off = self.lat_target or 0.0
                 how = "lane"
-        else:
+        elif update_state:
             self.lat_target, self.lat_pending = None, None
         s_samples = [2.5 * i for i in range(1, 7)] + [17.5, 20.0, 25.0, 30.0, 40.0]
         fs: List[float] = []
@@ -304,7 +305,7 @@ class ScriptedDriver:
         replan = s is not None
         if s is None:
             s = self.look(rep.get("frames_dir") or "")
-        fs, ls, how = self.base_path(nav, s.get("lanes") or {})
+        fs, ls, how = self.base_path(nav, s.get("lanes") or {}, update_state=not replan)
         cmd = ((nav.get("next_command") or {}).get("command") or "").upper()
         cmd_d = (nav.get("next_command") or {}).get("distance_m")
         near_junction = cmd in ("LEFT", "RIGHT", "STRAIGHT") and cmd_d is not None and cmd_d < SLOW_ZONE_M
@@ -467,11 +468,11 @@ class ScriptedDriver:
             o, tc = conflict
             q["Q4"] = "y"
             notes.append(f"{o['class']} at ({o['fwd']:.1f}, {o['left']:.1f}) reaches my path in {tc:.1f} s: stop")
-            stop_at = 0.0 if stop_at is None else min(stop_at, 0.0)
-            if self.stuck_for() > STUCK_CREEP_S and q["Q3"] == "n":
-                stop_at = None
+            if self.stuck_for() > STUCK_CREEP_S and q["Q3"] == "n" and stop_at is None:
                 target = min(target, 2.0)
                 notes.append(f"stopped {self.stuck_for():.0f} s: creeping at 2 m/s")
+            else:
+                stop_at = 0.0 if stop_at is None else min(stop_at, 0.0)
 
         # --- speed from the stop point ------------------------------------------------------------
         if stop_at is not None:

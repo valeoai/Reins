@@ -104,6 +104,30 @@ def test_summarize_survives_truncated_json_and_bad_scores(tmp_path, capsys):
     assert rows["s_bool"]["excluded"] is True
 
 
+def test_summarize_handles_null_min_speed_and_non_finite_duration_game(tmp_path, capsys):
+    rec_nan = _rec(status="Completed", ds=80.0, rc=100.0, pen=0.8)
+    rec_nan["infractions"] = {"min_speed_infractions": None}
+    rec_nan["meta"] = {"duration_game": float("nan")}
+    rec_inf = _rec(status="Completed", ds=90.0, rc=100.0, pen=0.9)
+    rec_inf["meta"] = {"duration_game": float("inf")}
+
+    s_nan = _b2d_session(tmp_path, "s_nan", record=rec_nan)
+    s_inf = _b2d_session(tmp_path, "s_inf", record=rec_inf)
+    rc = sr.main(["--json", str(s_nan), str(s_inf)])
+    assert rc == 0
+    raw = capsys.readouterr().out
+    assert "NaN" not in raw and "Infinity" not in raw
+
+    def reject_const(tok):
+        raise AssertionError(f"non-RFC-8259 JSON token: {tok}")
+
+    out = json.loads(raw, parse_constant=reject_const)
+    rows = {r["session"]: r for r in out["routes"]}
+    assert rows["s_nan"]["min_speed_infractions"] == 0
+    assert rows["s_nan"]["duration_game_s"] is None
+    assert rows["s_inf"]["duration_game_s"] is None
+
+
 # --------------------------------------------------------------------------- split_routes.py
 def test_split_routes_list_missing_type_and_valid_split(tmp_path, capsys):
     xml = tmp_path / "routes.xml"

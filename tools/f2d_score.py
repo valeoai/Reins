@@ -121,24 +121,29 @@ def _json_safe(obj: Any) -> Any:
 def is_success(record: Dict[str, Any]) -> bool:
     if record.get("status") not in SUCCESS_STATUSES:
         return False
-    for name, entries in (record.get("infractions") or {}).items():
-        if name not in IGNORED_INFRACTIONS_FOR_SUCCESS and entries:
-            return False
+    inf = record.get("infractions")
+    if isinstance(inf, dict):
+        for name, entries in inf.items():
+            if name not in IGNORED_INFRACTIONS_FOR_SUCCESS and entries:
+                return False
     return True
 
 
 def _route_id(session: Path, record: Optional[Dict[str, Any]]) -> Optional[int]:
     """The route id: from the record's route_id, else from what the launcher recorded."""
-    if record:
+    if isinstance(record, dict):
         m = ROUTE_ID_RE.search(str(record.get("route_id") or ""))
         if m:
             return int(m.group(1))
     meta = session / "session.json"
     if meta.is_file():
         try:
-            raw = json.loads(meta.read_text()).get("route")
+            data = json.loads(meta.read_text())
         except json.JSONDecodeError:
             return None
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("route")
         if raw is None:
             return None
         stem = str(raw).strip()
@@ -165,7 +170,8 @@ def read_session(session: Path, routes: Dict[int, Tuple[str, str]]) -> Dict[str,
     if meta.is_file():
         try:
             m = json.loads(meta.read_text())
-            row["benchmark"], row["access"] = m.get("benchmark"), m.get("access")
+            if isinstance(m, dict):
+                row["benchmark"], row["access"] = m.get("benchmark"), m.get("access")
         except json.JSONDecodeError:
             pass
 
@@ -173,10 +179,14 @@ def read_session(session: Path, routes: Dict[int, Tuple[str, str]]) -> Dict[str,
     records = []
     if result.is_file():
         try:
-            records = json.loads(result.read_text()).get("_checkpoint", {}).get("records") or []
+            data = json.loads(result.read_text())
+            if isinstance(data, dict):
+                cp = data.get("_checkpoint")
+                if isinstance(cp, dict) and isinstance(cp.get("records"), list):
+                    records = cp["records"]
         except json.JSONDecodeError:
             records = []
-    record = records[0] if records else None
+    record = records[0] if records and isinstance(records[0], dict) else None
     row["route_id"] = _route_id(session, record)
     if row["route_id"] is None or row["route_id"] not in routes:
         row["note"] = "route not in the Fail2Drive split"

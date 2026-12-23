@@ -161,6 +161,7 @@ def summarize(session: Path) -> List[Dict[str, Any]]:
             or not _is_finite_number(rc)
             or not _is_finite_number(pen)
         )
+        dur = meta.get("duration_game")
         rows.append({
             **base,
             "route_id": rec.get("route_id"),
@@ -171,8 +172,8 @@ def summarize(session: Path) -> List[Dict[str, Any]]:
             "RC": float(rc) if _is_finite_number(rc) else None,
             "IS": float(pen) if _is_finite_number(pen) else None,
             "infractions": {k: len(inf.get(k, [])) for k in _SCORED if inf.get(k)},
-            "min_speed_infractions": len(inf.get("min_speed_infractions", [])),
-            "duration_game_s": meta.get("duration_game"),
+            "min_speed_infractions": len(inf.get("min_speed_infractions") or []),
+            "duration_game_s": float(dur) if _is_finite_number(dur) else None,
             "excluded": unscorable,
             "note": f"unscorable record ({status}): excluded from means" if unscorable else None,
         })

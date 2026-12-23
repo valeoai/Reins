@@ -302,3 +302,23 @@ def test_main_json_emits_rfc8259_null_not_nan(tmp_path, capsys):
     parsed = json.loads(out, parse_constant=reject_const)
     assert parsed["overall"]["Generalization"]["DS"] is None
     assert parsed["drop"]["DS"] is None
+
+
+@pytest.mark.parametrize("session_raw,result_raw,expect_usable", [
+    ("null", "null", False),
+    ("[]", "[]", False),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', "null", True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', "[]", True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', '{"_checkpoint": null}', True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', '{"_checkpoint": {"records": null}}', True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', '{"_checkpoint": {"records": [null]}}', True),
+])
+def test_read_session_survives_non_dict_json(tmp_path, session_raw, result_raw, expect_usable):
+    d = tmp_path / "malformed"
+    d.mkdir()
+    (d / "session.json").write_text(session_raw)
+    (d / "result.json").write_text(result_raw)
+    row = f2d.read_session(d, f2d.route_map())
+    assert row["usable"] is expect_usable
+    if expect_usable:
+        assert row["status"] == "no result" and row["DS"] == 0.0 and row["success"] is False

@@ -520,3 +520,81 @@ def test_scripted_driver_first_conflict_uses_oriented_extents():
     conflict = drv.first_conflict([bus], fs, ls, v_plan=5.0, lead=None)
     assert conflict is not None
     assert conflict[0] is bus
+
+
+def test_scripted_driver_stuck_creep_preserves_prior_stops():
+    rep = {
+        "status": {"sim_time": 60.0, "speed_mps": 0.0, "step": 1200},
+        "observe": {"nav": {"route_points_ego": [[5.0, 0.0], [15.0, 0.0], [30.0, 0.0]]}},
+        "frames_dir": "",
+    }
+    crosser = {
+        "class": "vehicle", "fwd": 8.0, "left": -4.0, "near_fwd": 7.0, "near_left": -3.0,
+        "yaw_rel_deg": 90.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 4.0,
+    }
+
+    # 1) Moving walker in path + crossing vehicle while stuck > 45 s: must NOT creep into walker.
+    drv_w = scripted_driver.ScriptedDriver(probe=None, log_path=None)  # type: ignore[arg-type]
+    drv_w.t, drv_w.stopped_since = 60.0, 0.0
+    walker = {
+        "class": "walker", "fwd": 6.0, "left": 0.0, "near_fwd": 5.5, "near_left": 0.0,
+        "yaw_rel_deg": 0.0, "length_m": 0.6, "width_m": 0.6, "speed_mps": 1.0,
+    }
+    drv_w.look = lambda fd: {"objects": [walker, crosser], "lanes": {}, "lights": [], "labels": None}  # type: ignore[method-assign]
+    d_w = drv_w.decide(rep)
+    assert d_w["q"]["Q3"] == "n"
+    assert d_w["target_speed"] == 0.0
+
+    # 2) Unpassable blocker + crossing vehicle while stuck > 45 s: must NOT creep into blocker.
+    drv_b = scripted_driver.ScriptedDriver(probe=None, log_path=None)  # type: ignore[arg-type]
+    drv_b.t, drv_b.stopped_since = 60.0, 0.0
+    blocker = {
+        "class": "parking", "fwd": 6.0, "left": 0.0, "near_fwd": 4.5, "near_left": 0.0,
+        "yaw_rel_deg": 0.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 0.0,
+    }
+    side_l = {
+        "class": "vehicle", "fwd": 6.0, "left": 3.5, "near_fwd": 4.5, "near_left": 2.5,
+        "yaw_rel_deg": 0.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 0.0,
+    }
+    side_r = {
+        "class": "vehicle", "fwd": 6.0, "left": -3.5, "near_fwd": 4.5, "near_left": -2.5,
+        "yaw_rel_deg": 0.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 0.0,
+    }
+    drv_b.look = lambda fd: {"objects": [blocker, side_l, side_r, crosser], "lanes": {}, "lights": [], "labels": None}  # type: ignore[method-assign]
+    d_b = drv_b.decide(rep)
+    assert d_b["q"]["Q3"] == "n"
+    assert d_b["target_speed"] == 0.0
+
+    # 3) Pure Q4 crossing conflict with no prior stop while stuck > 45 s: still allowed to creep.
+    drv_c = scripted_driver.ScriptedDriver(probe=None, log_path=None)  # type: ignore[arg-type]
+    drv_c.t, drv_c.stopped_since = 60.0, 0.0
+    drv_c.look = lambda fd: {"objects": [crosser], "lanes": {}, "lights": [], "labels": None}  # type: ignore[method-assign]
+    d_c = drv_c.decide(rep)
+    assert d_c["q"]["Q4"] == "y"
+    assert d_c["target_speed"] == 2.0
+
+
+def test_scripted_driver_decide_again_does_not_double_step_lat_target():
+    drv = scripted_driver.ScriptedDriver(probe=None, log_path=None)  # type: ignore[arg-type]
+    drv.lat_target = 0.0
+    drv.lat_pending = None
+    # Single-frame lateral outlier (+0.8 m > 0.3 m) alongside a passable blocker that triggers decide_again().
+    s = {
+        "objects": [
+            {"class": "parking", "fwd": 15.0, "left": 0.0, "near_fwd": 12.5, "near_left": 0.0,
+             "yaw_rel_deg": 0.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 0.0},
+        ],
+        "lanes": {"centre_left": 0.8, "width": 3.5},
+        "lights": [],
+        "labels": None,
+    }
+    drv.look = lambda fd: s  # type: ignore[method-assign]
+    rep = {
+        "status": {"sim_time": 10.0, "speed_mps": 5.0, "step": 200},
+        "observe": {"nav": {"route_points_ego": [[5.0, 0.0], [15.0, 0.0], [30.0, 0.0]]}},
+        "frames_dir": "",
+    }
+    drv.decide(rep)
+    assert drv.pass_state is not None  # confirms decide_again() ran
+    assert drv.lat_target == 0.0       # must NOT self-confirm the single-frame outlier in one tick
+    assert drv.lat_pending == 0.8

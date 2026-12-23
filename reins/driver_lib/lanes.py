@@ -10,7 +10,7 @@
 
 markings(): resamples the camera onto a flat-road grid in front of the car (a bird's-eye view, IPM),
 finds paint (bright or yellow stripes narrower than ~0.4 m) and fits one straight line per marking
-over fwd 4-20 m. Each line: left offset at fwd 0 (m), slope (rad, + = bends to your left), colour
+over fwd 4-20 m. Each line: left offset at fwd 0 (m), slope (d(left)/d(fwd), + = bends to your left), colour
 (white / yellow), coverage (share of the range with paint: dashed lines are low, solid high).
 The lane you are in is bounded by the nearest line on each side: centre_left is its middle (+ = the
 centre is to your left), width its width, heading_deg the mean slope (+ = the lane turns left
