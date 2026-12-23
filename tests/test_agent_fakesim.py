@@ -1048,16 +1048,16 @@ def test_map_first_session(make_session, tmp_path, monkeypatch):
     assert "no such file" in c.call("apply_plan", map="nope.txt", **plan)["error"]
 
     (code / "m.txt").write_text(draft + "\nCHECKED: CAM_FRONT, nothing on the road\n")
-    assert (tmp_path / "frames" / "frame_00000" / "CAM_FRONT_full.jpg").is_file()   # whatever code.full_res_frames says
-    assert "full_jpg" in (tmp_path / "frames" / "cameras.json").read_text()
+    assert (s.out / "frames" / "frame_00000" / "CAM_FRONT_full.jpg").is_file()   # whatever code.full_res_frames says
+    assert "full_jpg" in (s.out / "frames" / "cameras.json").read_text()
     bad = c.call("apply_plan", map="m.txt", waypoints=[[3, 0]], ticks=5)
-    assert bad["ok"] is False and not list((tmp_path / "maps").glob("step_*"))      # archived only when it ran
+    assert bad["ok"] is False and not list((s.out / "maps").glob("step_*"))      # archived only when it ran
     r = c.call("apply_plan", map=str(code / "m.txt"), percept=True, **plan)
     assert r["ok"] and r["map"][0].startswith("MAP step=5 DRAFT")     # the next draft comes with the result
     c.call("percept")
     stale = c.call("tick", n=2, map="m.txt")
     assert stale["ok"] is False and "of step 0 and the car is now at step 5" in stale["error"]
-    assert (tmp_path / "maps" / "step_00000.txt").read_text().startswith("MAP step=0")
+    assert (s.out / "maps" / "step_00000.txt").read_text().startswith("MAP step=0")
     assert "map=<path>" in c.call("help")["commands"]
     service.fail = {"/segment"}                                       # a dead model never blocks the look
     (code / "m.txt").write_text(draft.replace("step=0", "step=5") + "\nCHECKED: CAM_FRONT\n")
@@ -1136,13 +1136,13 @@ def test_map_first_lidar_session(make_session, tmp_path, monkeypatch, refine):
             assert word not in text, text[max(0, text.find(word) - 300):text.find(word) + 50]
     assert [cam["id"] for cam in c.call("get_state")["state"]["ego_body"]["cameras"]] == [
         "CAM_FRONT", "CAM_BACK"] + [f"TFV6_{i}" for i in range(1, 7)]
-    for root in (tmp_path / "frames", code):
+    for root in (s.out / "frames", code):
         for f in root.rglob("*"):
             assert "lidar" not in f.name.lower() and "radar" not in f.name.lower(), f
             if f.suffix in (".json", ".txt"):
                 text = f.read_text().replace(str(tmp_path), "<session>").lower()
                 assert "lidar" not in text and "radar" not in text, f
-    log = tmp_path / "maps" / "lidar.jsonl"
+    log = s.out / "maps" / "lidar.jsonl"
     if refine:
         # the box at 20 m has no returns, and neither has the road around it: the beams did not get there, so it stays
         rows = [json.loads(x) for x in log.read_text().splitlines()]
@@ -1166,7 +1166,7 @@ def test_map_first_without_the_gate_still_keeps_the_maps(make_session, tmp_path,
     draft = "\n".join(s.c.call("percept")["map"])
     (tmp_path / "code" / "m.txt").write_text(draft + "\nCHECKED: CAM_FRONT\n")
     assert s.c.call("tick", n=1, map="m.txt")["ok"] and s.c.call("tick", n=1)["ok"]
-    assert [p.name for p in (tmp_path / "maps").glob("step_*")] == ["step_00000.txt"]
+    assert [p.name for p in (s.out / "maps").glob("step_*")] == ["step_00000.txt"]
     _finish(s)
     service.srv.shutdown()
 
@@ -1226,7 +1226,7 @@ def test_stop_zone_is_remembered_locked_and_stopped_at(make_session, tmp_path, m
     assert r["result"]["reason"] == "stopped_at" and r["status"]["stop_at"]["point"] == "12 m"
     assert hero.tf.location.y - y0 + 2.44 == pytest.approx(12.0, abs=0.6)
     assert zone(look(seen=False)) is None                             # left behind
-    closed = [json.loads(x) for x in (tmp_path / "maps" / "stop_zones.jsonl").read_text().splitlines()]
+    closed = [json.loads(x) for x in (s.out / "maps" / "stop_zones.jsonl").read_text().splitlines()]
     assert [(z["id"], z["done"]) for z in closed] == [("Z1", True)]
     rows = look(seen=False)                                           # too late to stop there: say so
     refine(rows)
@@ -1271,9 +1271,9 @@ def test_tracking_asks_during_a_burst_and_keeps_ids(make_session, tmp_path, monk
     service.fail = set()
     rows = c.call("percept")["map"]
     assert {r.split()[0] for r in rows if " vehicle;" in r} == ids and not any(r.startswith("!!") for r in rows)
-    log = [json.loads(x) for x in (tmp_path / "maps" / "tracks.jsonl").read_text().splitlines()]
+    log = [json.loads(x) for x in (s.out / "maps" / "tracks.jsonl").read_text().splitlines()]
     assert [r["step"] for r in log] == [0, 10, 20, 30, 40, 50, 55] and [r["ok"] for r in log] == [True] * 5 + [False, True]
-    assert not list((tmp_path / "frames").glob("**/_burst"))             # nothing of it in the driver's frames
+    assert not list((s.out / "frames").glob("**/_burst"))             # nothing of it in the driver's frames
     _finish(s)
     service.srv.shutdown()
 
@@ -1318,7 +1318,7 @@ def test_crossing_names_a_start_and_the_timed_start_is_watched(make_session, tmp
     got = None
     for _ in range(12):
         text = "\n".join(c.call("crossing", **ask)["crossing"])
-        rows = [json.loads(x) for x in (tmp_path / "maps" / "crossings.jsonl").read_text().splitlines()]
+        rows = [json.loads(x) for x in (s.out / "maps" / "crossings.jsonl").read_text().splitlines()]
         got = rows[-1]["asked"]["best"]
         if got:
             break

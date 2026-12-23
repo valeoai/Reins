@@ -713,7 +713,7 @@ def test_map_library_works_in_the_code_tool_without_any_service(tmp_path, servic
     assert "MAP step=40 REFINED" in out and "refined map saved: map=" in out, out
     before = len(s.calls)
     out = run("import sys\nfrom reins.driver_lib import scene\nprint(scene.read(sys.argv[1]))\n")
-    assert "no perception service" in out
+    assert ("no perception service" in out or "code tool: denied" in out) and len(s.calls) == before
     out = run("import os, sys\nos.environ['CARLA_PROBE_PERCEPTION_ADDR'] = '%s'\nfrom reins.driver_lib import scene\n"
               "print(scene.read(sys.argv[1]))\n" % s.addr)
     assert "code tool: denied" in out and len(s.calls) == before
@@ -844,3 +844,41 @@ def test_transfusers_light_box_in_your_lane_is_your_light(tmp_path, service, mon
     m = textmap.load(str(d))
     m.light("green", 30, 1)
     assert "!! YOUR LIGHT" not in m.save(checked="CAM_FRONT")
+
+
+def test_light_doubt_ignores_cross_road_green_and_own_light_ignores_behind_ego():
+    lane = {"width": 3.5, "path": [[-20.0, 0.0], [50.0, 0.0]], "left_lanes": [], "right_lanes": []}
+    t_ahead = {"id": "T1", "cls": "traffic_light", "fwd": 10.0, "left": 0.2, "length_m": 3.0, "width_m": 3.0, "yaw_rel_deg": 0.0, "by": "TransFuser"}
+    t_behind = {"id": "T2", "cls": "traffic_light", "fwd": -8.0, "left": 0.0, "length_m": 3.2, "width_m": 3.2, "yaw_rel_deg": 0.0, "by": "TransFuser"}
+    t_far = {"id": "T3", "cls": "traffic_light", "fwd": 42.0, "left": 0.0, "length_m": 3.2, "width_m": 3.2, "yaw_rel_deg": 0.0, "by": "TransFuser"}
+    m = {"step": 1, "ego": textmap.EGO, "lane": lane, "objects": [t_ahead, t_behind, t_far],
+         "lights": [{"fwd": 18.0, "left": 8.0, "state": "green"}], "checked": "confirmed T1 red"}
+    assert textmap.own_light(m, t_ahead) and not textmap.own_light(m, t_behind) and not textmap.own_light(m, t_far)
+    m["draft_light"] = textmap.draft_light(m)
+    assert m["draft_light"] is not None and textmap.light_doubt(m) is None
+
+
+def test_lidar_only_detects_obstacle_on_stop_line_and_lidar_confirmed_clears_tf_doubt():
+    from reins import lidar as L
+    gnd = np.array([[x, y, 0.0] for x in np.linspace(4, 16, 25) for y in np.linspace(-6, 6, 25)])
+    ped = np.array([[10.0 + dx, dy, z] for dx in np.linspace(-0.5, 0.5, 5) for dy in np.linspace(-0.5, 0.5, 5) for z in (0.35, 0.8, 1.3)])
+    occ = L.Occupancy(np.vstack([gnd, ped]), cell_m=0.5, ground_cell_m=4.0, min_h=0.25, max_h=2.5, cell_returns=2)
+    rules = map_builder.LidarRules.of(yaml.safe_load((Path(__file__).resolve().parents[1] / "reins/config.yaml").read_text())["text_map"])
+    s_road = {"labels": np.full((256, 256), 1, dtype=np.uint8), "classes": ["background", "road", "stop_signs"]}
+    s_stop = {**s_road, "labels": np.full((256, 256), 2, dtype=np.uint8)}
+    stop_box = {"cls": "stop_sign", "fwd": 10.0, "left": 0.0, "length_m": 3.0, "width_m": 3.0, "yaw_rel_deg": 0.0}
+    assert len(map_builder.lidar_only(occ, rules, s_road, [stop_box], textmap.EGO)) == 1
+    assert len(map_builder.lidar_only(occ, rules, s_stop, [], textmap.EGO)) == 1
+    # LiDAR-confirmed TransFuser box must not emit "only TransFuser reports it"
+    tf = [{"cls": "vehicle", "fwd": 15.0, "left": 0.0, "length_m": 4.5, "width_m": 2.0, "yaw_rel_deg": 0.0,
+           "speed_mps": 0.0, "score": 0.5, "by": "TransFuser", "lidar_n": 12}]
+    fused = map_builder.fuse(tf, [])["objects"]
+    assert not fused[0].get("doubt")
+
+
+def test_save_invalid_format_does_not_mutate_map(tmp_path, monkeypatch):
+    monkeypatch.setenv("CARLA_PROBE_CODE_DIR", str(tmp_path))
+    m = textmap.TextMap({"step": 1, "speed_mps": 0.0, "format": "lanes", "objects": [], "lane": {}, "cuts": [], "route": []})
+    with pytest.raises(ValueError, match="unknown format"):
+        m.save(checked="CAM_FRONT", fmt="bogus")
+    assert not m.data.get("checked") and m.data["format"] == "lanes"

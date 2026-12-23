@@ -263,7 +263,7 @@ text_map:
   # LiDAR checkpoint with every call). The daemon keeps each look's cloud with the car's own returns taken out: those
   # inside its body box (ego: above) grown by this much on every side (m).
   lidar_ego_margin_m: 0.3
-  # Check the draft map against that cloud (reins.run --config map-lidar; needs LIDAR=1; map_builder.py lidar_*): a
+  # Check the draft map against that cloud (reins.run --config map-lidar; needs TFV6_LIDAR=1; map_builder.py lidar_*): a
   # TransFuser box with returns in it says so, a road user's box that is empty in clear view with nothing near it is
   # taken off, what stands on the road with no box gets one, and a remembered car the LiDAR still sees says so (an
   # empty place never takes one off). false = the map as without LiDAR. The keys below are read only when it is true.

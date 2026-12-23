@@ -197,8 +197,16 @@ def lanes(s: Dict) -> Dict:
     # follows S-bends that one curve over the whole range would cut; single bad cuts are dropped first
     keep = np.ones(len(fs), bool)
     if len(fs) >= 5:
-        med = np.array([np.median(cs[max(0, i - 2):i + 3]) for i in range(len(cs))])
-        keep = np.abs(cs - med) < 0.3
+        # drop single bad cuts against local linear interpolation of their neighbours, not raw median
+        # (a raw median drops every point on a steep heading or tight curve)
+        pred = cs.copy()
+        for i in range(1, len(fs) - 1):
+            df = fs[i + 1] - fs[i - 1]
+            t = (fs[i] - fs[i - 1]) / df if abs(df) > 1e-6 else 0.5
+            pred[i] = cs[i - 1] + t * (cs[i + 1] - cs[i - 1])
+        keep = np.abs(cs - pred) < 0.35
+        if keep.sum() < 3:
+            keep = np.ones(len(fs), bool)
 
     def local(x, half=5.0):
         d = np.abs(fs[keep] - x)

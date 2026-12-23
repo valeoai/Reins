@@ -70,8 +70,13 @@ def own_motion(waypoints: Sequence[Sequence[float]], v0: float, target: float, p
     """[fwd, left, heading, speed] at every tick after the command, in the ego frame of now. curvature: of its way now
     (1/m, + = left), which says how the front wheels stand."""
     w = np.asarray(waypoints, float).reshape(-1, 2)
+    keep_w = np.concatenate([[True], np.hypot(*np.diff(w, axis=0).T) > 1e-6])
+    if keep_w.sum() >= 2:
+        w = w[keep_w]
     d = w[-1] - w[-2]
-    w = np.vstack([w, w[-1] + np.arange(2.0, 61.0, 2.0)[:, None] * d / max(float(np.hypot(*d)), 1e-6)])
+    dn = float(np.hypot(*d))
+    unit = d / dn if dn > 1e-6 else np.array([1.0, 0.0])
+    w = np.vstack([w, w[-1] + np.arange(2.0, 61.0, 2.0)[:, None] * unit])
     pid = PIDController(pid_cfg)
     ra, wb, lock = pid.rear_axle, pid.wheelbase, pid.max_steer_rad
     n = int(round(seconds / DT))
@@ -136,9 +141,11 @@ def gaps(own: np.ndarray, other: np.ndarray, ego: Dict[str, float], length: floa
     return out
 
 
-def lane_gaps(own: np.ndarray, way: np.ndarray, cum: np.ndarray, ego: Dict[str, float], reach: float) -> Tuple[np.ndarray, np.ndarray]:
+def lane_gaps(own: np.ndarray, way: np.ndarray, cum: np.ndarray, ego: Dict[str, float], reach: float,
+              half_width: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
     """(s, d): d[k, j] = distance of the car's body at tick k to a lane that is full of cars over the first s[j] metres of `way`."""
-    s = np.arange(0.0, min(float(cum[-1]), reach), 1.0)
+    hi = min(float(cum[-1]), reach)
+    s = np.arange(0.0, hi, 1.0) if hi > 0.0 else np.array([0.0])
     w = np.stack([np.interp(s, cum, way[:, 0]), np.interp(s, cum, way[:, 1])], axis=1)
     pts = _outline(ego["front_m"], ego["rear_m"], ego["half_width_m"])
     c, sn = np.cos(own[:, 2]), np.sin(own[:, 2])
@@ -147,7 +154,7 @@ def lane_gaps(own: np.ndarray, way: np.ndarray, cum: np.ndarray, ego: Dict[str, 
     d = np.empty((len(own), len(s)))
     for a in range(0, len(own), 50):                              # blocks, to keep the arrays small
         d[a:a + 50] = ((x[a:a + 50, :, None] - w[None, None, :, 0]) ** 2 + (y[a:a + 50, :, None] - w[None, None, :, 1]) ** 2).min(axis=1)
-    return s, np.minimum.accumulate(np.maximum(0.0, np.sqrt(d) - 1.0), axis=1)
+    return s, np.minimum.accumulate(np.maximum(0.0, np.sqrt(d) - half_width), axis=1)
 
 
 # ------------------------------------------------------------------------------ the others
@@ -166,8 +173,12 @@ class Other:
         self.length, self.width, self.source = length, width, source
         straight = np.array([[x, y], [x + 200.0 * math.cos(heading), y + 200.0 * math.sin(heading)]])
         self.way = straight if way is None or len(way) < 2 else np.asarray(way, float)
+        keep_w = np.concatenate([[True], np.hypot(*np.diff(self.way, axis=0).T) > 1e-6])
+        self.way = self.way[keep_w] if keep_w.sum() >= 2 else straight
         d = self.way[-1] - self.way[-2]
-        self.way = np.vstack([self.way, self.way[-1] + 200.0 * d / max(float(np.hypot(*d)), 1e-6)])
+        dn = float(np.hypot(*d))
+        unit = d / dn if dn > 1e-6 else np.array([math.cos(heading), math.sin(heading)])
+        self.way = np.vstack([self.way, self.way[-1] + 200.0 * unit])
         seg = np.hypot(*np.diff(self.way, axis=0).T)
         self.cum = np.concatenate([[0.0], np.cumsum(seg)])
 
@@ -185,7 +196,9 @@ class Other:
         p = at(s)
         if self.speed < 0.5:
             return np.c_[p, np.full(len(s), self.heading)]
-        d = at(s + 1.5) - at(np.maximum(s - 1.5, 0.0))
+        s_hi = np.minimum(s + 1.5, float(self.cum[-1]))
+        s_lo = np.maximum(s_hi - 3.0, 0.0)
+        d = at(s_hi) - at(s_lo)
         return np.c_[p, np.arctan2(d[:, 1], d[:, 0])]
 
 
@@ -284,17 +297,20 @@ def from_map(objects: Sequence[Dict[str, Any]], trails: Sequence[np.ndarray], la
                 doubt = "it reads as standing in one image only: hold 10 ticks and ask again before you rely on it"
             elif yaw is None:
                 doubt = "its heading is not known: taken to drive your way. Give it one (m.change yaw_rel_deg) first"
-        if k.get("sets_off") and source == "measured" and "speed_mps" not in mine:
+        sets_off = bool(k.get("sets_off") and source == "measured" and "speed_mps" not in mine and o["cls"] != "parking")
+        if sets_off:
             # seen in one image only, but if it is true the way is closed in a second or two
             stands, v, source = False, SETS_OFF_MPS, "image"
             doubt = "it stood, and the last image shows it setting off: do not count on it staying there"
         if stands:
             v = 0.0
         way = way_ahead(x, y, h, trails) if v > 0 else None
-        if way is not None and lane_speed is not None and source != "you":
+        if way is not None and lane_speed is not None and source != "you" and not sets_off:
             lane = lane_speed(way)
-            # In steady traffic the cars before it say more about its speed than its own few boxes do.
-            if lane is not None and (source != "measured" or abs(lane[0] - v) < 2.5):
+            # In steady traffic the cars before it say more about its speed than its own few boxes do,
+            # except when a single-image reading looks markedly slower (e.g. braking/accelerating).
+            if lane is not None and ((source == "lane") or (source == "measured" and abs(lane[0] - v) < 2.5)
+                                     or (source == "image" and v >= 0.6 * lane[0])):
                 v, source = (0.3 * v + 0.7 * lane[0] if source == "measured" else lane[0]), "steady"
         halt = halt_ahead(x, y, h, k.get("n"), not k.get("sets_off")) if halt_ahead is not None and group == "vehicle" and not told and 0.0 < v < ROLLS_MPS else None
         if halt is not None and halt < v ** 2 / (2 * HALT_DECEL) - AT_LINE_M:
@@ -422,6 +438,13 @@ class Check:
             else:
                 g, beside = self._passing(i, t, wait, 0)
                 worst = min(float(self._passing(i, t, wait, q)[0].min()) for q in (-1, 1))
+                if wait > 0:
+                    tw = np.arange(0, min(wait + first, self.n))
+                    if len(tw):
+                        gw = float(gaps(np.repeat(self.own[:1], len(tw), axis=0), self._poses(i, 0)[tw], self.ego, o.length, o.width).min())
+                        if gw < BARE_M:
+                            worst = min(worst, gw)
+                            g = np.minimum(g, gw)
             k = int(np.argmin(g))
             p, q = own[k], self._poses(i, 0)[t[k]]
             ahead = float((q[0] - p[0]) * math.cos(q[2]) + (q[1] - p[1]) * math.sin(q[2]))     # > 0: it has passed in front of us
@@ -434,7 +457,7 @@ class Check:
                          "behind_it": ahead > 0 and o.source != "unseen", "still": o.speed <= 0, "speed": o.speed, "source": o.source,
                          "spread": SPREAD[o.source] if o.speed > 0 else 0.0, "slack": round(o.slack, 1)})
         rows.sort(key=lambda r: (r["m"], r["worst_m"]))
-        clear = wait + self.last < self.n and all(r["m"] >= STILL_M if r["still"] else r["m"] >= GOOD_M and r["worst_m"] >= BARE_M for r in rows)
+        clear = bool(len(t)) and wait + self.last < self.n and all(r["m"] >= STILL_M if r["still"] else r["m"] >= GOOD_M and r["worst_m"] >= BARE_M for r in rows)
         return {"wait": wait, "rows": rows, "clear": clear, "m": min([r["m"] for r in rows] or [99.0]), "worst_m": min([r["worst_m"] for r in rows] or [99.0])}
 
     def _passing(self, i: int, t: np.ndarray, wait: int, sign: int) -> Tuple[np.ndarray, Optional[float]]:
@@ -483,13 +506,19 @@ class Check:
         o = self.others[i]
         v = o.speed + sign * SPREAD["unseen"]
         if ("lane", i) not in self._memo:
-            s, d = lane_gaps(self.own[:self.last + 2], o.way, o.cum, self.ego, o.length / 2 + (o.speed + SPREAD["unseen"]) * HORIZON_S + 1.0)
+            s, d = lane_gaps(self.own[:self.last + 2], o.way, o.cum, self.ego,
+                             o.length / 2 + (o.speed + SPREAD["unseen"]) * HORIZON_S + 1.0, half_width=max(1.0, o.width / 2))
             k = np.hypot(self.own[:self.last + 2, None, 0] - o.way[None, :-1, 0], self.own[:self.last + 2, None, 1] - o.way[None, :-1, 1]).argmin(axis=1)
             seg = np.diff(o.way, axis=0)[k]
+            seg_len = np.maximum(np.hypot(*seg.T), 1e-6)
             off = self.own[:self.last + 2, :2] - o.way[k]
-            beside = np.abs(off[:, 1] * seg[:, 0] - off[:, 0] * seg[:, 1]) / np.maximum(np.hypot(*seg.T), 1e-6)
-            # in the lane and along it: what matters then is the speed (_joined), not where the cars could be
-            d[(np.cos(np.arctan2(seg[:, 1], seg[:, 0]) - self.own[:self.last + 2, 2]) > 0.87) & (beside < 1.2) & (np.arange(len(d)) > 10)] = 99.0
+            beside = np.abs(off[:, 1] * seg[:, 0] - off[:, 0] * seg[:, 1]) / seg_len
+            ego_s = o.cum[k] + np.clip((off[:, 0] * seg[:, 0] + off[:, 1] * seg[:, 1]) / seg_len, 0.0, seg_len)
+            # in the lane and along it: mask only unseen-stream positions still behind ego (_joined checks speed);
+            # an unseen stream that has already reached or overtaken the merge point must never be masked out.
+            aligned = (np.cos(np.arctan2(seg[:, 1], seg[:, 0]) - self.own[:self.last + 2, 2]) > 0.87) & (beside < 1.2) & (np.arange(len(d)) > 10)
+            behind_ego = s[None, :] < (ego_s[:, None] - self.ego["rear_m"])
+            d[aligned[:, None] & behind_ego] = 99.0
             self._memo[("lane", i)] = (s, d)
         s, d = self._memo[("lane", i)]
         j = np.searchsorted(s, o.length / 2 + v * DT * t, side="right") - 1
@@ -518,8 +547,8 @@ class Check:
                     out[i] = float(d[0, np.clip(np.searchsorted(s, o.length / 2 + o.speed * DT * t[-1], side="right") - 1, 0, len(s) - 1)])
             elif o.source != "image" or math.hypot(o.x, o.y) < OCCLUDED_M:          # one image, far off: its place and speed say nothing
                 g = gaps(own, self._poses(i, 0)[t], self.ego, o.length, o.width)
-                # nearest at the first moment and then going away: it passes whatever we do, and says nothing about standing here
-                past = unseen and o.speed > 2.0 and int(g.argmin()) <= 1 and g[-1] > 3.0
+                # nearest at the first moment and then going away: it passes whatever we do, unless it already hits (0.0 m) at t=a
+                past = unseen and o.speed > 2.0 and g[0] > 0.0 and int(g.argmin()) <= 1 and g[-1] > 3.0
                 out[i] = float(g[min(6, len(g) - 1):].min()) if past else float(g.min())
         return out
 
@@ -545,7 +574,7 @@ class Check:
 def _leaves_strip(check: Check, own: np.ndarray, by: float = LEAVES_M) -> np.ndarray:
     """At each tick: is the body, on either side, more than `by` outside the strip it stands in now?"""
     half = check.ego["half_width_m"]
-    return np.abs(own[:, 1]) + check.ego["front_m"] * np.abs(np.sin(own[:, 2])) + half * np.cos(own[:, 2]) > half + by
+    return np.abs(own[:, 1]) + check.ego["front_m"] * np.abs(np.sin(own[:, 2])) + half * np.abs(np.cos(own[:, 2])) > half + by
 
 
 def _runs_beside(check: Check, own: np.ndarray, o: Other) -> bool:
@@ -611,7 +640,7 @@ def room_at(pose: np.ndarray, tick: int, cars: Sequence[Other], ego: Dict[str, f
     bodies = [_swung(pose[None, :3], math.radians(a)) for a in (0.0, -swing, swing)]
     for o in cars:
         dv = SPREAD[o.source]
-        lo = max(0.0, (o.speed - dv) * tick * DT - o.slack)
+        lo = 0.0 if o.source == "unseen" else max(0.0, (o.speed - dv) * tick * DT - o.slack)
         hi = min(float(o.cum[-1]), (o.speed + dv) * HORIZON_S + o.slack + o.length)
         if o.halt is not None:                    # it stands there from then on
             hi = min(hi, o.halt)
@@ -646,12 +675,21 @@ def waiting_place(option: Dict[str, Any], others: Sequence[Other], ego: Dict[str
     place ahead has more room than where the car stands."""
     top = option["found"]["wait_at"]
     go = Check(drive(option["waypoints"], MOVE_UP_MPS), others, ego, top)
+    top_c = min(top, float(go.cum[-1]))
     cars = [o for o in go.others if o.speed > 3.0 and not _guess(o)]
-    beyond, d, most = None, top, 0.0
+    beyond, d, most = None, top_c, 0.0
     while d > 0.8:
         k = min(int(np.searchsorted(go.cum, d)), go.n - 1)
         m, oid, straight = room_at(go.own[k], k, cars, ego, _swing(d))
         if m >= GOOD_M:
+            # if we backed off from an unsafe place just ahead, also check +0.5 m stopping overshoot stays clear
+            if beyond is not None and d + 0.5 <= top_c:
+                ko = min(int(np.searchsorted(go.cum, d + 0.5)), go.n - 1)
+                mo, _, _ = room_at(go.own[ko], ko, cars, ego, _swing(d + 0.5))
+                if mo < BARE_M:
+                    most = max(most, m)
+                    d -= 0.5
+                    continue
             return {"at": d, "go": go, "tick": k, "beyond": beyond, "safer": True}
         beyond, most = beyond or (oid, round(m, 2), round(straight, 2), round(_swing(d), 1)), max(most, m)
         d -= 0.5

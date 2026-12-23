@@ -19,7 +19,7 @@ bash scripts/setup.sh --bev           # CARLA 0.9.15 (reused if found), Bench2Dr
 # 2. Check your agent CLI, without CARLA: the isolation preflight on a fake simulator (costs cents).
 .venv/bin/reins check-agent claude     # the CLI's default model; --model to choose one
 
-# 3. Start the perception tools in the background (configs depseg, bev), then drive.
+# 3. Start the perception tools in the background (configs depseg, bev, map, map-lidar), then drive.
 bash scripts/start_perception.sh
 .venv/bin/reins run 25378 --agent claude --model claude-opus-5-5 --config cam
 .venv/bin/reins batch benchmark/routes/dev10.txt --agent codex --model gpt-6.2-sol --config cam
@@ -54,7 +54,7 @@ See `benchmark/TAIL2DRIVE.md`.
 | `--config` | The agent gets | Extra setup |
 |---|---|---|
 | `map` | a draft **text map** with every percept, made by the daemon from TransFuser v6 and SAM 3 + Depth Pro 2 (road, lanes, road users with their gaps, lights, stop zones, doubts); a library to refine it with code (`reins/map_lib`, no models); **no perception service** of its own | as `bev` |
-| `map-lidar` | the same, with LEAD's two LiDARs and four radars for the daemon's TransFuser (its LiDAR checkpoint), and the draft checked against the LiDAR. The agent never gets a return | as `bev`, with `BEV_CHECKPOINT=<LEAD's noradar_resnet34>` |
+| `map-lidar` | the same, with LEAD's two LiDARs and four radars for the daemon's TransFuser (its LiDAR checkpoint), and the draft checked against the LiDAR. The agent never gets a return | `bash scripts/setup_bev.sh --lidar`, then `BEV_CHECKPOINT=third_party/lead/outputs/checkpoints/noradar_resnet34 bash scripts/start_perception.sh` |
 
 Every decision has three steps: the daemon's draft, the agent's refined map (written by its own
 code), and a command that names the refined map (`map=`). The daemon refuses a moving command
@@ -76,7 +76,7 @@ TransFuser reads them. Runs with and without the LiDAR are different measurement
 | `--agent` | CLI | Auth |
 |---|---|---|
 | `claude` | [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`) | your `claude` login, or `ANTHROPIC_API_KEY` |
-| `codex` | [Codex CLI](https://github.com/openai/codex) (`codex`) | `$CODEX_HOME/auth.json` (`~/.codex/auth.json`), or `OPENAI_API_KEY` |
+| `codex` | [Codex CLI](https://github.com/openai/codex) (`codex`, >= 0.178) | `$CODEX_HOME/auth.json` (`~/.codex/auth.json`), or `OPENAI_API_KEY` |
 | `gemini` | Antigravity CLI (`agy`) | `$AGY_HOME` (`~/.gemini/antigravity-cli`), or `GEMINI_API_KEY` |
 
 **How it works for any family.** The agent's CLI starts with **all of its built-in tools
@@ -84,7 +84,7 @@ disabled** (no shell, no file access, no web) and one MCP server, `carla`
 (`../reins/mcp_server.py`), with four tools:
 
 - `probe`: one command to the paused simulator (`status`, `percept`, `apply_plan`, ...).
-- `read`: the three driver documents, or an image the probe returned.
+- `read`: the driver documents (`driving_loop`, `driving_guide`, `protocol`, and `map_first`), an image the probe returned, or a `.txt`/`.json` file in your code directory.
 - `write_script` and `run_script`: Python in a private code directory, run confined to the
   session's frames and the configuration's perception service.
 

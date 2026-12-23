@@ -107,7 +107,9 @@ PYTHONDONTWRITEBYTECODE = "1"
             return
         if item_type != "mcp_tool_call" or item.get("server") != "carla":
             label = item_type if isinstance(item_type, str) and item_type else "unknown"
-            if label in TOOLS:
+            if label == "tool_call" and isinstance(item.get("tool"), str) and item.get("tool"):
+                label = f"tool_call:{item['tool']}"
+            elif label in TOOLS:
                 label = f"external:{label}"
             yield Event(label)
             return

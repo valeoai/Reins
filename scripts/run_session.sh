@@ -132,7 +132,12 @@ fi
 # MAP_PERCEPTION_ADDR itself and gives the driver a draft text map with every percept.
 if [ "${MAP_FIRST:-0}" = 1 ]; then
     : "${MAP_PERCEPTION_ADDR:?MAP_FIRST=1 needs MAP_PERCEPTION_ADDR=host:port (a running perception service)}"
-    map_set() { sed -i -E "/^text_map:/,/^[a-z]/ s|^  $1:.*|  $1: $2|" "$SESSION_DIR/config.yaml"; }
+    map_set() {
+        local val="${2//\\/\\\\}"
+        val="${val//&/\\&}"
+        val="${val//|/\\|}"
+        sed -i -E "/^text_map:/,/^[a-z]/ s|^  $1:.*|  $1: $val|" "$SESSION_DIR/config.yaml"
+    }
     map_set enabled true
     map_set perception_addr "\"$MAP_PERCEPTION_ADDR\""
     [ -z "${MAP_SOURCES:-}" ] || map_set sources "[${MAP_SOURCES}]"
@@ -140,7 +145,11 @@ if [ "${MAP_FIRST:-0}" = 1 ]; then
     [ -z "${MAP_GATE:-}" ] || map_set gate "$([ "$MAP_GATE" = 1 ] && echo true || echo false)"
     [ -z "${MAP_TRACKS:-}" ] || map_set track_every_ticks "$MAP_TRACKS"
     [ -z "${MAP_STOP_ZONES:-}" ] || map_set stop_zones "$([ "$MAP_STOP_ZONES" = 1 ] && echo true || echo false)"
-    # MAP_LIDAR=1 (reins.run --config map-lidar; needs LIDAR=1, i.e. TFV6_LIDAR=1 for the agent): check the draft against the LiDAR
+    # MAP_LIDAR=1 (reins.run --config map-lidar; implies TFV6_LIDAR=1 and TFV6_CAMERAS=1): check the draft against the LiDAR
+    if [ "${MAP_LIDAR:-0}" = 1 ]; then
+        export TFV6_LIDAR=1
+        export TFV6_CAMERAS=1
+    fi
     [ -z "${MAP_LIDAR:-}" ] || map_set lidar_refine "$([ "$MAP_LIDAR" = 1 ] && echo true || echo false)"
 fi
 # PID_LONG / PID_MAX_THROTTLE: the plan controller's longitudinal setting (tools/controller_model.json)

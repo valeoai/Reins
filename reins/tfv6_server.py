@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import io
 import json
 import math
@@ -76,10 +77,10 @@ try:                    # LEAD's interpreter. The payload helpers below need onl
     BEV_NAMES = [c.name.lower() for c in sorted(TransfuserBEVSemanticClass, key=lambda c: c.value)]
     LEAD_MISSING: Optional[ImportError] = None
 except ImportError as e:
+    BOX_NAMES = {}
+    BEV_NAMES = []
     LEAD_MISSING = e
 
-BOX_NAMES = {c.value: c.name.lower() for c in TransfuserBoundingBoxClass}
-BEV_NAMES = [c.name.lower() for c in sorted(TransfuserBEVSemanticClass, key=lambda c: c.value)]
 MAX_BODY_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_PIXELS = 4096 * 4096
 REQUEST_TIMEOUT_S = 60.0
@@ -222,7 +223,7 @@ class LeadLidar:
                     if radar and c.duplicate_radar_near_ego:
                         near = pc[np.linalg.norm(pc[:, :2], axis=1) < c.duplicate_radar_radius]
                         pc = np.concatenate([pc, np.concatenate([near] * c.duplicate_radar_factor, axis=0)], axis=0)
-                out.append(np.concatenate([pc, np.ones((pc.shape[0], 1), dtype=pc.dtype) * i], axis=1))
+                    out.append(np.concatenate([pc, np.ones((pc.shape[0], 1), dtype=pc.dtype) * i], axis=1))
         return np.concatenate(out, axis=0) if out else np.zeros((0, 4), dtype=np.float32)
 
     def raster(self, lidar: Dict[str, Any]) -> Tuple[np.ndarray, Dict[str, int]]:
@@ -264,16 +265,18 @@ class TFv6:
         return torch.tensor(chw, dtype=torch.float32, device=self.device)[None]
 
     def _lidar(self, lidar: Optional[Dict[str, Any]]) -> Tuple["torch.Tensor", Dict[str, Any]]:
-        note = lidar_note(self.checkpoint, self.uses_lidar, lidar)
-        if not self.uses_lidar:
+        uses_lidar = bool(getattr(self, "uses_lidar", False))
+        note = lidar_note(getattr(self, "checkpoint", ""), uses_lidar, lidar)
+        if not uses_lidar:
             return torch.zeros((1, 1, 1, 1), device=self.device), note             # unused in LTF mode
         r, info = self.lidar.raster(lidar)
         return torch.tensor(r, dtype=torch.float32, device=self.device), {**note, "lidar": info}
 
-    @torch.inference_mode()
     def scene(self, bgr: np.ndarray, score_min: float = 0.3, lidar: Optional[Dict[str, Any]] = None) -> dict:
         raster, note = self._lidar(lidar)
-        with self.lock:
+        ctx = torch.inference_mode()
+        cm = ctx if hasattr(ctx, "__enter__") else contextlib.nullcontext()
+        with cm, self.lock:
             one_hot = torch.zeros((1, 6), device=self.device); one_hot[0, 3] = 1.0      # "lane follow"
             data = {
                 "rgb": self._rgb(bgr),
@@ -339,7 +342,8 @@ def make_handler(m: TFv6):
         def do_GET(self):
             if self.path == "/health":
                 self._send(200, {"ok": True, "model": "tfv6", "checkpoint": os.path.basename(m.checkpoint.rstrip("/")),
-                                 "classes": sorted(BOX_NAMES.values()), "bev_classes": BEV_NAMES, "lidar": m.uses_lidar})
+                                 "classes": sorted(BOX_NAMES.values()), "bev_classes": BEV_NAMES,
+                                 "lidar": bool(getattr(m, "uses_lidar", False))})
             else:
                 self._send(404, {"ok": False, "error": "unknown path"})
 
@@ -356,7 +360,7 @@ def make_handler(m: TFv6):
                 if not isinstance(body, dict):
                     raise _BadRequest(400, "request body must be a JSON object")
                 if body.get("lidar_probe") and "image_b64" not in body:
-                    return self._send(200, {"ok": True, "lidar_used": m.uses_lidar})
+                    return self._send(200, {"ok": True, "lidar_used": bool(getattr(m, "uses_lidar", False))})
                 img_b64 = body.get("image_b64")
                 if not isinstance(img_b64, str) or not img_b64:
                     raise _BadRequest(400, "missing or invalid image_b64")
@@ -378,7 +382,8 @@ def make_handler(m: TFv6):
                     raise _BadRequest(400, "score_min must be a finite number") from exc
                 if not math.isfinite(score_min):
                     raise _BadRequest(400, "score_min must be finite")
-                out = m.scene(bgr, score_min, body.get("lidar"))
+                lidar = body.get("lidar")
+                out = m.scene(bgr, score_min) if lidar is None else m.scene(bgr, score_min, lidar)
                 out.update({"ok": True, "ms": round((time.time() - t0) * 1000, 1)})
                 self._send(200, out)
             except _BadRequest as e:

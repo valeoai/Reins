@@ -512,6 +512,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             if rig is not None:
                 rig.destroy()
                 setattr(self, attr, None)
+        mb = getattr(self, "_map_builder", None)
+        if mb is not None:
+            try:
+                mb.log_zones()
+            except Exception:
+                pass
+            if getattr(mb, "_pool", None) is not None:
+                mb._pool.shutdown(wait=False, cancel_futures=True)
         for f in (getattr(self, "_cmd_log", None), getattr(self, "_traj_log", None), getattr(self, "_decisions_jsonl", None),
                   getattr(self, "_decisions_txt", None), getattr(self, "_score_log", None),
                   getattr(self, "_pred_log", None), getattr(self, "_truth_traj", None)):
@@ -745,18 +753,20 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             n_coll = len(self._collisions)
         if a["stop_on_collision"] and n_coll > a["coll0"]:
             return "collision"
-        if self._start is not None and self._start["aborted"] and self._ego["speed"] < self._stopped_speed:
+        start = getattr(self, "_start", None)
+        stop = getattr(self, "_stop", None)
+        if start is not None and start["aborted"] and self._ego["speed"] < self._stopped_speed:
             return "aborted"
-        if ((a.get("to_stop") or a.get("event") == "plan_done") and self._stop is not None and self._stop.braking
+        if ((a.get("to_stop") or a.get("event") == "plan_done") and stop is not None and stop.braking
                 and self._stopped_run >= self._stop_wait):
             return "stopped_at"
-        if self._start is not None and self._stop is None and self._mode == "plan" and self._plan_done and self._ego["speed"] > 1.0:
+        if start is not None and stop is None and self._mode == "plan" and self._plan_done and self._ego["speed"] > 1.0:
             return "plan_end"                              # out of the crossing and rolling: the next plan comes before it brakes in the lane
         if a["kind"] == "ticks":
-            if (a["ticks"] >= a["n"] and a.get("to_stop") and self._stop is not None and self._mode == "plan"
-                    and (self._stop.braking or self._stop.remaining_m < NEARLY_M) and a["ticks"] < a["n"] + NEARLY_TICKS):
+            if (a["ticks"] >= a["n"] and a.get("to_stop") and stop is not None and self._mode == "plan"
+                    and (stop.braking or stop.remaining_m < NEARLY_M) and a["ticks"] < a["n"] + NEARLY_TICKS):
                 # a step or two before the stop point: it stops there first, as a car that still rolls can do nothing else next
-                return "stopped_at" if self._stop.braking and self._stopped_run >= self._stop_stand else None
+                return "stopped_at" if stop.braking and self._stopped_run >= self._stop_stand else None
             return "ticks" if a["ticks"] >= a["n"] else None
         if a["kind"] == "frame":
             return "frame" if self.step >= a["target"] else None
@@ -780,7 +790,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             result: Dict[str, Any] = {"reason": reason, "ticks_advanced": a["ticks"]}
             if a.get("notices"):
                 result["notices"] = a["notices"]
-            if reason == "aborted":
+            if self._start is not None and self._start["aborted"]:
                 result["aborted"] = self._start["aborted"]
             if reason == "plan_end":
                 result["what_now"] = "the crossing is driven and the car still rolls: give the next plan along this lane now, at the speed of its traffic. Without one it brakes, and the cars behind drive into it"
@@ -813,6 +823,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 self._write_decision_result(self._pending_decision, {"reason": reason, "ticks_advanced": a["ticks"]})
                 self._pending_decision = None
             self._log({"event": "advance_done", "reason": reason, "ticks": a["ticks"]})
+            if reason == "aborted":
+                self._start = None
+                self._stop = None
+                self._plan_world = None
+                self._mode = "hold"
         finally:
             self._advance = None
 
@@ -1021,12 +1036,15 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         """(where to stop, the plan lengthened past it) for apply_plan's stop_at. Raises ValueError."""
         if not self._stop_at_on():
             raise ValueError("not available in this session")
-        if target_speed is None or float(target_speed) < 0.5:
+        if target_speed is None or not (float(target_speed) >= 0.5):
             raise ValueError("give target_speed, the speed of the approach (at least 0.5 m/s): the braking at the point is automatic. "
                              "To stop right now use hold")
-        # The plan as driven from here: past waypoints are skipped as the controller does, and it goes on
+        # The plan as driven from here: past waypoints (behind ego) are skipped as the controller does, and it goes on
         # straight beyond its last point, so that it never runs out before the stop.
-        pts = np.vstack([np.zeros((1, 2)), wps[int(np.argmin(np.linalg.norm(wps, axis=1))):]])
+        i0 = int(np.argmin(np.linalg.norm(wps, axis=1)))
+        while i0 + 1 < len(wps) and wps[i0, 0] <= 0.0:
+            i0 += 1
+        pts = np.vstack([np.zeros((1, 2)), wps[i0:]])
         pts = pts[np.concatenate([[True], np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-3])]
         if len(pts) < 2:
             raise ValueError("the waypoints do not lead anywhere")
@@ -1094,7 +1112,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 raise ValueError(refused)
             if data is None:
                 raise ValueError("it reads the .json that save() of lib/textmap.py writes beside your .txt, and there is none: correct the map with textmap and save() it")
-            found = json.loads(data)
+            try:
+                found = json.loads(data)
+            except ValueError as e:
+                raise ValueError(f"refined map .json is not valid JSON: {e}") from None
+            if not isinstance(found, dict) or found.get("step") != self.step:
+                raise ValueError(f"refined map .json does not match step {self.step}: re-save with textmap.save()")
+            if self._map_builder.zones is not None:
+                found["stop_zones"] = drafted.get("stop_zones") or []
         kept = {(o.get("track") or {}).get("n") for o in found["objects"]}
         dropped = [o["track"]["n"] for o in draft if o.get("track") and o["track"]["n"] not in kept]
         still = {r["n"] for r in found.get("remembered") or []}
@@ -1107,7 +1132,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         others = b.others(found["objects"], [*dropped, *gone])
         holds = [f"your map shows a {d['state'].upper()} light. If it is for your lane, do not go, whatever the times below say."
                  for d in found.get("lights") or [] if str(d["state"]).lower() in ("red", "yellow", "amber")][:1]
-        holds += [f"{z['id']} is NOT DONE: stop there first (stop_at={z['id']}), then ask again from there." for z in found.get("stop_zones") or []
+        holds += [f"{z['id']} is NOT DONE: stop there first (stop_at={z['id']}), then ask again from there."
+                  for z in (found.get("stop_zones") or [])
                   if z["state"] == "owed" and z["fwd"] > 0.0 and not (z.get("off_route_m") or 0.0) > 4.0][:1]
         advice = xing.advise(wps, target, others, self._ego_body,
                              lambda w, v: xing.own_motion(w, 0.0, v, self._pid_cfg, self._launch, self._plan_interval_s))
@@ -1161,7 +1187,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             if o["cls"] in ("stop_sign", "traffic_light"):
                 continue
             at, k, mine = pose.to_world(float(o["fwd"]), float(o["left"])), o.get("track"), set(o.get("mine") or ())
-            if not k or "speed_mps" in mine:
+            if not k or mine & {"speed_mps", "yaw_rel_deg"}:
                 fixed.append((o, at))
                 dropped += [k["n"]] if k else []
             elif mine:

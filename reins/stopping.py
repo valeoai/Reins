@@ -84,6 +84,9 @@ class _Zone:
     def add(self, x: float, y: float, rng: float, score: float, driven: float, step: int) -> None:
         o = {"x": x, "y": y, "sigma": 0.1 + 0.1 * rng, "score": score, "driven": driven}
         if self.obs and abs(self.obs[-1]["driven"] - driven) < SAME_SPOT_M:
+            # keep the bucket's starting driven anchor so creeping < SAME_SPOT_M still accumulates distinct looks
+            o["driven"] = self.obs[-1]["driven"]
+            o["score"] = max(self.obs[-1]["score"], score)
             self.obs[-1] = o
         else:
             self.obs.append(o)
@@ -212,11 +215,15 @@ class StopZones:
             d, _ = self._closest(z)
             # once done it stays done unless a later look moves the zone well away from where the car stood
             z.done = not z.hidden and d is not None and d <= self.done_m + (0.7 if z.done else 0.0)
-        # What lies next to a line already served is that line, unless it is the better seen of the two: then the
-        # stop was made at a ghost in front of it.
+        # What lies next to a line already served is that line, unless it is the better seen of the two or is an
+        # actively seen zone clearly ahead of the served spot (not a stale missed far-off duplicate).
+        p = self.odo.pose
         for a in [z for z in self._zones if z.done]:
+            fa, _ = p.to_ego(a.x, a.y)
             for b in [b for b in self._zones if not b.done and len(b.obs) <= len(a.obs) and math.hypot(a.x - b.x, a.y - b.y) < SERVED_M]:
-                self._zones.remove(b)
+                fb, _ = p.to_ego(b.x, b.y)
+                if fb <= fa + 1.0 or b.missed > 0:
+                    self._zones.remove(b)
 
     def get(self, zid: str) -> Optional[Dict[str, Any]]:
         return next((v for v in self.view() if v["id"] == str(zid).strip().upper()), None)

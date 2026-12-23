@@ -198,6 +198,15 @@ def tfv6_grid(s: Dict) -> Dict:
     return {**g, "rows": ["".join(r) for r in grid], "blank": "off the road"}
 
 
+def _road_labels(s: Dict) -> np.ndarray:
+    """BEV labels with road users, stop lines and traffic-light bands painted as road (for LiDAR road membership)."""
+    names, lab = list(s["classes"]), np.array(s["labels"])
+    on_road = [i for i, n in enumerate(names)
+               if any(k in n for k in ("vehicle", "walker", "biker", "obstacle", "stop_sign", "traffic_"))]
+    lab[np.isin(lab, on_road)] = names.index("road")
+    return lab
+
+
 def _static_labels(s: Dict) -> np.ndarray:
     """The map with road users painted over as road: they are on the text map as objects, once."""
     names, lab = list(s["classes"]), np.array(s["labels"])
@@ -312,7 +321,7 @@ def fuse(tf: List[Dict], sam: List[Dict], look_m: float = 35.0) -> Dict[str, Any
             t["label"] = sam[j]["label"]
             if d > 1.5:
                 t["doubt"] = f"SAM 3 puts its nearest point at ({sam[j]['near'][0]:.1f},{sam[j]['near'][1]:+.1f}), {d:.1f} m from this box"
-        elif t["cls"] in GROUP and math.hypot(t["fwd"], t["left"]) < look_m and sam is not None:
+        elif t["cls"] in GROUP and math.hypot(t["fwd"], t["left"]) < look_m and sam is not None and not t.get("lidar_n"):
             t["doubt"] = "only TransFuser reports it" + (f" (score {t['score']:.2f})" if t["score"] < 0.6 else "")
         out.append(t)
     for j, o in enumerate(sam):
@@ -370,6 +379,9 @@ def lidar_says(occ: Occupancy, r: LidarRules, box: Dict, grow: float) -> Tuple[O
     n, top = occ.returns(box, grow)
     if n >= r.min_returns:
         return True, "", n, top
+    c = textmap.corners(box)
+    if (c[:, 0] < BEV[0]).any() or (c[:, 0] >= BEV[1]).any() or (c[:, 1] < BEV[2]).any() or (c[:, 1] >= BEV[3]).any():
+        return None, "outside grid", n, top
     rng = math.hypot(float(box["fwd"]), float(box["left"]))
     trust = r.trust_small_m if box.get("cls") in SMALL else r.trust_m
     why = ("a few returns" if n else "far" if rng > trust else "under the beams" if rng < r.blind_m
@@ -419,7 +431,7 @@ def lidar_only(occ: Occupancy, r: LidarRules, s: Dict, objects: Sequence[Dict], 
     """What stands on the road with no box of any model near it: groups of occupied cells of a believable size and
     shape (not a pole, a sign or a fence), well inside TransFuser's road (a pole at the kerb is not), within the range
     the LiDAR is trusted, not cut off by the back edge of the grid. Nearest first."""
-    road = {**s, "labels": _static_labels(s)}
+    road = {**s, "labels": _road_labels(s)}
     out = []
     for c in occ.clusters(r.trust_m):
         f, l = (c["fwd0"] + c["fwd1"]) / 2, (c["left0"] + c["left1"]) / 2
@@ -443,7 +455,10 @@ def lidar_only(occ: Occupancy, r: LidarRules, s: Dict, objects: Sequence[Dict], 
             continue
         o = {"cls": "obstacle", "fwd": _r(f), "left": _r(l), "length_m": _r(length), "width_m": _r(width), "yaw_rel_deg": None,
              "speed_mps": None, "braking": False, "score": None, "by": "LiDAR"}
-        if textmap.gap(o, ego) == 0.0 or any(textmap.poly_gap(textmap.corners(o), textmap.corners(b)) < r.clear_m for b in objects):
+        if textmap.gap(o, ego) == 0.0 or any(
+            textmap.poly_gap(textmap.corners(o), textmap.corners(b)) < r.clear_m
+            for b in objects if b.get("cls") not in textmap.NOT_BODIES
+        ):
             continue
         o["doubt"] = f"only LiDAR reports it ({c['n']} returns up to {c['top']:.1f} m high); no camera model sees it"
         out.append(o)
@@ -619,16 +634,17 @@ class MapBuilder:
         gaps = {o.id: [m for m, _ in self.tracker.spacings(*p.to_world(o.x, o.y), o.heading + p.h)] for o in seen if o.speed > 0}
         return seen + crossing.unseen(seen, trails, gaps, self._lane_speed)
 
-    def _remembered(self, objects: List[Dict], dropped: Sequence[int] = ()) -> List[Dict]:
+    def _remembered(self, objects: List[Dict], dropped: Sequence[int] = (), now: Optional[float] = None) -> List[Dict]:
         """Moving cars that the last image does not show but one shortly before did, where TransFuser does miss cars.
         With the LiDAR check, those it still sees there say so (o["lidar"] True). An empty predicted place never takes
         one off: a car that braked or turned is off its constant-speed prediction, beside or short of it, where the view
         is clear and the box empty, and keeping it for MEMORY_S is the safe side."""
         if self.tracker is None:
             return []
+        ref_t = self.seen_t if now is None else max(self.seen_t, now)
         on_map = {(o.get("track") or {}).get("n") for o in objects} | set(dropped)
-        lost = [(self._followed(k, 0.0, {}), k) for k in self.tracker.tracks
-                if k.group == "vehicle" and k.n not in on_map and 1e-6 < self.seen_t - k.seen <= MEMORY_S and float(np.hypot(*k.s[2:])) >= 3.0]
+        lost = [(self._followed(k, max(0.0, ref_t - k.t), {}), k) for k in self.tracker.tracks
+                if k.group == "vehicle" and k.n not in on_map and 1e-6 < ref_t - k.seen <= MEMORY_S and float(np.hypot(*k.s[2:])) >= 3.0]
         lost = [(o, k) for o, k in lost if MISSED_FROM_M <= math.hypot(o["fwd"], o["left"]) < 60.0]
         if self.lidar is not None:
             for o, k in lost:
@@ -709,6 +725,8 @@ class MapBuilder:
         for o in fused:
             if o.pop("lidar_n", 0):
                 o["by"] += ", LiDAR"
+                if str(o.get("doubt", "")).startswith("only TransFuser reports it"):
+                    o.pop("doubt", None)
         m["notes"] += [f"the LiDAR shows nothing where TransFuser drew a {textmap.WORDS[c]} at fwd {f:.1f}, left {l:+.1f} "
                        f"({d:.0f} m away, in clear view): it is not on this map" for c, f, l, d in said["dropped"]]
         try:                                        # a remembered car the LiDAR still sees is that car, not a new obstacle
@@ -754,13 +772,14 @@ class MapBuilder:
                 said.update(ok=False, error=f"{type(e).__name__}: {e}"[:200])
                 errors.append(f"the LiDAR check failed ({e}): this map is not checked against the LiDAR")
             said["s"] = _r(time.time() - t1, 3)
-        if self.tracker is not None and s is not None:
-            self._follow(tf, step, t, self.odo.pose, look=True)
-            for o in tf:
-                k = o.get("track")
-                if k and (k["known"] or k["flow"] or k["still_s"]):
-                    o["speed_mps"] = k["speed_mps"]
+        if self.tracker is not None:
             m["tracked"] = True
+            if s is not None:
+                self._follow(tf, step, t, self.odo.pose, look=True)
+                for o in tf:
+                    k = o.get("track")
+                    if k and (k["known"] or k["flow"] or k["still_s"]):
+                        o["speed_mps"] = k["speed_mps"]
         if s is not None:
             def from_tfv6():
                 m["lane"] = tfv6_lane(s)
@@ -776,12 +795,13 @@ class MapBuilder:
             fused = fuse(tf, sam_objects(sam))["objects"]
         else:
             fused = tf + (sam_objects(sam) if sam else [])
-            if len(self.sources) == 1:
-                for o in fused:
-                    if o.get("partial"):
-                        o["doubt"] = "cut off by the image edge on " + o["cam"]
-                    elif o.get("smeared"):
-                        o["doubt"] = "its outline on " + o["cam"] + " is unclear, only its nearest point is measured"
+            for o in fused:
+                if o.get("partial"):
+                    o["doubt"] = "cut off by the image edge on " + o["cam"]
+                elif o.get("smeared"):
+                    o["doubt"] = "its outline on " + o["cam"] + " is unclear, only its nearest point is measured"
+                elif (o.get("agree_m") or 0) > 3:
+                    o["doubt"] = f"its depth disagrees with its footprint by {o['agree_m']:.1f} m"
         if occ is not None:
             fused = self._lidar_map(occ, s, fused, m, said, errors)
         m["objects"] = [o for o in fused if math.hypot(o["fwd"], o["left"]) <= self.keep_m]
@@ -795,9 +815,10 @@ class MapBuilder:
             self.zone_lines = [r for r in textmap.zone_lines(m) if not r.startswith(textmap.ASIDE)]
             self.log_zones()
         m["doubts"] = number(m["objects"], self.ego, bool(m.get("tracked")))
-        remembered = self._remembered(m["objects"])
+        remembered = self._remembered(m["objects"], now=t)
+        ref_t = max(self.seen_t, t)
         m["remembered"] = [{"id": o["id"], "n": o["track"]["n"], "fwd": _r(o["fwd"], 1), "left": _r(o["left"], 1), "speed_mps": _r(o["speed_mps"], 1),
-                            "seen_s_ago": _r(self.seen_t - next(k.seen for k in self.tracker.tracks if k.n == o["track"]["n"]), 1)} for o in remembered]
+                            "seen_s_ago": _r(ref_t - next(k.seen for k in self.tracker.tracks if k.n == o["track"]["n"]), 1)} for o in remembered]
         if occ is not None:
             seen = [o["id"] for o in remembered if o["lidar"]]
             m["notes"] += [f"{i} (NOT IN THIS IMAGE): the LiDAR still has returns where it should be now" for i in seen]

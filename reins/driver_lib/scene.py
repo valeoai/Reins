@@ -111,7 +111,7 @@ def _light_clusters(mask: np.ndarray, min_cells: int = MIN_LIGHT_CELLS) -> List[
 
 
 def read(frame_dir: str, score_min: float = 0.3, lidar: Optional[Dict] = None) -> Dict:
-    out = _post(frame_dir, score_min, lidar)
+    out = _post(frame_dir, score_min) if lidar is None else _post(frame_dir, score_min, lidar)
     objs = []
     for o in out.get("boxes") or []:
         if o["length_m"] < 0.2 or o["width_m"] < 0.2:          # degenerate placeholders

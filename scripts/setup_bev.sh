@@ -3,12 +3,20 @@
 # tool only -- its boxes and bird's-eye map, never its plan (reins/tfv6_server.py).
 #
 #   bash scripts/setup_bev.sh            # -> third_party/lead, .venv-bev, the vision-only checkpoint
+#   bash scripts/setup_bev.sh --lidar    # also download noradar_resnet34 (for --config map-lidar)
 #
 # Pinned to what the paper ran, both verified identical to the paper's setup (same boxes and maps on
 # 10 captured frames; byte-identical weights):
 #   LEAD  https://github.com/kesai-labs/lead  branch cvpr2026 @ 730bc1a2
 #   ckpt  https://huggingface.co/ln2697/tfv6  visiononly_resnet34 @ 2b3173e7 (91.6 DS on Bench2Drive)
 set -euo pipefail
+WITH_LIDAR=0
+for arg in "$@"; do
+    case "$arg" in
+        --lidar) WITH_LIDAR=1 ;;
+        *) echo "usage: bash scripts/setup_bev.sh [--lidar]" >&2; exit 2 ;;
+    esac
+done
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TP="$REPO_ROOT/third_party"
 : "${LEAD_COMMIT:=730bc1a2f44d5f28312dd55f0ca958e94a24c038}"
@@ -37,4 +45,12 @@ ad4e36f4371a1dfb063b412de39927bb1b929c6e38e1438b960e76b629fc8bd8  model_0030_1.p
 2fc6cf012f6278e76a5ee7f6e3ca62137208a6d573e5bcd61e376315cf947500  model_0030_2.pth
 SUMS
 )
+if [ "$WITH_LIDAR" = 1 ]; then
+    CK_LIDAR="$TP/lead/outputs/checkpoints/noradar_resnet34"
+    if [ ! -f "$CK_LIDAR/model_0030_0.pth" ]; then
+        uv pip install --python "$V/bin/python" huggingface_hub >/dev/null
+        "$V/bin/python" -c "from huggingface_hub import snapshot_download as s; s('ln2697/tfv6', revision='$TFV6_REVISION', allow_patterns=['noradar_resnet34/*'], local_dir='$TP/lead/outputs/checkpoints')"
+    fi
+    echo "BEV LiDAR checkpoint ready: $CK_LIDAR"
+fi
 echo "BEV segmentation service ready: checkpoint $CK"

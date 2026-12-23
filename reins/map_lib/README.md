@@ -65,6 +65,7 @@ Typical errors: speeds are rough (compare two looks); pedestrians far away are m
 objects show only their near side; lane lines are missed when worn; the map never says what a vehicle
 is about to do or whose turn it is.
 
+<!-- tfv6 -->
 ## Your traffic light
 
 - `YOUR LIGHT, as TransFuser reads it: RED; where your lane stops for it: fwd 1.2..4.6`: TransFuser's reading of
@@ -78,6 +79,8 @@ is about to do or whose turn it is.
 - When the draft says red for your lane, go on green only once you see green on your lane's head, and name it:
   `m.light("green", fwd, left, head="where it hangs, why it is yours")`. A refined map that says green (or drops
   the light) without `head=` gets a `!! YOUR LIGHT` line.
+
+<!-- /tfv6 -->
 
 <!-- lidar -->
 ## The LiDAR check
@@ -98,7 +101,7 @@ still sees where they should be.
 TransFuser is also asked about twice a second while a command runs, and its boxes are linked:
 
 - **A number stays with its road user**: `V12` at this look is `V12` at the next one, for as long as it is not lost
-  from view for more than about 1.6 s. Letters (`Va`, `Vb`) are names for this look only: things only SAM 3 saw, and what you add.
+  from view for more than about 1.6 s. Letters (`Va`, `Vb`, `Xa`, `Ta`) are names for this look only: untracked objects (things only SAM 3 or LiDAR saw, obstacles, lights, and what you add).
 - **Where a speed comes from is written beside it.** `11.2 m/s (measured over 2.5 s)` comes from how far it moved:
   use this one for timing. `9.1 m/s (a guess from one image)` is often off by 2 to 4 m/s either way: before you
   time a gap against such a car, look again half a second later.
