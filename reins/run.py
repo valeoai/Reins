@@ -80,16 +80,25 @@ def healthy(addr, path="/health"):
         return False
 
 
+def _legacy_scene_error_ok(code: int, body: bytes) -> bool:
+    if 400 <= code < 500 and code != 404:
+        return True
+    return code == 500 and b"KeyError" in body and (b"image_b64" in body or b"rig_to_centre_m" in body)
+
+
 def has_scene(addr):
     h = _health_json(addr)
-    if h is not None and "scene_ok" in h:
-        return bool(h["scene_ok"])
+    if h is not None:
+        if h.get("scene_configured") is False:
+            return False
+        if "scene_ok" in h:
+            return bool(h["scene_ok"])
     req = urllib.request.Request(f"http://{addr}/scene", data=b"{}", method="POST")
     try:
         with _no_proxy_opener().open(req, timeout=10) as r:
             return r.status == 200
     except urllib.error.HTTPError as e:
-        return 400 <= e.code < 500 and e.code != 404
+        return _legacy_scene_error_ok(e.code, e.read())
     except OSError:
         return False
 
@@ -97,18 +106,22 @@ def has_scene(addr):
 def is_flexfuser(addr):
     """The scene service behind the perception service is reins/flexfuser_server.py."""
     h = _health_json(addr)
-    if h is not None and "scene_ok" in h:
-        if not h["scene_ok"]:
+    if h is not None:
+        if h.get("scene_configured") is False:
             return False
-        if "scene_model" in h:
-            return h.get("scene_model") == "flexfuser"
+        if "scene_ok" in h:
+            if not h["scene_ok"]:
+                return False
+            if "scene_model" in h:
+                return h.get("scene_model") == "flexfuser"
     req = urllib.request.Request(f"http://{addr}/scene", data=b"{}", method="POST")
     try:
         with _no_proxy_opener().open(req, timeout=10):
             return False
     except urllib.error.HTTPError as e:
-        if 400 <= e.code < 500 and e.code != 404:
-            return b"rig_to_centre_m" in e.read()
+        body = e.read()
+        if _legacy_scene_error_ok(e.code, body):
+            return b"rig_to_centre_m" in body
         return False
     except OSError:
         return False
@@ -298,8 +311,9 @@ def main(argv=None):
             with (session / "driver_stdout.log").open("w") as out:
                 res = subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", "route"],
                                      stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONPATH": str(REPO)})
+            ret = finish(launcher, session, addr, res.returncode, alpasim)
             finished = True
-            return finish(launcher, session, addr, res.returncode, alpasim)
+            return ret
 
         work = Path(tempfile.mkdtemp(prefix="reins-code-"))
         code = work / "code"
@@ -325,8 +339,9 @@ def main(argv=None):
             rc = 1
         shutil.copytree(code, session / "driver_code", dirs_exist_ok=True, symlinks=True)
         code_saved = True
+        ret = finish(launcher, session, addr, rc, alpasim)
         finished = True
-        return finish(launcher, session, addr, rc, alpasim)
+        return ret
     finally:
         if on_main and prev_term is not None:
             signal.signal(signal.SIGTERM, prev_term)

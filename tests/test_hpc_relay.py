@@ -419,3 +419,52 @@ def test_remote_run_retries_timeout_and_ssh_prefix_has_double_dash(tmp_path, mon
     remote = hpc_relay.Remote(prefix, "/code", "/pool", "s1", tmp_path)
     assert remote.run("ready", "s1") == {"ok": True}
     assert len(calls) == 2 and all(t == hpc_mailbox.WAIT_S + 60 for t in calls)
+
+
+def test_start_does_not_spin_on_corrupt_or_empty_next_json(tmp_path, monkeypatch):
+    """Corrupt/empty next.json must sleep and honour deadline instead of tight-spinning."""
+    lane_dir = tmp_path / "lanes" / "0"
+    lane_dir.mkdir(parents=True)
+    (lane_dir / "next.json").write_text("")  # empty / corrupt JSON
+    spec = {"name": "s1", "route": "2091", "benchmark": "bench2drive", "env": {}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(spec)))
+    monkeypatch.setattr(hpc_mailbox, "WAIT_S", 0.15)
+    sleeps = []
+    real_sleep = time.sleep
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        real_sleep(0.05)
+
+    monkeypatch.setattr(hpc_mailbox.time, "sleep", fake_sleep)
+    rc = hpc_mailbox.start(tmp_path, 0, "s1")
+    assert rc == hpc_mailbox.NOT_YET
+    assert 1 <= len(sleeps) <= 10, f"expected bounded sleeps, got {len(sleeps)}"
+
+
+def test_bridge_run_returns_false_and_run_one_skips_300s_wait(tmp_path, monkeypatch):
+    """When Bridge.run() fails before load (cancel or LOAD_TIMEOUT_S), run_one() must skip the 300 s wait."""
+    # Also verify dead rfile attribute was removed
+    b = hpc_mailbox.Bridge(tmp_path / "chk", free_port())
+    assert not hasattr(b, "rfile")
+
+    # Hanging script that never listens on PROBE_PORT
+    hung = tmp_path / "hung.sh"
+    hung.write_text("#!/bin/bash\nexec sleep 60\n")
+    hung.chmod(0o755)
+    monkeypatch.setitem(hpc_mailbox.SESSION_SCRIPTS, "bench2drive", hung)
+    monkeypatch.setattr(hpc_mailbox, "LOAD_TIMEOUT_S", 0.3)
+
+    t0 = time.monotonic()
+    rc = hpc_mailbox.run_one(tmp_path, {"name": "hung1", "route": "2091", "benchmark": "bench2drive", "env": {}})
+    elapsed = time.monotonic() - t0
+    assert rc == -1
+    assert elapsed < 5.0, f"run_one waited too long ({elapsed:.1f}s) instead of skipping 300s wait"
+    ended = json.loads((tmp_path / "sessions" / "hung1" / "relay" / "ended.json").read_text())
+    assert ended["rc"] == -1
+
+    # Also verify Bridge.run() directly returns False on cancel-before-connect
+    s2 = tmp_path / "cancelled_s"
+    b2 = hpc_mailbox.Bridge(s2, free_port())
+    hpc_mailbox.write_atomic(s2 / "relay" / "cancel", "")
+    assert b2.run(lambda: True) is False

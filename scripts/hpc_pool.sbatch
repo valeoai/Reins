@@ -75,7 +75,7 @@ WATCH=$!
 pids=()
 cleanup() {
     kill "${WATCH:-}" 2>/dev/null || true
-    for p in "${pids[@]}"; do
+    for p in ${pids[@]+"${pids[@]}"}; do
         kill "$p" 2>/dev/null || true
     done
 }

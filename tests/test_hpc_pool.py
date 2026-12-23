@@ -288,3 +288,118 @@ def test_hpc_batch_summary_includes_failed_sessions(batch, tmp_path):
     assert batch.summaries, "summary tool should have been invoked"
     last_summary = batch.summaries[-1]
     assert str(s1) in last_summary and str(s2) in last_summary
+
+
+def test_hpc_batch_signal_handling_is_lock_free_and_terminates_children(tmp_path):
+    """Rapid double SIGINT/SIGTERM must not deadlock and must terminate spawned children cleanly."""
+    import signal
+    import time
+
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    (pool / "pool.json").write_text('{"lanes": 2}')
+    child_pid_file = tmp_path / "child.pid"
+
+    # Driver script runs hpc_batch.run() in a real process where fake reins.run sleeps 30s
+    driver = tmp_path / "run_batch.py"
+    driver.write_text(f"""
+import os, subprocess, sys
+from pathlib import Path
+from reins import hpc_batch
+
+pool = Path({str(pool)!r})
+out = Path({str(tmp_path / "out")!r})
+pid_file = Path({str(child_pid_file)!r})
+
+real_popen = subprocess.Popen
+def fake_popen(cmd, **kw):
+    if "reins.run" in cmd:
+        code = f"import os, pathlib, time; pathlib.Path({{str(pid_file)!r}}).write_text(str(os.getpid())); time.sleep(30)"
+        return real_popen([sys.executable, "-c", code], **{{"stdout": kw.get("stdout"), "stderr": kw.get("stderr"), "stdin": kw.get("stdin"), "start_new_session": True}})
+    return real_popen(cmd, **kw)
+
+hpc_batch.subprocess.Popen = fake_popen
+hpc_batch.pool_lanes = lambda _p: 2
+hpc_batch.STAGGER_S = 0.0
+os.environ["HPC_HOST"] = "x"
+os.environ["HPC_CODE"] = "/code"
+os.environ["HPC_POOL"] = str(pool)
+sys.exit(hpc_batch.run(["2001", "2002"], 1, out, ["--agent", "claude", "--config", "cam"], stop_pool=True))
+""")
+
+    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    proc = subprocess.Popen([sys.executable, str(driver)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 10.0
+        while not child_pid_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, f"driver exited early: {proc.stderr.read()}"
+            time.sleep(0.05)
+        assert child_pid_file.exists(), "fake child never started"
+        child_pid = int(child_pid_file.read_text().strip())
+
+        # Send rapid back-to-back SIGINT and SIGTERM (previously deadlocked on non-reentrant procs_lock)
+        proc.send_signal(signal.SIGINT)
+        proc.send_signal(signal.SIGTERM)
+        proc.send_signal(signal.SIGINT)
+        rc = proc.wait(timeout=10)
+        assert rc == 130, f"expected 130 on interrupt, got {rc} (stderr={proc.stderr.read()})"
+        assert not (pool / "stop").exists(), "--stop-pool must be skipped on interrupt"
+
+        # Child process must also be dead
+        time.sleep(0.1)
+        alive = True
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+        assert not alive, f"child {child_pid} was orphaned after SIGINT/SIGTERM"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_hpc_batch_worker_kills_child_spawned_after_stop_event(tmp_path, monkeypatch):
+    """If stop_event is set between worker loop check and active_procs.add(proc), worker kills proc immediately."""
+    import signal
+    import time
+
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    (pool / "pool.json").write_text('{"lanes": 1}')
+    killed = []
+
+    class FakeProc:
+        def __init__(self):
+            self.pid = 424242
+
+        def wait(self, timeout=None):
+            return -15
+
+        def terminate(self):
+            killed.append(("terminate", self.pid))
+
+    def fake_popen(cmd, **kw):
+        if "reins.run" in cmd:
+            # Simulate signal arriving right while Popen is running (before active_procs.add)
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(0.1)
+            return FakeProc()
+        raise AssertionError(f"unexpected Popen {cmd}")
+
+    def fake_killpg(pid, sig):
+        killed.append(("killpg", pid, sig))
+
+    monkeypatch.setattr(hpc_batch.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(hpc_batch.os, "killpg", fake_killpg)
+    monkeypatch.setattr(hpc_batch, "pool_lanes", lambda _p: 1)
+    monkeypatch.setattr(hpc_batch.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0))
+    monkeypatch.setattr(hpc_batch, "STAGGER_S", 0.0)
+    for k, v in (("HPC_HOST", "x"), ("HPC_CODE", "/code"), ("HPC_POOL", str(pool))):
+        monkeypatch.setenv(k, v)
+
+    rc = hpc_batch.run(["2001"], 1, tmp_path / "out", ["--agent", "claude", "--config", "cam"])
+    assert rc == 130
+    assert any(entry[0] == "killpg" and entry[1] == 424242 and entry[2] == signal.SIGTERM for entry in killed), (
+        f"expected immediate killpg(SIGTERM) on newly spawned proc, got {killed}"
+    )

@@ -60,12 +60,12 @@ def _start_http_server(health_payload, scene_status=200, scene_body=b'{"ok": tru
     return srv, addr, state
 
 
-def test_has_scene_and_is_flexfuser_use_health_json_and_never_trust_500(monkeypatch):
+def test_has_scene_and_is_flexfuser_health_and_legacy_fallback(monkeypatch):
     # Ensure broken http_proxy env var does not interfere (ProxyHandler({}) must bypass it)
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
 
-    # 1. Modern server with /health scene_ok & scene_model
+    # 1. Modern server with /health scene_ok, scene_configured & scene_model
     srv, addr, state = _start_http_server({"ok": True, "scene_ok": True, "scene_model": "tfv6"})
     try:
         assert run.healthy(addr) is True
@@ -80,11 +80,41 @@ def test_has_scene_and_is_flexfuser_use_health_json_and_never_trust_500(monkeypa
         assert run.has_scene(addr) is False
         assert run.is_flexfuser(addr) is False
 
-        # 2. Legacy server without scene_ok in /health: HTTP 500/502/503 MUST return False
+        # scene_configured=False short-circuits to False even if /scene would return 200
+        state["health"] = {"ok": True, "scene_configured": False}
+        state["scene_status"] = 200
+        state["scene_body"] = b'{"ok": true}'
+        assert run.has_scene(addr) is False
+        assert run.is_flexfuser(addr) is False
+
+        # 2. Legacy server without scene_ok in /health:
+        #    Real TFv6 / FlexFuser servers return HTTP 500 KeyError on empty {} payload
         state["health"] = {"ok": True}
-        for code in (404, 500, 502, 503):
+        state["scene_status"] = 500
+        state["scene_body"] = b'{"ok": false, "error": "KeyError: \'image_b64\'"}'
+        assert run.has_scene(addr) is True
+        assert run.is_flexfuser(addr) is False
+
+        state["scene_body"] = b'{"ok": false, "error": "KeyError: \'rig_to_centre_m\'"}'
+        assert run.has_scene(addr) is True
+        assert run.is_flexfuser(addr) is True
+
+        # Unreachable upstream / generic 500 MUST return False
+        for body in (
+            b'{"ok": false, "error": "URLError: <urlopen error [Errno 111] Connection refused>"}',
+            b'{"ok": false, "error": "RuntimeError: boom"}',
+            b'{"ok": false, "error": "KeyError: \'other\'"}',
+            b'{"ok": false, "error": "rig_to_centre_m"}',
+        ):
+            state["scene_status"] = 500
+            state["scene_body"] = body
+            assert run.has_scene(addr) is False, f"unexpected 500 accepted: {body!r}"
+            assert run.is_flexfuser(addr) is False, f"unexpected 500 flexfuser: {body!r}"
+
+        # 404 / 502 / 503 MUST return False even if body mentions KeyError/rig_to_centre_m
+        for code in (404, 502, 503):
             state["scene_status"] = code
-            state["scene_body"] = b'{"ok": false, "error": "rig_to_centre_m"}'
+            state["scene_body"] = b'{"ok": false, "error": "KeyError: \'rig_to_centre_m\'"}'
             assert run.has_scene(addr) is False, f"HTTP {code} must not be healthy"
             assert run.is_flexfuser(addr) is False, f"HTTP {code} must not report flexfuser"
 
@@ -97,6 +127,56 @@ def test_has_scene_and_is_flexfuser_use_health_json_and_never_trust_500(monkeypa
         state["scene_body"] = b'{"ok": false, "error": "missing images"}'
         assert run.has_scene(addr) is True
         assert run.is_flexfuser(addr) is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_start_perception_is_ready_matches_legacy_and_health_checks(tmp_path):
+    """scripts/start_perception.sh must use ProxyHandler({}) and match has_scene() legacy KeyError logic."""
+    srv, addr, state = _start_http_server({"ok": True})
+    port = addr.split(":")[1]
+    script = (REPO / "scripts/start_perception.sh").read_text()
+    # Extract everything up to `if is_ready;` so we can call is_ready() directly
+    helper = script.split("if is_ready;", 1)[0] + "\nis_ready\n"
+    helper_path = tmp_path / "check_ready.sh"
+    helper_path.write_text(helper)
+
+    def check(bev="1"):
+        env = {**os.environ, "PERCEPTION_PORT": port, "BEV": bev,
+               "http_proxy": "http://127.0.0.1:1", "HTTP_PROXY": "http://127.0.0.1:1"}
+        env.pop("SCENE_ADDR", None)
+        return subprocess.run(["bash", str(helper_path)], env=env, capture_output=True, text=True).returncode == 0
+
+    try:
+        # Legacy TFv6 KeyError 500 -> ready
+        state["health"] = {"ok": True}
+        state["scene_status"] = 500
+        state["scene_body"] = b'{"ok": false, "error": "KeyError: \'image_b64\'"}'
+        assert check("1") is True
+
+        # Legacy FlexFuser KeyError 500 -> ready
+        state["scene_body"] = b'{"ok": false, "error": "KeyError: \'rig_to_centre_m\'"}'
+        assert check("1") is True
+
+        # URLError 500 / 502 / 503 -> NOT ready when BEV=1, ready when BEV=0
+        state["scene_body"] = b'{"ok": false, "error": "URLError: connection refused"}'
+        assert check("1") is False
+        assert check("0") is True
+
+        for code in (404, 502, 503):
+            state["scene_status"] = code
+            state["scene_body"] = b'{"ok": false, "error": "KeyError: \'image_b64\'"}'
+            assert check("1") is False
+
+        # Modern /health scene_ok and scene_configured
+        state["health"] = {"ok": True, "scene_ok": True}
+        assert check("1") is True
+        state["health"] = {"ok": True, "scene_ok": False}
+        assert check("1") is False
+        state["health"] = {"ok": True, "scene_configured": False}
+        state["scene_status"] = 200
+        assert check("1") is False
     finally:
         srv.shutdown()
         srv.server_close()
@@ -151,6 +231,54 @@ def test_finish_returns_nonzero_on_failure_and_handles_probe_timeout(tmp_path, m
     assert run.finish(FakeLauncher(0), session, "127.0.0.1:8790", 0) == 0
     assert run.finish(FakeLauncher(0), session, "127.0.0.1:8790", 1) == 1
     assert run.finish(FakeLauncher(2), session, "127.0.0.1:8790", 0) == 1
+
+
+def test_run_main_aborts_launcher_if_interrupted_during_finish(tmp_path, monkeypatch):
+    """If SIGTERM/SystemExit interrupts finish(), finally: must still tear down a live launcher."""
+    session = tmp_path / "sess_sig"
+    killed = []
+
+    class StillRunningLauncher:
+        pid = 12345
+
+        def __init__(self):
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else -9
+
+        def wait(self, timeout=None):
+            if self._alive:
+                raise subprocess.TimeoutExpired(["launcher"], timeout or 1)
+            return -9
+
+    launcher = StillRunningLauncher()
+
+    def fake_popen(*args, **kwargs):
+        return launcher
+
+    def fake_probe(addr, *args, **kwargs):
+        if args and args[0] == "status":
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"status": {"access": "sensors"}}), stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    def fake_kill_launcher(proc, sig=signal.SIGKILL):
+        killed.append(sig)
+        proc._alive = False
+
+    def interrupted_finish(*args, **kwargs):
+        raise SystemExit(128 + signal.SIGTERM)
+
+    monkeypatch.setattr(run.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(run, "probe", fake_probe)
+    monkeypatch.setattr(run, "_kill_launcher", fake_kill_launcher)
+    monkeypatch.setattr(run, "finish", interrupted_finish)
+    monkeypatch.setattr(run.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0))
+
+    with pytest.raises(SystemExit) as exc:
+        run.main(["2091", "--agent", "none", "--config", "cam", "--session", str(session)])
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert killed, "launcher must be killed when finish() is interrupted"
 
 
 def test_cli_summarize_dispatches_by_benchmark_and_refuses_mixed(tmp_path, monkeypatch):

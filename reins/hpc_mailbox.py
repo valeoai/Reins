@@ -130,18 +130,15 @@ class Bridge:
         (self.box / "out").mkdir(exist_ok=True)
         self.sent: Dict[str, Tuple[int, int]] = {}
         self.sock: Optional[socket.socket] = None
-        self.rfile = None
         self._buf = bytearray()
 
     def close(self) -> None:
-        for obj in (self.rfile, self.sock):
-            if obj is not None:
-                try:
-                    obj.close()
-                except OSError:
-                    pass
-        self.rfile = None
-        self.sock = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
 
     def ask(self, request: Dict[str, Any], *, check_cancel: bool = True, alive=None,
             timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -212,23 +209,23 @@ class Bridge:
                 continue
         return out
 
-    def run(self, alive) -> None:
+    def run(self, alive) -> bool:
         try:
             if not self.connect(alive):
-                return
+                return False
             first = self.ask({"cmd": "status"}, alive=alive, timeout=LOAD_TIMEOUT_S)  # answered once the route is loaded
             if first is None:
                 if (self.box / "cancel").exists():
                     print("[mailbox] cancelled during route load: shutting the session down", flush=True)
                     self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"}, check_cancel=False, timeout=30.0)
-                return
+                return False
             write_atomic(self.box / "ready.json", json.dumps({"status": first, "files": self.new_files()}))
             last = time.monotonic()
             while alive():
                 if (self.box / "cancel").exists():
                     print("[mailbox] cancelled: shutting the session down", flush=True)
                     self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"}, check_cancel=False, timeout=30.0)
-                    return
+                    return True
                 pending = sorted((f for f in (self.box / "in").glob("*.json") if not (self.box / "out" / f.name).exists()),
                                  key=lambda f: f.name)
                 if not pending:
@@ -236,7 +233,7 @@ class Bridge:
                         print(f"[mailbox] no command for {IDLE_S:.0f} s: shutting the session down", flush=True)
                         self.ask({"cmd": "shutdown", "why": "operator abort: the driver sent nothing for too long"},
                                  check_cancel=False, timeout=30.0)
-                        return
+                        return True
                     time.sleep(POLL_S)
                     continue
                 request = read_json(pending[0])
@@ -248,12 +245,13 @@ class Bridge:
                 if reply is None and (self.box / "cancel").exists():
                     print("[mailbox] cancelled mid-command: shutting the session down", flush=True)
                     self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"}, check_cancel=False, timeout=30.0)
-                    return
+                    return True
                 write_atomic(self.box / "out" / pending[0].name, json.dumps(
                     {"reply": reply, "files": self.new_files(), "daemon_s": round(time.monotonic() - t0, 3)}))
                 last = time.monotonic()
                 if reply is None:
-                    return
+                    return True
+            return True
         finally:
             self.close()
 
@@ -316,8 +314,13 @@ def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
             p = subprocess.Popen(["bash", str(script), spec["route"], str(session)],
                                  env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                Bridge(session, port).run(lambda: p.poll() is None)
-                rc = p.wait(timeout=300)
+                clean = Bridge(session, port).run(lambda: p.poll() is None)
+                if clean:
+                    rc = p.wait(timeout=300)
+                else:
+                    rc = p.poll()
+                    if rc is None:
+                        rc = -1
             except subprocess.TimeoutExpired:
                 rc = -1
             finally:
@@ -442,7 +445,7 @@ def start(pool: Path, k: int, name: str) -> int:
         if existing is not None and existing.get("name") == name:
             write_atomic(relay / "queued", "")
             break
-        if not lane_dir.is_dir() or existing is not None or running is not None:   # job not started, or lane busy
+        if not lane_dir.is_dir() or existing is not None or running is not None or slot.exists() or running_slot.exists():   # job not started, or lane busy
             if time.monotonic() > deadline:
                 return NOT_YET
             time.sleep(1.0)
@@ -450,6 +453,9 @@ def start(pool: Path, k: int, name: str) -> int:
         if not (relay / "spec.json").exists():
             write_atomic(relay / "spec.json", json.dumps(spec))
         if not write_exclusive(slot, json.dumps(spec)):
+            if time.monotonic() > deadline:
+                return NOT_YET
+            time.sleep(1.0)
             continue
         write_atomic(relay / "queued", "")
     return send(session, {"started": True}, [])

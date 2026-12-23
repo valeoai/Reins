@@ -118,18 +118,21 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
     active_procs: Set[subprocess.Popen] = set()
     interrupted = False
 
+    def _kill_proc(proc: subprocess.Popen) -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
     def _terminate_children() -> None:
         stop_event.set()
         with procs_lock:
             procs = list(active_procs)
         for proc in procs:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            _kill_proc(proc)
 
     def worker(i: int) -> None:
         if i > 0 and stagger_s > 0:
@@ -151,6 +154,8 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
                                         start_new_session=True)
                 with procs_lock:
                     active_procs.add(proc)
+                    if stop_event.is_set():
+                        _kill_proc(proc)
                 try:
                     proc.wait()
                 finally:
@@ -166,17 +171,27 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
     if on_main:
         def _on_signal(signum, _frame):
             nonlocal interrupted
+            if interrupted:
+                return
             interrupted = True
-            _terminate_children()
+            stop_event.set()
         for sig in (signal.SIGINT, signal.SIGTERM):
             prev_handlers[sig] = signal.signal(sig, _on_signal)
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_workers)]
+    terminated = False
     try:
         for t in threads:
             t.start()
-        for t in threads:
-            while t.is_alive():
-                t.join(timeout=0.5)
+        while any(t.is_alive() for t in threads):
+            if interrupted and not terminated:
+                _terminate_children()
+                terminated = True
+            for t in threads:
+                if t.is_alive():
+                    t.join(timeout=0.5)
+                    if interrupted and not terminated:
+                        _terminate_children()
+                        terminated = True
     finally:
         if interrupted:
             _terminate_children()
