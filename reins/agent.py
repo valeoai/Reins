@@ -48,6 +48,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from reins import crossing as xing  # noqa: E402
 from reins import geometry as geo  # noqa: E402
+from reins import tokopt  # noqa: E402
+from reins.map_lib import textmap  # noqa: E402
 from reins.bev import box_polygon, lanes_to_polys, render_bev  # noqa: E402
 from reins.gt_dense import DenseRig, camera_model  # noqa: E402
 from reins import lidar as lidar_rig  # noqa: E402
@@ -303,6 +305,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._map_gate = bool(tm["enabled"]) and bool(tm["gate"])
         self._map_rows: Tuple[int, List[str]] = (-1, [])
         self._map_accepted: Optional[Dict[str, str]] = None       # the refined map of the command being run
+        self._tok = tokopt.parse() if tm["enabled"] else tokopt.TokOpt()
+        self._legend_sent = False
         if tm["enabled"]:
             assert self._access == "sensors", "text_map needs access: sensors"
             assert self._tfv6_cameras or "tfv6" not in tm["sources"], "text_map source tfv6 needs TFV6_CAMERAS=1"
@@ -860,7 +864,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             return {"ok": False, "error": f'{name} needs why="...": what you observed and why this command follows '
                                           "from it (every driving command is logged with its justification)"}
         if self._map_builder is not None and name in _MOVING_COMMANDS and not (name == "hold" and not cmd.get("ticks")):
-            refused = self._check_map(name, cmd.get("map"))     # with the gate off, only to archive a good one
+            refused = self._check_map(name, cmd.get("map"), checked=cmd.get("checked"))     # with the gate off, only to archive a good one
             if refused is not None and self._map_gate:
                 return {"ok": False, "error": refused}
         if name == "status":
@@ -1012,6 +1016,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             if raw_ticks is not None:
                 ticks = int(raw_ticks)
                 assert ticks >= 1, "hold: ticks must be >= 1"
+                if self._tok.adaptive_bursts and ticks > tokopt.MAX_HOLD_TICKS:
+                    self._next_notices.append(
+                        f"hold ticks={ticks} capped at {tokopt.MAX_HOLD_TICKS} (5.0 s): re-check the scene rather than holding indefinitely"
+                    )
+                    ticks = tokopt.MAX_HOLD_TICKS
                 assert not (cmd.get("stop_on_collision") and not self._want_collision_sensor), \
                     "collision_sensor is off in config"
                 if cmd.get("percept", self._percept_on_advance):
@@ -1107,7 +1116,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         found = json.loads((self._out / "frames" / f"frame_{self.step:05d}" / "map.json").read_text())
         drafted, draft = found, found["objects"]
         if cmd.get("map"):
-            refused = self._check_map(name, cmd["map"])
+            refused = self._check_map(name, cmd["map"], checked=cmd.get("checked"))
             data = (self._map_accepted or {}).get(".json")
             if name == "crossing":
                 self._map_accepted = None                  # nothing moves: nothing to archive
@@ -1815,7 +1824,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         files = self._write_cameras(out_dir, cams, scale)
         names = [Path(f).name for f in files]
         if self._full_res_frames:
-            names += [Path(f).name for f in self._write_cameras(out_dir, cams, 1.0, suffix="_full")]
+            full_names = [Path(f).name for f in self._write_cameras(out_dir, cams, 1.0, suffix="_full")]
+            if not self._tok.selective_cams:
+                names += full_names
         if self._dense_rig is not None and self.step > self._dense_rig_step:
             names += self._dense_rig.write(out_dir, cams or [c["id"] for c in self._cameras], self._frame)
         if self._tfv6_cameras:
@@ -1867,7 +1878,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._map_rows = (self.step, rows)
         return self._map_rows[1]
 
-    def _check_map(self, name: str, given: Any) -> Optional[str]:
+    def _check_map(self, name: str, given: Any, checked: Any = None) -> Optional[str]:
         """Why a moving command may not run yet, or None. It needs the driver's refined map of the
         current tick, which needs a look at this tick."""
         self._map_accepted = None
@@ -1877,6 +1888,20 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             return f"{name} needs map=<path of your refined map of step {self.step}>. First: {how}"
         if self._map_rows[0] != self.step:
             return f"{name}: you have not looked at step {self.step} yet, so there is no map of it to refine. First: {how}"
+        if self._tok.draft_fastpath and str(given).strip().lower() == "draft":
+            chk = " ".join(str(checked or "").split())
+            if not chk:
+                return (f'{name}: map="draft" requires checked="...": say which camera views you compared the draft '
+                        "with and what you found")
+            draft_path = self._out / "frames" / f"frame_{self.step:05d}" / "map.json"
+            if not draft_path.is_file():
+                return f"{name}: draft map.json missing for step {self.step}"
+            data = json.loads(draft_path.read_text(errors="replace"))
+            tm = textmap.TextMap(data)
+            tm.data["checked"] = chk
+            rendered = tm.text() + "\n"
+            self._map_accepted = {".txt": rendered, ".json": json.dumps(tm.data, indent=1)}
+            return None
         path = Path(str(given))
         path = (path if path.is_absolute() else self._map_dir / path).resolve()
         if self._map_dir not in path.parents:
@@ -1942,21 +1967,24 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _sensor_observe(self) -> Dict[str, Any]:
         st = self._sensor_state()
         es = st["ego_status"]
-        return {
+        obs: Dict[str, Any] = {
             "step": st["step"],
             "ego": {"speed_mps": es["speed_mps"], "accel_fwd_mps2": es["accel_fwd_mps2"],
                     "accel_left_mps2": es["accel_left_mps2"]},
             "nav": st["nav"],
             "cameras": st["cameras"],
             **(self._info_view() if self._info_extras else {}),
-            "legend": ("sensors access: the scene is only in the cameras (percept). Route points are in the "
-                       "ego frame (fwd ahead, left to the LEFT), from the leaderboard's sparse GPS plan and a "
-                       "noisy GNSS pose estimate, so treat them as approximate. Distances are to the ego "
-                       f"ORIGIN: your body reaches {self._ego_body['front_m']:.2f} m ahead of it, "
-                       f"{self._ego_body['rear_m']:.2f} m behind and {self._ego_body['half_width_m']:.2f} m "
-                       "each side, so subtract that before calling a distance clearance "
-                       "(`clearance points=[[fwd,left],...]`, or points= on percept)"),
         }
+        if not (self._tok.lean_probe and self._legend_sent):
+            obs["legend"] = ("sensors access: the scene is only in the cameras (percept). Route points are in the "
+                             "ego frame (fwd ahead, left to the LEFT), from the leaderboard's sparse GPS plan and a "
+                             "noisy GNSS pose estimate, so treat them as approximate. Distances are to the ego "
+                             f"ORIGIN: your body reaches {self._ego_body['front_m']:.2f} m ahead of it, "
+                             f"{self._ego_body['rear_m']:.2f} m behind and {self._ego_body['half_width_m']:.2f} m "
+                             "each side, so subtract that before calling a distance clearance "
+                             "(`clearance points=[[fwd,left],...]`, or points= on percept)")
+            self._legend_sent = True
+        return obs
 
     # ------------------------------------------------------------------ privileged views
     def _lane_info(self) -> Optional[Dict[str, Any]]:

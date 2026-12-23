@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from reins import adapters as agents, prompt
+from reins import adapters as agents, prompt, tokopt
 from reins.client import ProbeClient
 from reins.drive import IsolationError, drive
 from reins.hpc_mailbox import NAME
@@ -42,7 +42,7 @@ _TRACKED_ENV = (
     "CODE_FULL_RES", "PRIV_EXTRAS", "INFO_EXTRAS", "GT_DENSE",
     "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "TM_PORT",
     "AGENT_MAX_TICKS", "SIM_RECORD", "RECORD_CAMERA_EVERY",
-    "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "REINS_AUTOCOMPACT",
+    "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "REINS_AUTOCOMPACT", "REINS_TOKOPT",
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -139,12 +139,14 @@ def map_features(settings):
                 lidar=settings["MAP_LIDAR"] == "1")
 
 
-def install_map_library(lib: Path, stop_zones=True, tfv6=True, tracks=True, lidar=False, flexfuser=False):
+def install_map_library(lib: Path, stop_zones=True, tfv6=True, tracks=True, lidar=False, flexfuser=False, compact_docs=False):
     """Copy the map library into the driver's lib/. README sections of features the session does not have are taken
     out: a driver reads only about what it has."""
     lib.mkdir(parents=True, exist_ok=True)
     for src in MAP_LIBRARY:
         shutil.copyfile(src, lib / src.name)
+    if compact_docs:
+        shutil.copyfile(REPO / "reins/map_lib/README_compact.md", lib / "README.md")
     readme = (lib / "README.md").read_text()
 
     def section(text, name, keep):
@@ -311,9 +313,11 @@ def main(argv=None):
         sys.exit(f"{session} already has a result.json")
     addr = f"127.0.0.1:{a.probe_port}"
     map_cfg = None
+    tok = tokopt.TokOpt()
     if map_first:
         try:
             map_cfg = map_settings(os.environ, cfg["lidar"], alpasim=alpasim, hpc=bool(a.hpc_pool))
+            tok = tokopt.parse(os.environ)
         except ValueError as e:
             sys.exit(str(e))
     map_sources = map_cfg["MAP_SOURCES"].split(",") if map_cfg else []
@@ -475,12 +479,12 @@ def main(argv=None):
                 install_alpasim_library(code / "lib")
         features = map_features(map_cfg) if map_first else None
         if map_first:
-            install_map_library(code / "lib", **features)
+            install_map_library(code / "lib", **features, compact_docs=tok.compact_docs)
             meta["map_first"] = {**map_cfg, "perception_addr": service, "map_lib_sha256": tree_sha256(code / "lib")}
         body = yaml_ego(session / "config.yaml") if alpasim else None
         text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
                             cfg["bev"] and not map_first, cfg["track"] == "privileged", alpasim_body=body,
-                            map_first=features)
+                            map_first=features, tokopt=tok if map_first else None)
         (session / "prompt.txt").write_text(text)
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
         confinement_check(session, code, perception, alpasim=alpasim) or abort("the code tool is not confined")

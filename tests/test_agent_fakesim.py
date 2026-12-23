@@ -1708,3 +1708,41 @@ def test_a_path_that_ends_beside_the_route_is_called_that(make_session):
     a._route = np.array([[0.0, 0.0], [0.0, 10.0], [20.0, 40.0], [60.0, 60.0]])           # the road bends behind the next point: no word
     assert ends(2.0) is None and ends(-2.0) is None
     _finish(s)
+
+
+def test_tokopt_agent_levers(make_session, tmp_path, monkeypatch):
+    """Verify lean_probe, draft_fastpath, selective_cams, and adaptive_bursts end-to-end against FakeService."""
+    from test_text_map import FakeService
+    service = FakeService([])
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    monkeypatch.setenv("TFV6_CAMERAS", "1")
+    monkeypatch.setenv("PROBE_MAP_DIR", str(tmp_path / "code"))
+    monkeypatch.setenv("REINS_TOKOPT", "B,selective_cams,adaptive_bursts")
+    tm = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"]
+    s = make_session("sensors", text_map={**tm, "enabled": True, "perception_addr": service.addr, "sources": ["tfv6"], "gate": True})
+    try:
+        # 1. lean_probe: legend present on first percept, omitted on second; selective_cams: _full.jpg omitted from files but exists on disk
+        r1 = s.c.call("percept")
+        assert r1["ok"] and "legend" in r1["observe"], r1
+        assert all("_full" not in f for f in r1["files"]), r1["files"]
+        assert (Path(r1["frames_dir"]) / "CAM_FRONT_full.jpg").is_file()
+        assert any("MAP step=0 DRAFT" in line and "v=" in line for line in r1["map"]), r1["map"]
+
+        # 2. draft_fastpath: map="draft" without checked is refused; with checked succeeds and archives full map
+        r_bad = s.c.call("hold", ticks=2, percept=True, map="draft", why="Q1:n Q2:n Q3:n Q4:n Q5:n test")
+        assert not r_bad["ok"] and "checked=" in r_bad["error"], r_bad
+        r2 = s.c.call("hold", ticks=2, percept=True, map="draft", checked="CAM_FRONT, CAM_BACK: clear",
+                      why="Q1:n Q2:n Q3:n Q4:n Q5:n test")
+        assert r2["ok"], r2
+        assert "legend" not in r2["observe"]
+        archived = s.out / "maps" / "step_00000.txt"
+        assert archived.is_file() and "CHECKED: CAM_FRONT, CAM_BACK: clear" in archived.read_text()
+
+        # 3. adaptive_bursts: hold ticks > 100 capped at 100 with notice
+        r3 = s.c.call("hold", ticks=250, percept=True, map="draft", checked="CAM_FRONT: still waiting",
+                      why="Q1:n Q2:n Q3:y Q4:n Q5:n wait")
+        assert r3["ok"] and r3["result"]["ticks_advanced"] == 100, r3
+        assert any("capped at 100" in n for n in (r3.get("result") or {}).get("notices") or []), r3
+    finally:
+        _finish(s)
+        service.srv.shutdown()

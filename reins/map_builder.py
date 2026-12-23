@@ -40,7 +40,7 @@ import numpy as np
 
 from reins.driver_lib import ascii_bev, lanes, objects, road, scene
 from reins.driver_lib_alpasim import lights as alpasim_lights, scene as alpasim_scene
-from reins import crossing
+from reins import crossing, tokopt
 from reins.lidar import BEV, LidarLook, Occupancy
 from reins.map_lib import textmap
 from reins.odometry import Odometry, Pose
@@ -729,6 +729,7 @@ class MapBuilder:
         self.occ: Optional[Tuple[Occupancy, Pose, float]] = None
         self.out = out_dir
         self.out.mkdir(parents=True, exist_ok=True)
+        self.tok = tokopt.parse()
         # The library calls below are the driver library's own (one implementation of each), and they
         # take the service address from the environment -- of THIS process, which the driver never sees.
         os.environ["CARLA_PROBE_PERCEPTION_ADDR"] = self.addr
@@ -977,6 +978,10 @@ class MapBuilder:
                              "route": (nav or {}).get("route_points_ego") or [], "next_command": (nav or {}).get("next_command"),
                              "objects": [], "lights": [], "lane": {}, "cuts": [], "grid": None, "doubts": [], "errors": errors,
                              "notes": [], "edits": []}
+        if self.tok.compact_map:
+            m["compact"] = True
+        if self.tok.delta_save:
+            m["save_delta"] = True
         fd = str(frame_dir)
         self._keep_lidar(lidar)
         payload = None if lidar is None else lidar.payload

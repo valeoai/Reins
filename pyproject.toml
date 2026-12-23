@@ -21,7 +21,7 @@ reins = "reins.cli:main"
 include = ["reins*"]
 
 [tool.setuptools.package-data]
-reins = ["config.yaml", "driver_lib/README.md", "driver_lib_alpasim/scene.md", "map_lib/README.md"]
+reins = ["config.yaml", "driver_lib/README.md", "driver_lib_alpasim/scene.md", "map_lib/README.md", "map_lib/README_compact.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
