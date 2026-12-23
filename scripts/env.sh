@@ -40,22 +40,25 @@ export B2D_ROOT="$REPO_ROOT/third_party/Bench2Drive"
 export F2D_ROOT="$REPO_ROOT/third_party/fail2drive"
 
 # CARLA_ROOT means a different install per benchmark, so switching benchmarks in a live shell must
-# not inherit the other one's. Without this, re-sourcing with BENCHMARK=bench2drive after a
-# fail2drive shell would point the stock leaderboard at the F2D build.
-if [ -n "${PROBE_BENCHMARK_ACTIVE:-}" ] && [ "$PROBE_BENCHMARK_ACTIVE" != "$BENCHMARK" ]; then
-    unset CARLA_ROOT
-fi
-export PROBE_BENCHMARK_ACTIVE="$BENCHMARK"
-
+# not inherit the other one's -- while still preserving a user-exported custom CARLA_ROOT.
+_probe_prev_carla="${_PROBE_ACTIVE_CARLA_ROOT:-}"
+_probe_next_carla=""
 case "$BENCHMARK" in
     bench2drive)
-        export CARLA_ROOT="${CARLA_ROOT:-$HOME/carla}"
-        export LEADERBOARD_ROOT="$B2D_ROOT/leaderboard"
-        export SCENARIO_RUNNER_ROOT="$B2D_ROOT/scenario_runner"
+        if [ -n "${PROBE_BENCHMARK_ACTIVE:-}" ] && [ "$PROBE_BENCHMARK_ACTIVE" != "bench2drive" ] \
+            && [ "${CARLA_ROOT:-}" = "${F2D_CARLA_ROOT:-$HOME/f2d_carla}" ]; then
+            _probe_next_carla="${_PROBE_SAVED_CARLA_ROOT:-$HOME/carla}"
+        else
+            _probe_next_carla="${CARLA_ROOT:-$HOME/carla}"
+        fi
         if [ ! -f "$B2D_ROOT/.probe_patched" ]; then
             echo "ERROR: patched Bench2Drive not found. Run:  bash scripts/setup_bench2drive.sh" >&2
+            unset _probe_prev_carla _probe_next_carla
             return 1
         fi
+        export CARLA_ROOT="$_probe_next_carla"
+        export LEADERBOARD_ROOT="$B2D_ROOT/leaderboard"
+        export SCENARIO_RUNNER_ROOT="$B2D_ROOT/scenario_runner"
         if [ ! -x "$CARLA_ROOT/CarlaUE4.sh" ]; then
             echo "WARNING: no CARLA at CARLA_ROOT=$CARLA_ROOT (install: CARLA_ROOT=... bash scripts/setup_carla.sh)" >&2
         fi
@@ -63,33 +66,44 @@ case "$BENCHMARK" in
     fail2drive)
         # F2D needs ITS OWN CARLA: the 30 novel assets are baked into a custom Content pak, and a
         # stock 0.9.15 silently substitutes default blueprints instead of erroring.
-        export F2D_CARLA_ROOT="${F2D_CARLA_ROOT:-$HOME/f2d_carla}"
-        export CARLA_ROOT="$F2D_CARLA_ROOT"
-        export LEADERBOARD_ROOT="$F2D_ROOT/leaderboard"
-        export SCENARIO_RUNNER_ROOT="$F2D_ROOT/scenario_runner"
-        if [ ! -x "$CARLA_ROOT/CarlaUE4.sh" ]; then
-            echo "ERROR: no Fail2Drive CARLA at F2D_CARLA_ROOT=$CARLA_ROOT" >&2
-            echo "       Run:  F2D_CARLA_ROOT=$CARLA_ROOT bash scripts/setup_fail2drive.sh" >&2
+        _probe_f2d_root="${F2D_CARLA_ROOT:-$HOME/f2d_carla}"
+        if [ ! -x "$_probe_f2d_root/CarlaUE4.sh" ]; then
+            echo "ERROR: no Fail2Drive CARLA at F2D_CARLA_ROOT=$_probe_f2d_root" >&2
+            echo "       Run:  F2D_CARLA_ROOT=$_probe_f2d_root bash scripts/setup_fail2drive.sh" >&2
+            unset _probe_prev_carla _probe_next_carla _probe_f2d_root
             return 1
         fi
         # srunner loads these at runtime on every route; missing => FileNotFoundError per route.
         # find, not a glob: this file is sourced from bash AND zsh, and an unmatched glob behaves
         # differently in each (zsh errors outright) -- in exactly the case being checked for.
-        _probe_npy=$(find "$SCENARIO_RUNNER_ROOT/speed_limits" -maxdepth 1 \
+        _probe_npy=$(find "$F2D_ROOT/scenario_runner/speed_limits" -maxdepth 1 \
                      -name '*_speed_limits.npy' 2>/dev/null | wc -l)
         if [ "${_probe_npy:-0}" -lt 12 ]; then
-            echo "ERROR: Fail2Drive speed-limit maps missing from $SCENARIO_RUNNER_ROOT/speed_limits" >&2
+            echo "ERROR: Fail2Drive speed-limit maps missing from $F2D_ROOT/scenario_runner/speed_limits" >&2
             echo "       Run:  bash scripts/setup_fail2drive.sh" >&2
-            unset _probe_npy
+            unset _probe_prev_carla _probe_next_carla _probe_f2d_root _probe_npy
             return 1
         fi
         unset _probe_npy
+        if [ "${PROBE_BENCHMARK_ACTIVE:-}" != "fail2drive" ] && [ -n "${CARLA_ROOT:-}" ] \
+            && [ "$CARLA_ROOT" != "$_probe_f2d_root" ]; then
+            export _PROBE_SAVED_CARLA_ROOT="$CARLA_ROOT"
+        fi
+        export F2D_CARLA_ROOT="$_probe_f2d_root"
+        export CARLA_ROOT="$F2D_CARLA_ROOT"
+        export LEADERBOARD_ROOT="$F2D_ROOT/leaderboard"
+        export SCENARIO_RUNNER_ROOT="$F2D_ROOT/scenario_runner"
+        unset _probe_f2d_root
         ;;
     *)
         echo "ERROR: BENCHMARK must be bench2drive or fail2drive, got '$BENCHMARK'" >&2
+        unset _probe_prev_carla _probe_next_carla
         return 1
         ;;
 esac
+export PROBE_BENCHMARK_ACTIVE="$BENCHMARK"
+export _PROBE_ACTIVE_CARLA_ROOT="$CARLA_ROOT"
+unset _probe_next_carla
 
 if [ ! -x "$VENV_DIR/bin/python" ]; then
     echo "==> creating Python 3.10 venv at $VENV_DIR"
@@ -123,12 +137,15 @@ while [ -n "$_probe_rest" ]; do
     case "$_probe_head" in
         "" | "$REPO_ROOT" \
            | "$B2D_ROOT/leaderboard" | "$B2D_ROOT/scenario_runner" \
-           | "$F2D_ROOT/leaderboard" | "$F2D_ROOT/scenario_runner") continue ;;
+           | "$F2D_ROOT/leaderboard" | "$F2D_ROOT/scenario_runner" \
+           | "$CARLA_ROOT/PythonAPI/carla" \
+           | "${_probe_prev_carla:+$_probe_prev_carla/PythonAPI/carla}" \
+           | "${F2D_CARLA_ROOT:+$F2D_CARLA_ROOT/PythonAPI/carla}") continue ;;
     esac
     _probe_keep="${_probe_keep:+$_probe_keep:}$_probe_head"
 done
 export PYTHONPATH="$REPO_ROOT:$LEADERBOARD_ROOT:$SCENARIO_RUNNER_ROOT:$CARLA_ROOT/PythonAPI/carla${_probe_keep:+:$_probe_keep}"
-unset _probe_keep _probe_rest _probe_head
+unset _probe_keep _probe_rest _probe_head _probe_prev_carla
 
 if python - <<'PY' 2>/dev/null
 import importlib.util as u, sys

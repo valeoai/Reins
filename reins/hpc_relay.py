@@ -20,6 +20,7 @@ import json
 import os
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -29,7 +30,7 @@ import time
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
-from reins.hpc_mailbox import NAME, NOT_YET, PASSED_ON
+from reins.hpc_mailbox import NAME, NOT_YET, PASSED_ON, WAIT_S
 SSH_FAILED = 255
 RETRY_WAITS_S = (2, 5, 15, 30, 60, 120)         # a dropped connection; then give up
 
@@ -41,8 +42,14 @@ def ssh_prefix(host: str, lane: int) -> List[str]:
     if len(f"{control}/" + "0" * 40 + f"-{lane // 6}") + 20 > 104:
         control = Path("/tmp") / f"relay-{os.getuid()}"
     control.mkdir(mode=0o700, exist_ok=True)
+    st = control.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError(f"control socket directory {control} is not a directory owned by uid {os.getuid()}")
+    if st.st_mode & 0o077:
+        os.chmod(control, 0o700)
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
-            "-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o", f"ControlPath={control}/%C-{lane // 6}", host]
+            "-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o", f"ControlPath={control}/%C-{lane // 6}",
+            "--", host]
 
 
 def cancel(host: str, code: str, pool: str, lane: int, name: str, python: str = "python3") -> bool:
@@ -59,18 +66,26 @@ def cancel(host: str, code: str, pool: str, lane: int, name: str, python: str = 
 def unpack(stream, dest: Path) -> Dict[str, Any]:
     """The tar hpc_mailbox.send wrote: its files into dest, its head returned. Regular files under dest only."""
     head: Optional[Dict[str, Any]] = None
+    dest_resolved = dest.resolve()
     with tarfile.open(fileobj=stream, mode="r|") as tar:
         for m in tar:
             path = PurePosixPath(m.name)
-            if not m.isreg() or path.is_absolute() or ".." in path.parts:
+            if not m.isreg() or not path.parts or path.is_absolute() or ".." in path.parts:
                 raise ValueError(f"refused {m.name!r} from the cluster")
-            data = tar.extractfile(m).read()
+            extracted = tar.extractfile(m)
+            if extracted is None:
+                raise ValueError(f"refused {m.name!r} from the cluster")
+            data = extracted.read()
             if head is None:
+                if path.parts != ("_reply.json",):
+                    raise ValueError(f"refused unexpected head member {m.name!r} from the cluster")
                 head = json.loads(data)
                 continue
-            out = dest / path
+            out = (dest_resolved / Path(*path.parts)).resolve()
+            if out == dest_resolved or not out.is_relative_to(dest_resolved):
+                raise ValueError(f"refused {m.name!r} from the cluster")
             out.parent.mkdir(parents=True, exist_ok=True)
-            tmp = out.with_name(f".{out.name}.part")
+            tmp = out.with_name(f".{out.name}.{os.getpid()}.part")
             tmp.write_bytes(data)
             os.replace(tmp, out)
     if head is None:
@@ -100,20 +115,27 @@ class Remote:
         waits = list(RETRY_WAITS_S)
         while True:
             with tempfile.TemporaryFile() as out:
-                p = subprocess.run([*self.prefix, command], input=stdin.encode(), stdout=out, stderr=subprocess.PIPE)
-                out.seek(0)
-                if p.returncode == 0:
-                    try:
-                        return unpack(out, self.session)
-                    except tarfile.TarError as e:
-                        error = f"cut-off answer: {e}"
-                elif p.returncode == NOT_YET:
-                    waits = list(RETRY_WAITS_S)
-                    continue
+                try:
+                    p = subprocess.run([*self.prefix, command], input=stdin.encode(), stdout=out,
+                                       stderr=subprocess.PIPE, timeout=WAIT_S + 60)
+                except subprocess.TimeoutExpired:
+                    error = f"ssh timed out after {WAIT_S + 60:.0f} s"
                 else:
-                    error = f"exit {p.returncode}: {p.stderr.decode(errors='replace').strip()[-300:]}"
-                    if p.returncode != SSH_FAILED:
-                        raise RuntimeError(f"{what} failed on the cluster, {error}")
+                    out.seek(0)
+                    if p.returncode == 0:
+                        try:
+                            return unpack(out, self.session)
+                        except (tarfile.TarError, EOFError, ValueError) as e:
+                            if isinstance(e, ValueError) and str(e).startswith("refused "):
+                                raise
+                            error = f"cut-off answer: {e}"
+                    elif p.returncode == NOT_YET:
+                        waits = list(RETRY_WAITS_S)
+                        continue
+                    else:
+                        error = f"exit {p.returncode}: {p.stderr.decode(errors='replace').strip()[-300:]}"
+                        if p.returncode != SSH_FAILED:
+                            raise RuntimeError(f"{what} failed on the cluster, {error}")
             if not waits:
                 raise RuntimeError(f"{what}: the cluster does not answer, {error}")
             self.retries += 1
@@ -158,12 +180,12 @@ class Relay:
                         self.error = e
                         self.over.set()
                         return
-                if reply is None:
-                    return
-                try:
-                    conn.sendall((json.dumps(reply) + "\n").encode())
-                except OSError:
-                    return                                 # the client left; the advance happened
+                    if reply is None:
+                        return
+                    try:
+                        conn.sendall((json.dumps(reply) + "\n").encode())
+                    except OSError:
+                        return                             # the client left; the advance happened
 
     def serve(self) -> None:
         self.server.settimeout(0.5)

@@ -45,8 +45,10 @@ if [ -n "${ALPASIM_GARAGE:-}" ]; then
     set -u
 fi
 # A purged fast disk deletes single files: a CARLA missing one map fails only on the route that needs it
-# shellcheck disable=SC2086
-[ -z "${CARLA_INSTALLS:-}" ] || bash "$CODE/scripts/setup_carla_hpc.sh" --check $CARLA_INSTALLS
+if [ -n "${CARLA_INSTALLS:-}" ]; then
+    read -r -a _carla_dirs <<< "$CARLA_INSTALLS"
+    bash "$CODE/scripts/setup_carla_hpc.sh" --check "${_carla_dirs[@]}"
+fi
 # A lane takes no new route in the job's last RELAY_MIN_LEFT_S (hpc_mailbox.py): a shorter job would do nothing
 MIN_LEFT="${RELAY_MIN_LEFT_S:-2700}"
 if [ -n "${SLURM_JOB_END_TIME:-}" ] && [ $((SLURM_JOB_END_TIME - $(date +%s))) -le "$MIN_LEFT" ]; then
@@ -58,11 +60,27 @@ echo "host $(hostname)  code $(git -C "$CODE" rev-parse --short HEAD 2>/dev/null
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 PY="${HPC_PYTHON:-python}"
 command -v "$PY" >/dev/null 2>&1 || PY=python3
-(while true; do nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv,noheader,nounits; sleep 10; done) > "$POOL/gpu_$SLURM_JOB_ID.csv" &
+ALPASIM_PY="$PY"
+if [ -n "${ALPASIM_GARAGE:-}" ]; then
+    if [ -n "${ALPASIM_PYTHON:-}" ] && [ -x "$ALPASIM_PYTHON" ]; then
+        ALPASIM_PY="$ALPASIM_PYTHON"
+    elif [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/python" ]; then
+        ALPASIM_PY="$VIRTUAL_ENV/bin/python"
+    elif [ -x "$ALPASIM_GARAGE/.venv/bin/python" ]; then
+        ALPASIM_PY="$ALPASIM_GARAGE/.venv/bin/python"
+    fi
+fi
+(sp=""; trap 'kill "${sp:-}" 2>/dev/null || true; exit 0' TERM; while true; do nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv,noheader,nounits; sleep 10 & sp=$!; wait "$sp" 2>/dev/null || true; done) > "$POOL/gpu_$SLURM_JOB_ID.csv" 2>/dev/null &
 WATCH=$!
-trap 'kill "$WATCH" 2>/dev/null || true' EXIT
-cd "$CODE"
 pids=()
+cleanup() {
+    kill "${WATCH:-}" 2>/dev/null || true
+    for p in "${pids[@]}"; do
+        kill "$p" 2>/dev/null || true
+    done
+}
+trap cleanup EXIT INT TERM
+cd "$CODE"
 # Lane k is on GPU k modulo the number of GPUs: the first lanes of a small batch are on different GPUs.
 for ((j = 0; j < PER_GPU; j++)); do
     for g in "${!GPUS[@]}"; do
@@ -72,8 +90,8 @@ for ((j = 0; j < PER_GPU; j++)); do
         lane_env=(CUDA_VISIBLE_DEVICES="${GPUS[g]}" GPU_RANK=0 LANE_GPU_INDEX="$g")
         if [ -n "${ALPASIM_GARAGE:-}" ]; then
             # AlpaSim's services on this GPU, on ports of this lane's own (Alpasim_garage keeps 25 ranges per GPU)
-            node_gpu="$(LOCAL_RANK=$g "$PY" -m alpasim_garage.ports)"
-            ports="$(ALPASIM_GARAGE_NODE_GPU="$node_gpu" "$PY" -m alpasim_garage.ports "$j" "$node_gpu")"
+            node_gpu="$(LOCAL_RANK=$g "$ALPASIM_PY" -m alpasim_garage.ports)"
+            ports="$(ALPASIM_GARAGE_NODE_GPU="$node_gpu" "$ALPASIM_PY" -m alpasim_garage.ports "$j" "$node_gpu")"
             lane_env+=(ALPASIM_GARAGE_NODE_GPU="$node_gpu" ALPASIM_GARAGE_PORTS="$ports")
         fi
         env "${lane_env[@]}" "$PY" -u reins/hpc_mailbox.py lane "$POOL" "$k" &

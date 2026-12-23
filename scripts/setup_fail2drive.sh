@@ -36,8 +36,12 @@ MIN_FREE_GB="${MIN_FREE_GB:-45}"
 # These six names are not published upstream; they were read off the tarball's own contents. If
 # upstream renames a pack this check becomes a false negative after a 12.8 GB download, hence the
 # two overrides.
-F2D_ASSET_PACKS=(${F2D_ASSET_PACKS:-AnimalVarietyPack AfricanAnimalsPack FarmAnimalsPack
-                 WallAssets StopOcclusions ImageAssets})
+if [ -n "${F2D_ASSET_PACKS:-}" ]; then
+    read -r -a F2D_ASSET_PACKS <<< "$F2D_ASSET_PACKS"
+else
+    F2D_ASSET_PACKS=(AnimalVarietyPack AfricanAnimalsPack FarmAnimalsPack
+                     WallAssets StopOcclusions ImageAssets)
+fi
 
 echo "=== Fail2Drive setup ==="
 echo "    simulator:    $F2D_CARLA_ROOT"
@@ -49,7 +53,7 @@ echo "    speed limits: $SPEED_LIMITS_DST"
 # exactly the state this counts (none installed yet).
 count_speed_limits() {
     local n=0 f
-    for f in "$SPEED_LIMITS_DST"/*_speed_limits.npy; do [ -f "$f" ] && n=$((n + 1)); done
+    for f in "$SPEED_LIMITS_DST"/*_speed_limits.npy; do [ -s "$f" ] && n=$((n + 1)); done
     printf '%s' "$n"
 }
 
@@ -77,11 +81,18 @@ if carla_installed; then
     echo "==> [1/2] F2D CARLA already installed. Skipping."
     report_packs
 else
+    EXTRACT_MARKER="$F2D_CARLA_ROOT/.f2d_extracting"
     if [ -d "$F2D_CARLA_ROOT" ] && [ -n "$(ls -A "$F2D_CARLA_ROOT" 2>/dev/null)" ]; then
-        echo "==> [1/2] $F2D_CARLA_ROOT exists but is not a complete install (interrupted extract?)"
-        report_packs
-        echo "    clearing it and starting over"
-        rm -rf "${F2D_CARLA_ROOT:?}"/*
+        if [ -f "$EXTRACT_MARKER" ]; then
+            echo "==> [1/2] $F2D_CARLA_ROOT has an incomplete previous extract (.f2d_extracting present)"
+            report_packs
+            echo "    clearing it and starting over"
+            rm -rf "${F2D_CARLA_ROOT:?}"/* "${F2D_CARLA_ROOT:?}"/.[!.]* "${F2D_CARLA_ROOT:?}"/..?* 2>/dev/null || true
+        else
+            echo "ERROR: $F2D_CARLA_ROOT exists, is non-empty, and is not a Fail2Drive CARLA install" >&2
+            echo "       (refusing to delete unknown contents; remove it manually or set F2D_CARLA_ROOT to an empty directory)." >&2
+            exit 1
+        fi
     fi
     mkdir -p "$F2D_CARLA_ROOT" "$STAGE_DIR"
     free_gb=$(df -BG --output=avail "$STAGE_DIR" | tail -1 | tr -dc '0-9')
@@ -95,6 +106,7 @@ else
     wget --continue --progress=dot:giga -O "$TARBALL" "$F2D_CARLA_URL" || {
         echo "ERROR: download failed. Re-run to resume from $TARBALL" >&2; exit 1; }
     echo "==> extracting into $F2D_CARLA_ROOT (~30 GB, slow)"
+    touch "$EXTRACT_MARKER"
     tar -xzf "$TARBALL" -C "$F2D_CARLA_ROOT"
     [ -f "$F2D_CARLA_ROOT/CarlaUE4.sh" ] && chmod +x "$F2D_CARLA_ROOT/CarlaUE4.sh"
     if ! carla_installed; then
@@ -103,6 +115,7 @@ else
         echo "       If upstream renamed a pack, set F2D_ASSET_PACKS or F2D_SKIP_ASSET_CHECK=1." >&2
         exit 1
     fi
+    rm -f "$EXTRACT_MARKER"
     report_packs
     echo "    delete the tarball once you are happy:  rm $TARBALL"
 fi

@@ -5,7 +5,7 @@
 #
 # Idempotent: skips whatever is already installed. Needs internet and ~30 GB of disk.
 # Adapted from https://github.com/autonomousvision/carla_garage/blob/leaderboard_2/setup_carla.sh
-set -uo pipefail
+set -euo pipefail
 
 carla_root="${CARLA_ROOT:-}"
 if [ -z "$carla_root" ]; then
@@ -26,7 +26,8 @@ if [ -d "${carla_root}/CarlaUE4" ]; then
     echo "CARLA already installed in ${carla_root}. Skipping download."
 else
     echo "Downloading CARLA 0.9.15 to ${carla_root}"
-    wget "$CARLA_DOWNLOAD_BASE/CARLA_0.9.15.tar.gz" || exit 1
+    wget --continue -O CARLA_0.9.15.tar.gz.part "$CARLA_DOWNLOAD_BASE/CARLA_0.9.15.tar.gz"
+    mv CARLA_0.9.15.tar.gz.part CARLA_0.9.15.tar.gz
     echo "Unpacking CARLA (this takes a while)"
     tar -xf CARLA_0.9.15.tar.gz && rm -f CARLA_0.9.15.tar.gz
     if [ ! -d "${carla_root}/CarlaUE4" ]; then
@@ -43,7 +44,9 @@ else
     mkdir -p "${carla_root}/Import"
     if [ ! -f "${carla_root}/Import/AdditionalMaps_0.9.15.tar.gz" ]; then
         echo "Downloading additional maps"
-        ( cd "${carla_root}/Import" && wget "$CARLA_DOWNLOAD_BASE/AdditionalMaps_0.9.15.tar.gz" ) || exit 1
+        ( cd "${carla_root}/Import" \
+            && wget --continue -O AdditionalMaps_0.9.15.tar.gz.part "$CARLA_DOWNLOAD_BASE/AdditionalMaps_0.9.15.tar.gz" \
+            && mv AdditionalMaps_0.9.15.tar.gz.part AdditionalMaps_0.9.15.tar.gz )
     fi
     echo "Importing assets"
     if [ -x "${carla_root}/ImportAssets.sh" ]; then
@@ -59,6 +62,7 @@ else
         echo "Error: additional-maps import failed." >&2
         exit 1
     fi
+    rm -f "${carla_root}/Import/AdditionalMaps_0.9.15.tar.gz"
 fi
 
 [ -f "${carla_root}/CarlaUE4.sh" ] && chmod +x "${carla_root}/CarlaUE4.sh"

@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "reins"
 version = "0.1.0"
-description = "Reins: run frontier agents, as they are, on closed-loop driving benchmarks (Bench2Drive, Fail2Drive)"
+description = "Reins: run frontier agents, as they are, on closed-loop driving benchmarks (Bench2Drive, Fail2Drive, AlpaSim)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []  # the agent-side code is stdlib; the simulator side is installed by scripts/setup.sh
 
 [project.optional-dependencies]
-dev = ["pytest", "numpy", "opencv-python-headless", "pyyaml"]
+dev = ["pytest", "numpy", "opencv-python-headless", "pyyaml", "scipy"]
+alpasim = ["pyyaml", "scipy"]
 
 [project.scripts]
 reins = "reins.cli:main"
@@ -20,7 +21,7 @@ reins = "reins.cli:main"
 include = ["reins*"]
 
 [tool.setuptools.package-data]
-reins = ["config.yaml", "driver_lib/README.md"]
+reins = ["config.yaml", "driver_lib/README.md", "driver_lib_alpasim/scene.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

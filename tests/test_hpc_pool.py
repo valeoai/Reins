@@ -59,7 +59,7 @@ def test_lanes_per_gpu(tmp_path, args, lanes):
 
 def test_files_carla_writes_later_do_not_count(tmp_path):
     carla_install(tmp_path / "carla", files=("a", "maps/b", "CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping",
-                                             "x/__pycache__/c.pyc", "CarlaUE4/Saved/Logs/l"))
+                                             "x/__pycache__/c.pyc", "CarlaUE4/Saved/Logs/l", "extra_stray.log"))
     p, started, pool = run_pool(tmp_path, "2", gpus="0", site="CARLA_INSTALLS={t}/carla/\n")
     assert p.returncode == 0, p.stderr
     assert json.loads(pool.read_text())["lanes"] == 2
@@ -97,17 +97,37 @@ def batch(tmp_path, monkeypatch):
     (tmp_path / "pool").mkdir()
     (tmp_path / "pool" / "pool.json").write_text('{"lanes": 8}')
     (tmp_path / "routes.txt").write_text("\n".join(str(2000 + i) for i in range(20)) + "\n# a comment\n")
-    real, runs = subprocess.run, []
+    real_run, real_popen, runs, summaries = subprocess.run, subprocess.Popen, [], []
 
     def run(argv, **kw):
         if argv[0] == "ssh":
-            return real(["bash", "-c", argv[-1]], **kw)
-        if "reins.run" in argv:
-            runs.append(argv)
+            return real_run(["bash", "-c", argv[-1]], **kw)
+        if any("summarize_results.py" in str(a) or "alpasim_cost.py" in str(a) for a in argv):
+            summaries.append(argv)
         return subprocess.CompletedProcess(argv, 0)
 
+    class FakeProc:
+        def __init__(self, argv):
+            self.argv = argv
+            self.pid = 99999
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+    def popen(argv, **kw):
+        if "reins.run" in argv:
+            runs.append(argv)
+            if go.on_run is not None:
+                go.on_run(argv)
+            return FakeProc(argv)
+        return real_popen(argv, **kw)
+
     monkeypatch.setattr(hpc_batch.subprocess, "run", run)
-    monkeypatch.setattr(hpc_batch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(hpc_batch.subprocess, "Popen", popen)
+    monkeypatch.setattr(hpc_batch, "STAGGER_S", 0.0)
     for k, v in (("HPC_HOST", "x"), ("HPC_CODE", "/code"), ("HPC_POOL", str(tmp_path / "pool"))):
         monkeypatch.setenv(k, v)
 
@@ -115,6 +135,8 @@ def batch(tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["reins", "batch", str(tmp_path / "routes.txt"), "--out", str(tmp_path / "out"),
                                           "--agent", "claude", "--config", "bev", *args])
         return cli.main(), runs
+    go.summaries = summaries
+    go.on_run = None
     return go
 
 
@@ -177,7 +199,7 @@ def test_failed_rename_handles_same_second_collision(batch, tmp_path, monkeypatc
 
 def test_hpc_batch_flags_require_hpc_lanes(tmp_path, monkeypatch):
     (tmp_path / "routes.txt").write_text("2001\n")
-    for flag in (["--stop-pool"], ["--first-lane", "1"], ["--out", str(tmp_path / "out")]):
+    for flag in (["--stop-pool"], ["--first-lane", "1"], ["--first-port", "9000"], ["--out", str(tmp_path / "out")]):
         monkeypatch.setattr(sys, "argv", ["reins", "batch", str(tmp_path / "routes.txt"), *flag])
         with pytest.raises(SystemExit):
             cli.main()
@@ -201,3 +223,68 @@ def test_alpasim_completed_uses_status_field(tmp_path):
     (crashed / "result.json").write_text(json.dumps({"benchmark": "alpasim", "status": "failed: crashed"}))
     assert hpc_batch.completed(done) is True
     assert hpc_batch.completed(crashed) is False
+
+
+@pytest.mark.parametrize("status, expected", [
+    ("Completed", True),
+    ("Perfect", True),
+    ("Failed - Agent timed out", True),
+    ("Failed - Agent crashed", True),
+    ("Started", False),
+    ("Failed - Agent couldn't be set up", False),
+    ("Failed - Agent's sensors were invalid", False),
+    ("Failed - Simulation crashed", False),
+    ("", False),
+])
+def test_carla_completed_rejects_unscored_statuses(tmp_path, status, expected):
+    s = tmp_path / "s"
+    s.mkdir()
+    (s / "result.json").write_text(json.dumps({"_checkpoint": {"records": [{"status": status}]}}))
+    assert hpc_batch.completed(s) is expected
+
+
+def test_hpc_batch_refuses_invalid_route_names(batch, tmp_path):
+    for bad in ("../evil", "/tmp/route.xml", "routes/route_2001.xml"):
+        (tmp_path / "routes.txt").write_text(f"2001\n{bad}\n")
+        with pytest.raises(SystemExit, match="invalid HPC route name"):
+            batch("--hpc-lanes", "2")
+
+
+def test_hpc_batch_first_port_option(batch, tmp_path):
+    (tmp_path / "routes.txt").write_text("2001\n2002\n")
+    _, runs = batch("--hpc-lanes", "2", "--first-lane", "1", "--first-port", "9100")
+    assert len(runs) == 2
+    assert {int(opt(r, "--hpc-lane")) for r in runs} <= {1, 2}
+    assert all(int(opt(r, "--probe-port")) == 9100 + int(opt(r, "--hpc-lane")) for r in runs)
+
+
+def test_hpc_batch_stop_pool_guards(batch, tmp_path):
+    pool = tmp_path / "pool"
+    (tmp_path / "routes.txt").write_text("2001\n")
+    # Partial lanes (2 < 8): must NOT touch pool/stop
+    batch("--hpc-lanes", "2", "--stop-pool")
+    assert not (pool / "stop").exists()
+    # All routes already completed (todo == 0): must NOT touch pool/stop
+    done = tmp_path / "out" / "2001"
+    done.mkdir(parents=True)
+    (done / "result.json").write_text(json.dumps({"_checkpoint": {"records": [{"status": "Completed"}]}}))
+    batch("--hpc-lanes", "8", "--stop-pool")
+    assert not (pool / "stop").exists()
+    # Full pool (8 == 8) with work done: MUST touch pool/stop
+    (tmp_path / "routes.txt").write_text("2002\n")
+    batch("--hpc-lanes", "8", "--stop-pool")
+    assert (pool / "stop").exists()
+
+
+def test_hpc_batch_summary_includes_failed_sessions(batch, tmp_path):
+    (tmp_path / "routes.txt").write_text("2001\n2002\n")
+    s1 = tmp_path / "out" / "2001"
+    s2 = tmp_path / "out" / "2002"
+    s1.mkdir(parents=True)
+    (s1 / "result.json").write_text(json.dumps({"_checkpoint": {"records": [{"status": "Completed"}]}}))
+    batch.on_run = lambda argv: Path(opt(argv, "--session")).mkdir(parents=True, exist_ok=True)
+    rc, _ = batch("--hpc-lanes", "2")
+    assert rc == 1
+    assert batch.summaries, "summary tool should have been invoked"
+    last_summary = batch.summaries[-1]
+    assert str(s1) in last_summary and str(s2) in last_summary
