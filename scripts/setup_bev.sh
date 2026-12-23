@@ -27,9 +27,9 @@ uv python install 3.10
 [ -x "$V/bin/python" ] || uv venv --python 3.10 "$V"
 (cd "$TP/lead" && VIRTUAL_ENV="$V" uv sync --active)
 CK="$TP/lead/outputs/checkpoints/visiononly_resnet34"
-if [ ! -f "$CK/model_0030_2.pth" ]; then
+if [ ! -f "$CK/model_0030_0.pth" ] || [ ! -f "$CK/model_0030_1.pth" ] || [ ! -f "$CK/model_0030_2.pth" ]; then
     uv pip install --python "$V/bin/python" huggingface_hub >/dev/null
-    "$V/bin/python" -c "from huggingface_hub import snapshot_download as s; s('ln2697/tfv6', revision='$TFV6_REVISION', allow_patterns=['visiononly_resnet34/*'], local_dir='$TP/lead/outputs/checkpoints')"
+    TFV6_REVISION="$TFV6_REVISION" TP="$TP" "$V/bin/python" -c "import os; from huggingface_hub import snapshot_download as s; s('ln2697/tfv6', revision=os.environ['TFV6_REVISION'], allow_patterns=['visiononly_resnet34/*'], local_dir=os.path.join(os.environ['TP'], 'lead/outputs/checkpoints'))"
 fi
 (cd "$CK" && sha256sum -c - <<'SUMS'
 f78abb8f4abc20d9cad6e4a06bcdc013f65e60b64235db192bfcf5d41a5f5fbd  model_0030_0.pth

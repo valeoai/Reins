@@ -35,11 +35,16 @@ on Jean Zay (IDRIS): CARLA on its V100s, the agent on a GPU machine outside the 
 ## Set up once
 
 **On the cluster**, a checkout of this repository with its `.venv` (`source scripts/env.sh` on a login node) and
-`scripts/setup_bench2drive.sh` (plus `scripts/setup_fail2drive.sh` for Fail2Drive's speed-limit maps) run. The two CARLA builds:
+`scripts/setup_bench2drive.sh` run. First unpack the two CARLA builds:
 
 ```bash
 bash scripts/setup_carla_hpc.sh <ARCHIVE> <INSTALL>
 ```
+
+> **Fail2Drive speed-limit maps on a cluster:** run `setup_carla_hpc.sh` *before* `scripts/setup_fail2drive.sh`, and
+> pass `F2D_CARLA_ROOT=<INSTALL>/f2d_carla bash scripts/setup_fail2drive.sh`. Without `F2D_CARLA_ROOT` pointing at an
+> already-unpacked Fail2Drive CARLA install, `setup_fail2drive.sh` will download and extract ~45 GB into `~/f2d_carla`
+> (typically exceeding HPC `$HOME` quotas).
 
 It keeps the downloads (CARLA 0.9.15, its additional maps, the Fail2Drive build, libjpeg) as archives in ARCHIVE
 and unpacks them into INSTALL. Put ARCHIVE on a disk that lasts and INSTALL on the fast one. Fast disks are often
@@ -73,10 +78,12 @@ export HPC_HOST=<ssh alias> HPC_CODE=<the repository on the cluster> HPC_POOL=<P
 .venv/bin/reins batch routes.txt --hpc-lanes 2 --out sessions/b2d --agent claude --config bev --stop-pool
 ```
 
-`reins batch --hpc-lanes N` drives N routes at once, one on each lane, each with its own probe port. Run the same
+`reins batch --hpc-lanes N` drives N routes at once, one on each lane, each with its own probe port (pass
+`--first-port` when running two parallel batches against different pools on the same machine). Run the same
 command again to drive only the routes without a scored result: a route the leaderboard scored counts as done,
 whatever its score, and a failed attempt is moved to `<out>/failed/` first (do not run two `reins batch` processes
-against the same `--out` directory). `--stop-pool` ends the job when the batch is done. Use absolute paths (not
+against the same `--out` directory). `--stop-pool` ends the job when the batch is done (it is skipped automatically
+if the batch uses only a subset of the pool's lanes or had no routes left to drive). Use absolute paths (not
 `~`) for `HPC_CODE` and `HPC_POOL`. A route is named by its id or name, as the cluster's checkout resolves it, not
 by a file.
 

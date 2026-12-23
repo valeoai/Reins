@@ -12,8 +12,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 V="${1:-$REPO_ROOT/.venv-perception}"
 TP="$REPO_ROOT/third_party"
-[ -d "$TP/sam3" ] || git clone --depth 1 https://github.com/facebookresearch/sam3.git "$TP/sam3"
-[ -d "$TP/ml-depth-pro-2" ] || git clone --depth 1 https://github.com/apple-aiml-research/ml-depth-pro-2.git "$TP/ml-depth-pro-2"
+[ -d "$TP/sam3/.git" ] || git clone --depth 1 https://github.com/facebookresearch/sam3.git "$TP/sam3"
+[ -d "$TP/ml-depth-pro-2/.git" ] || git clone --depth 1 https://github.com/apple-aiml-research/ml-depth-pro-2.git "$TP/ml-depth-pro-2"
 uv python install 3.12   # ~/.local is not kept across containers; the venv links to this interpreter
 [ -x "$V/bin/python" ] || uv venv --python 3.12 "$V"
 uv pip install --python "$V/bin/python" torch==2.10.0 torchvision --index-url "${TORCH_INDEX:-https://download.pytorch.org/whl/cu128}"

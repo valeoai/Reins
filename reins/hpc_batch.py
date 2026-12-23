@@ -15,14 +15,24 @@ import json
 import os
 import queue
 import shlex
+import signal
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Set
+
+from reins.hpc_mailbox import NAME
 
 REPO = Path(__file__).resolve().parents[1]
+STAGGER_S = 10.0
+UNSCORED_CARLA_STATUSES = {
+    "Started",
+    "Failed - Agent couldn't be set up",
+    "Failed - Agent's sensors were invalid",
+    "Failed - Simulation crashed",
+}
 
 
 def completed(session: Path) -> bool:
@@ -31,13 +41,19 @@ def completed(session: Path) -> bool:
         result = json.loads((session / "result.json").read_text())
         if result.get("benchmark") == "alpasim":
             return result["status"] == "completed"
-        return bool(result["_checkpoint"]["records"])
+        records = result["_checkpoint"]["records"]
+        if not records:
+            return False
+        return all(
+            isinstance(rec, dict) and bool(rec.get("status")) and rec.get("status") not in UNSCORED_CARLA_STATUSES
+            for rec in records
+        )
     except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return False
 
 
 def ssh(command: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", os.environ["HPC_HOST"], command],
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "--", os.environ["HPC_HOST"], command],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
 
 
@@ -59,7 +75,8 @@ def option(rest: List[str], name: str) -> Optional[str]:
 
 
 def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: int = 0, stop_pool: bool = False,
-        first_port: int = 8800, stagger: float = 10.0) -> int:
+        first_port: int = 8800, stagger: Optional[float] = None) -> int:
+    stagger_s = STAGGER_S if stagger is None else stagger
     for name in ("--session", "--hpc-lane", "--probe-port"):
         if option(rest, name) is not None:
             raise SystemExit(f"{name} is set by the batch, one for each route")
@@ -75,6 +92,9 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
     if len(unique) < len(routes):
         print(f"warning: dropped {len(routes) - len(unique)} duplicate route(s)", flush=True)
     routes = unique
+    bad_routes = [r for r in routes if not NAME.match(r)]
+    if bad_routes:
+        raise SystemExit(f"invalid HPC route name(s) {bad_routes!r}: use route ids/names (letters, digits, _ . -), not paths")
     todo: "queue.Queue[str]" = queue.Queue()
     for r in routes:
         if completed(out / r):
@@ -92,37 +112,109 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
             (out / r).rename(dest)
         todo.put(r)
 
+    todo_count = todo.qsize()
+    stop_event = threading.Event()
+    procs_lock = threading.Lock()
+    active_procs: Set[subprocess.Popen] = set()
+    interrupted = False
+
+    def _kill_proc(proc: subprocess.Popen) -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _terminate_children() -> None:
+        stop_event.set()
+        with procs_lock:
+            procs = list(active_procs)
+        for proc in procs:
+            _kill_proc(proc)
+
     def worker(i: int) -> None:
-        time.sleep(i * stagger)
+        if i > 0 and stagger_s > 0:
+            if stop_event.wait(i * stagger_s):
+                return
         lane = first_lane + i
-        while True:
+        while not stop_event.is_set():
             try:
                 route = todo.get_nowait()
             except queue.Empty:
                 return
             print(f"{time.strftime('%T')} lane {lane}: {route}", flush=True)
             (out / "logs").mkdir(exist_ok=True)
+            cmd = [sys.executable, "-u", "-m", "reins.run", route, *rest, "--hpc-pool", pool,
+                   "--hpc-lane", str(lane), "--probe-port", str(first_port + lane), "--session", str(out / route)]
             with open(out / "logs" / f"{route}_{time.strftime('%m%d_%H%M%S')}.log", "w") as log:
-                subprocess.run([sys.executable, "-u", "-m", "reins.run", route, *rest, "--hpc-pool", pool,
-                                "--hpc-lane", str(lane), "--probe-port", str(first_port + lane), "--session", str(out / route)],
-                               env={**os.environ, "PYTHONPATH": str(REPO)}, cwd=REPO,
-                               stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                proc = subprocess.Popen(cmd, env={**os.environ, "PYTHONPATH": str(REPO)}, cwd=REPO,
+                                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                        start_new_session=True)
+                with procs_lock:
+                    active_procs.add(proc)
+                    if stop_event.is_set():
+                        _kill_proc(proc)
+                try:
+                    proc.wait()
+                finally:
+                    with procs_lock:
+                        active_procs.discard(proc)
             print(f"{time.strftime('%T')} lane {lane}: {route} " + ("scored" if completed(out / route) else "NOT SCORED, see its log"),
                   flush=True)
 
-    print(f"{todo.qsize()} routes on {lanes} of the job's {have} lanes", flush=True)
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(lanes)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    n_workers = min(lanes, todo_count)
+    print(f"{todo_count} routes on {n_workers} of the job's {have} lanes", flush=True)
+    on_main = threading.current_thread() is threading.main_thread()
+    prev_handlers = {}
+    if on_main:
+        def _on_signal(signum, _frame):
+            nonlocal interrupted
+            if interrupted:
+                return
+            interrupted = True
+            stop_event.set()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            prev_handlers[sig] = signal.signal(sig, _on_signal)
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_workers)]
+    terminated = False
+    try:
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            if interrupted and not terminated:
+                _terminate_children()
+                terminated = True
+            for t in threads:
+                if t.is_alive():
+                    t.join(timeout=0.5)
+                    if interrupted and not terminated:
+                        _terminate_children()
+                        terminated = True
+    finally:
+        if interrupted:
+            _terminate_children()
+        if on_main:
+            for sig, prev in prev_handlers.items():
+                signal.signal(sig, prev)
     if stop_pool:
-        p = ssh(f"touch {shlex.quote(pool + '/stop')}")
-        if p.returncode != 0:
-            print(f"warning: could not create {pool}/stop: {p.stderr.strip()[-200:]}", flush=True)
+        if interrupted:
+            print("warning: skipping --stop-pool because batch was interrupted", flush=True)
+        elif todo_count == 0:
+            print("warning: skipping --stop-pool because no routes needed to be driven", flush=True)
+        elif lanes < have:
+            print(f"warning: skipping --stop-pool because batch used {lanes} of {have} lanes (pool may be shared)", flush=True)
+        else:
+            p = ssh(f"touch {shlex.quote(pool + '/stop')}")
+            if p.returncode != 0:
+                print(f"warning: could not create {pool}/stop: {p.stderr.strip()[-200:]}", flush=True)
     done = [r for r in routes if completed(out / r)]
     print(f"BATCH_DONE {len(done)} of {len(routes)} routes scored", flush=True)
-    if done:
+    existing_sessions = [str(out / r) for r in routes if (out / r).is_dir()]
+    if existing_sessions:
         summary = "tools/alpasim_cost.py" if option(rest, "--benchmark") == "alpasim" else "tools/summarize_results.py"
-        subprocess.run([sys.executable, str(REPO / summary), *(str(out / r) for r in done)])
+        subprocess.run([sys.executable, str(REPO / summary), *existing_sessions])
+    if interrupted:
+        return 130
     return 0 if len(done) == len(routes) else 1

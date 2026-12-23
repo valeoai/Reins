@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
@@ -30,26 +31,41 @@ def doctor(args):
     from reins.run import healthy, has_scene
     print("Reins doctor")
     good = True
-    py = REPO / ".venv/bin/python"
+    venv_dir = Path(os.environ.get("VENV_DIR", REPO / ".venv"))
+    py = venv_dir / "bin/python"
     good &= ok(py.exists(), f"daemon interpreter {py}", "bash scripts/setup.sh")
     carla = Path(os.environ.get("CARLA_ROOT", Path.home() / "carla"))
-    good &= ok((carla / "CarlaUE4.sh").exists(), f"CARLA 0.9.15 at {carla}", "bash scripts/setup_carla.sh (or set CARLA_ROOT)")
-    good &= ok((REPO / "third_party/Bench2Drive/leaderboard").is_dir(), "Bench2Drive (patched)", "bash scripts/setup_bench2drive.sh")
+    carla_ok = ok((carla / "CarlaUE4.sh").exists(), f"CARLA 0.9.15 at {carla}", "bash scripts/setup_carla.sh (or set CARLA_ROOT)")
+    good &= carla_ok
+    if carla_ok:
+        maps_sentinel = carla / "CarlaUE4/Content/Carla/Maps/Town12/Town12_Tile_5_5.uexp"
+        good &= ok(maps_sentinel.is_file(), "  CARLA AdditionalMaps (Town11-15)", "bash scripts/setup_carla.sh")
+    good &= ok((REPO / "third_party/Bench2Drive/.probe_patched").is_file(), "Bench2Drive (patched)", "bash scripts/setup_bench2drive.sh")
     n = len(list((REPO / "routes/bench2drive220").glob("route_*.xml")))
     good &= ok(n == 220, f"Bench2Drive routes split ({n}/220)", "bash scripts/setup_bench2drive.sh")
     f2d = Path(os.environ.get("F2D_CARLA_ROOT", Path.home() / "f2d_carla"))
-    ok((f2d / "CarlaUE4.sh").exists(), f"Fail2Drive CARLA at {f2d} (optional)", "bash scripts/setup_fail2drive.sh")
+    f2d_ok = ok((f2d / "CarlaUE4.sh").exists(), f"Fail2Drive CARLA at {f2d} (optional)", "bash scripts/setup_fail2drive.sh")
+    if f2d_ok:
+        sl_dir = REPO / "third_party/fail2drive/scenario_runner/speed_limits"
+        n_sl = sum(1 for p in sl_dir.glob("*_speed_limits.npy") if p.is_file() and p.stat().st_size > 0)
+        ok(n_sl >= 12, f"  Fail2Drive speed-limit maps ({n_sl}/12)", "bash scripts/setup_fail2drive.sh")
     gpu = shutil.which("nvidia-smi") and subprocess.run(["nvidia-smi", "-L"], capture_output=True).returncode == 0
     good &= ok(bool(gpu), "NVIDIA GPU visible", "CARLA renders on the GPU")
-    for port in (int(os.environ.get("CARLA_PORT", 20000)), int(os.environ.get("PROBE_PORT", 8790))):
+    carla_port = int(os.environ.get("CARLA_PORT", 20000))
+    probe_port = int(os.environ.get("PROBE_PORT", 8790))
+    for port, hint in (
+        (carla_port, f"a previous session may still be running: bash scripts/clean_carla.sh {carla_port}"),
+        (probe_port, f"another probe daemon or relay may be listening on :{probe_port}"),
+    ):
         with socket.socket() as s:
             free = s.connect_ex(("127.0.0.1", port)) != 0
-        ok(free, f"port {port} free", "a previous session may still be running: bash scripts/clean_carla.sh")
+        good &= ok(free, f"port {port} free", hint)
     addr = os.environ.get("REINS_PERCEPTION_ADDR", "127.0.0.1:8795")
     up = healthy(addr)
-    ok(up, f"perception service at {addr} (configs depseg, bev)", "bash scripts/run_perception_server.sh")
+    ok(up, f"perception service at {addr} (configs depseg, bev)", "bash scripts/start_perception.sh")
     if up:
-        ok(has_scene(addr), "  with the BEV segmentation service (config bev)", "start it with --tfv6-addr")
+        ok(has_scene(addr), "  with the BEV segmentation service (config bev)",
+           "BEV=1 bash scripts/run_perception_server.sh (or bash scripts/start_perception.sh)")
     token = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "token"
     ok(bool(os.environ.get("HF_TOKEN")) or token.is_file(), "Hugging Face token (SAM 3 is gated; configs depseg, bev)",
        "a person must request access to facebook/sam3 on huggingface.co, then `hf auth login`")
@@ -81,20 +97,54 @@ def check_agent(args):
     return 0
 
 
+def _session_benchmark(session: Path) -> str:
+    for fname in ("session.json", "result.json", "driver.json"):
+        p = session / fname
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text())
+                if isinstance(data, dict) and data.get("benchmark"):
+                    return str(data["benchmark"])
+            except (OSError, json.JSONDecodeError):
+                continue
+    return "bench2drive"
+
+
+def summarize(rest):
+    kinds = set()
+    for arg in rest:
+        if arg.startswith("-"):
+            continue
+        p = Path(arg)
+        if p.is_dir():
+            kinds.add("alpasim" if _session_benchmark(p) == "alpasim" else "carla")
+    if len(kinds) > 1:
+        print("ERROR: cannot mix CARLA and AlpaSim sessions in one `reins summarize` call", file=sys.stderr)
+        return 2
+    tool = "tools/alpasim_cost.py" if kinds == {"alpasim"} else "tools/summarize_results.py"
+    return subprocess.call([sys.executable, str(REPO / tool), *rest])
+
+
 def batch(args, rest):
     from reins import run
     routes = [l.split("#")[0].strip() for l in Path(args.routes).read_text().splitlines()]
     routes = [r for r in routes if r]
     if args.hpc_lanes:
         from reins import hpc_batch
-        return hpc_batch.run(routes, args.hpc_lanes, args.out, rest, first_lane=args.first_lane, stop_pool=args.stop_pool)
+        return hpc_batch.run(routes, args.hpc_lanes, args.out, rest, first_lane=args.first_lane,
+                             stop_pool=args.stop_pool, first_port=args.first_port)
+    failed = 0
     for i, route in enumerate(routes, 1):
         print(f"--- {i}/{len(routes)}: route {route}")
         try:
-            run.main([route, *rest])
+            rc = run.main([route, *rest])
+            if rc not in (None, 0):
+                failed += 1
         except SystemExit as e:  # one failed launch does not stop the batch; infra failures are rerun
+            if e.code not in (None, 0):
+                failed += 1
             print(f"    route {route} did not complete: {e}")
-    return 0
+    return 1 if failed else 0
 
 
 def main():
@@ -121,16 +171,17 @@ def main():
         p.add_argument("--hpc-lanes", type=int, default=0,
                        help="drive this many routes at once in the --hpc-pool job (HPC_POOL), one per lane (docs/HPC.md)")
         p.add_argument("--first-lane", type=int, default=0, help="with --hpc-lanes: lanes first-lane, first-lane + 1...")
+        p.add_argument("--first-port", type=int, default=8800, help="with --hpc-lanes: first local probe port (default 8800)")
         p.add_argument("--out", type=Path, help="with --hpc-lanes: one session per route here; run again to drive the rest")
         p.add_argument("--stop-pool", action="store_true", help="with --hpc-lanes: end the job once every drive is done")
         args, extra = p.parse_known_args(rest)
         if args.hpc_lanes and not args.out:
             p.error("--hpc-lanes needs --out")
-        if not args.hpc_lanes and (args.first_lane or args.out or args.stop_pool):
-            p.error("--first-lane, --out and --stop-pool need --hpc-lanes")
+        if not args.hpc_lanes and (args.first_lane or args.out or args.stop_pool or args.first_port != 8800):
+            p.error("--first-lane, --first-port, --out and --stop-pool need --hpc-lanes")
         return batch(args, extra)
     if cmd == "summarize":
-        return subprocess.call([sys.executable, str(REPO / "tools/summarize_results.py"), *rest])
+        return summarize(rest)
     if cmd == "mcp":
         from reins import mcp_server
         sys.argv = ["reins.mcp_server", *rest]

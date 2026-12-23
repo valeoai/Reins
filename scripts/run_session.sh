@@ -18,7 +18,7 @@
 #
 # Env: BENCHMARK (bench2drive | fail2drive) selects the leaderboard, the CARLA build and where
 #        routes are resolved from. The two are different benchmarks with different route budgets
-#        and different success rules: never pool their scores (benchmark/PROTOCOL.md).
+#        and different success rules: never pool their scores.
 #      ACCESS (privileged | sensors | dense; default = the config's `access`)
 #      CARLA_ROOT ($HOME/carla)  F2D_CARLA_ROOT ($HOME/f2d_carla)
 #      GPU_RANK (0)  CARLA_PORT (20000)  TM_PORT (CARLA_PORT+20000)
@@ -26,8 +26,7 @@
 #      CARLA_EXTERNAL=1 to reuse an already-running CARLA server on CARLA_PORT
 #      AGENT_MAX_TICKS (bench2drive: 4000 = the stock 200 s route budget. fail2drive: unset =
 #        stock, which has no tick cap at all. Setting it on either makes scores non-standard.)
-#      SIM_RECORD (1): CARLA recorder log of the whole simulation into SESSION_DIR (replay with
-#        tools/replay_sim.py); 0 turns it off
+#      SIM_RECORD (1): CARLA recorder log of the whole simulation into SESSION_DIR; 0 turns it off
 #      RECORD_CAMERA_EVERY (config value): log the record.camera_id frame every N ticks to camera_log/
 set -euo pipefail
 
@@ -49,8 +48,14 @@ elif [ "$BENCHMARK" = fail2drive ]; then
     if [ -f "$F2D_SPLIT/$ROUTE_ARG.xml" ]; then
         ROUTES="$F2D_SPLIT/$ROUTE_ARG.xml"
     elif [[ "$ROUTE_ARG" =~ ^[0-9]+$ ]]; then
-        ROUTES="$(printf '%s\n' "$F2D_SPLIT"/*_$(printf '%04d' "$ROUTE_ARG").xml)"
-        [ -f "$ROUTES" ] || { echo "ERROR: no Fail2Drive route with id $(printf '%04d' "$ROUTE_ARG")" >&2; exit 1; }
+        ROUTE_NUM="$(printf '%04d' "$((10#$ROUTE_ARG))")"
+        matches=("$F2D_SPLIT"/*_"$ROUTE_NUM".xml)
+        if [ "${#matches[@]}" -eq 1 ] && [ -f "${matches[0]}" ]; then
+            ROUTES="${matches[0]}"
+        else
+            echo "ERROR: no Fail2Drive route with id $ROUTE_NUM" >&2
+            exit 1
+        fi
     else
         echo "ERROR: no Fail2Drive route '$ROUTE_ARG' (expected a name like Base_Animals_0075, a" >&2
         echo "       route id like 75, or a path to an XML). See $F2D_SPLIT/" >&2
@@ -77,6 +82,12 @@ fi
 : "${TM_PORT:=$((CARLA_PORT + 20000))}"
 : "${TM_SEED:=0}"
 : "${PROBE_CONFIG:=$REPO_ROOT/reins/config.yaml}"
+for _v in GPU_RANK CARLA_PORT TM_PORT TM_SEED; do
+    [[ "${!_v}" =~ ^[0-9]+$ ]] || { echo "ERROR: $_v must be a non-negative integer, got '${!_v}'" >&2; exit 1; }
+done
+if [ -n "${AGENT_MAX_TICKS:-}" ]; then
+    [[ "$AGENT_MAX_TICKS" =~ ^[0-9]+$ ]] || { echo "ERROR: AGENT_MAX_TICKS must be a non-negative integer, got '$AGENT_MAX_TICKS'" >&2; exit 1; }
+fi
 # The stock tick budget of THIS benchmark, for the daemon's `status.ticks_left` display only:
 # Bench2Drive's leaderboard caps a route at 4000 ticks, Fail2Drive's does not cap at all.
 # AGENT_MAX_TICKS, when set, overrides both the leaderboard's cap and this display.
@@ -99,11 +110,11 @@ if [ -n "${RECORD_CAMERA_EVERY:-}" ]; then
     sed -i -E "s/^(\s*camera_every_n_ticks:)\s*[0-9]+/\1 $RECORD_CAMERA_EVERY/" "$SESSION_DIR/config.yaml"
 fi
 : "${SIM_RECORD:=1}"
+[[ "$SIM_RECORD" =~ ^[01]$ ]] || { echo "ERROR: SIM_RECORD must be 0 or 1, got '$SIM_RECORD'" >&2; exit 1; }
 RECORD_ARGS=()
 [ "$SIM_RECORD" = "1" ] && RECORD_ARGS=(--record="$SESSION_DIR")
-# CODE_FULL_RES=1 (run_eval.sh CODE_TOOL=on): also write native-resolution frames for the driver's scripts
-# GT_DENSE=1: on a privileged session, also write GT depth + instance arrays (scene capture for
-# tools/teach_perception.py). The dense track turns them on by itself.
+# CODE_FULL_RES=1: also write native-resolution frames for the driver's scripts
+# GT_DENSE=1: on a privileged session, also write GT depth + instance arrays. The dense track turns them on by itself.
 if [ "${GT_DENSE:-0}" = 1 ]; then
     sed -i -E "/^gt_dense:/,/^[a-z]/ s/^  enabled:.*/  enabled: true/" "$SESSION_DIR/config.yaml"
 fi
@@ -111,17 +122,18 @@ fi
 if [ "${PRIV_EXTRAS:-0}" = 1 ]; then
     sed -i -E "/^privileged_extras:/,/^[a-z]/ s/^  enabled:.*/  enabled: true/" "$SESSION_DIR/config.yaml"
 fi
-# INFO_EXTRAS=1: camera tracks get rules text, scenarios, predict / plan_check on their own obstacles
+# INFO_EXTRAS=1: camera tracks get rules text, predict / plan_check on their own obstacles
 if [ "${INFO_EXTRAS:-0}" = 1 ]; then
     sed -i -E "/^info_extras:/,/^[a-z]/ s/^  enabled:.*/  enabled: true/" "$SESSION_DIR/config.yaml"
 fi
 # PID_LONG / PID_MAX_THROTTLE: the plan controller's longitudinal setting (tools/controller_model.json)
 if [ -n "${PID_LONG:-}" ]; then
+    [[ "$PID_LONG" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "ERROR: invalid PID_LONG '$PID_LONG'" >&2; exit 1; }
     sed -i -E "s/^  long_mode: .*/  long_mode: $PID_LONG/" "$SESSION_DIR/config.yaml"
 fi
-# PID_PRESET=plus: the Privileged+ controller (launch boost, pure-pursuit steering, graded braking at
-# cruise), as measured into tools/controller_model.json row "plus". Individual PID_* switches below
-# still apply on top.
+# PID_PRESET=plus: the Privileged+ controller (launch boost, adaptive steering with tighter lookahead,
+# graded braking at cruise), as measured into tools/controller_model.json row "plus". Individual PID_*
+# switches below still apply on top.
 if [ "${PID_PRESET:-}" = plus ]; then
     sed -i -E "s/^  launch_throttle: .*/  launch_throttle: 1.0/; s/^  speed_scale: .*/  speed_scale: 0.5/; \
                s/^  speed_offset: .*/  speed_offset: 1.2/; s/^  lookahead_min: .*/  lookahead_min: 2.2/; \
@@ -129,23 +141,45 @@ if [ "${PID_PRESET:-}" = plus ]; then
                s/^  avoid_speed_band: .*/  avoid_speed_band: [5.0, 6.7]/" "$SESSION_DIR/config.yaml"
 fi
 if [ -n "${PID_LAUNCH_THROTTLE:-}" ]; then
+    [[ "$PID_LAUNCH_THROTTLE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: invalid PID_LAUNCH_THROTTLE '$PID_LAUNCH_THROTTLE'" >&2; exit 1; }
     sed -i -E "s/^  launch_throttle: .*/  launch_throttle: $PID_LAUNCH_THROTTLE/" "$SESSION_DIR/config.yaml"
 fi
 if [ -n "${PID_MAX_THROTTLE:-}" ]; then
+    [[ "$PID_MAX_THROTTLE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: invalid PID_MAX_THROTTLE '$PID_MAX_THROTTLE'" >&2; exit 1; }
     sed -i -E "s/^  max_throttle: .*/  max_throttle: $PID_MAX_THROTTLE/" "$SESSION_DIR/config.yaml"
 fi
 if [ "${CODE_FULL_RES:-0}" = 1 ]; then
     sed -i -E "s/^  full_res_frames:.*/  full_res_frames: true/" "$SESSION_DIR/config.yaml"
 fi
-ACCESS_EFFECTIVE="$(awk '/^access:/{print $2}' "$SESSION_DIR/config.yaml")"
-PROBE_ADDR="${PROBE_HOST:-$(awk '/^host:/{print $2}' "$PROBE_CONFIG")}:${PROBE_PORT:-$(awk '/^port:/{print $2}' "$PROBE_CONFIG")}"
-cat > "$SESSION_DIR/session.json" <<EOF
-{"benchmark": "$BENCHMARK", "route": "$ROUTE_STEM",
- "routes": "$ROUTES", "access": "$ACCESS_EFFECTIVE", "tm_seed": $TM_SEED, "carla_port": $CARLA_PORT, "probe_addr": "$PROBE_ADDR",
- "max_ticks": ${AGENT_MAX_TICKS:-${PROBE_TICK_BUDGET:-null}}, "sim_record": $SIM_RECORD,
- "camera_every_n_ticks": $(awk '/^ *camera_every_n_ticks:/{print $2}' "$SESSION_DIR/config.yaml"), "started": "$(date -Iseconds)",
- "repo_commit": "$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || cat "$REPO_ROOT/GIT_HEAD_SHA" 2>/dev/null || echo unknown)"}
-EOF
+ACCESS_EFFECTIVE="$(awk '/^access:/{print $2; exit}' "$SESSION_DIR/config.yaml")"
+PROBE_ADDR="${PROBE_HOST:-$(awk '/^host:/{print $2; exit}' "$PROBE_CONFIG")}:${PROBE_PORT:-$(awk '/^port:/{print $2; exit}' "$PROBE_CONFIG")}"
+CAM_EVERY="$(awk '/^ *camera_every_n_ticks:/{print $2; exit}' "$SESSION_DIR/config.yaml")"
+REPO_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || cat "$REPO_ROOT/GIT_HEAD_SHA" 2>/dev/null || echo unknown)"
+MAX_TICKS_RAW="${AGENT_MAX_TICKS:-${PROBE_TICK_BUDGET:-}}"
+python3 - "$SESSION_DIR/session.json" "$BENCHMARK" "$ROUTE_STEM" "$ROUTES" "$ACCESS_EFFECTIVE" \
+    "$TM_SEED" "$CARLA_PORT" "$PROBE_ADDR" "$MAX_TICKS_RAW" "$SIM_RECORD" "$CAM_EVERY" \
+    "$(date -Iseconds)" "$REPO_COMMIT" <<'PY'
+import json, sys
+(out, bench, route, routes, access, tm_seed, carla_port, probe_addr,
+ max_ticks, sim_record, cam_every, started, commit) = sys.argv[1:]
+doc = {
+    "benchmark": bench,
+    "route": route,
+    "routes": routes,
+    "access": access,
+    "tm_seed": int(tm_seed, 10),
+    "carla_port": int(carla_port, 10),
+    "probe_addr": probe_addr,
+    "max_ticks": int(max_ticks, 10) if max_ticks else None,
+    "sim_record": int(sim_record, 10),
+    "camera_every_n_ticks": int(cam_every, 10) if cam_every else 0,
+    "started": started,
+    "repo_commit": commit,
+}
+with open(out, "w") as f:
+    json.dump(doc, f)
+    f.write("\n")
+PY
 
 echo "=== CARLA probe session ==="
 echo "    bench:    $BENCHMARK"
@@ -164,7 +198,7 @@ cleanup() {
     if [ -z "${CARLA_EXTERNAL:-}" ]; then
         # CarlaUE4.sh is a wrapper: kill the real binary by its unique RPC port too, or it keeps the GPU.
         if [ -n "$CARLA_PID" ]; then disown "$CARLA_PID" 2>/dev/null || true; fi   # no "Killed" job notice
-        pkill -9 -f "carla-rpc-port=$CARLA_PORT" 2>/dev/null || true
+        pkill -9 -u "$(id -u)" -f "carla-rpc-port=${CARLA_PORT}([[:space:]]|$)" 2>/dev/null || true
         if [ -n "$CARLA_PID" ]; then kill -9 "$CARLA_PID" 2>/dev/null || true; fi
     fi
     exit "$rc"
@@ -178,6 +212,7 @@ if [ -z "${CARLA_EXTERNAL:-}" ]; then
 fi
 
 echo -n "    waiting for CARLA"
+ready=0
 for _ in $(seq 1 90); do
     if python - "$CARLA_PORT" <<'PY' 2>/dev/null
 import sys, carla
@@ -185,18 +220,29 @@ client = carla.Client("localhost", int(sys.argv[1]))
 client.set_timeout(2.0)
 client.get_server_version()
 PY
-    then echo " ready."; break; fi
+    then echo " ready."; ready=1; break; fi
     if [ -n "$CARLA_PID" ] && ! kill -0 "$CARLA_PID" 2>/dev/null; then
         echo " CARLA died (see $SESSION_DIR/carla.log)"; exit 1
     fi
     echo -n "."; sleep 2
 done
+if [ "$ready" -ne 1 ]; then
+    echo " timed out (see $SESSION_DIR/carla.log)" >&2
+    exit 1
+fi
 
 cd "$SESSION_DIR"
+# Preserve inherited CUDA_VISIBLE_DEVICES when set; when single-GPU masked, pass --gpu-rank=0.
+EFFECTIVE_CUDA="${CUDA_VISIBLE_DEVICES:-$GPU_RANK}"
+if [[ "$EFFECTIVE_CUDA" == *,* ]]; then
+    EVAL_GPU_RANK="$GPU_RANK"
+else
+    EVAL_GPU_RANK=0
+fi
 # PYTHONUNBUFFERED: evaluator.log is a redirect, so python fully buffers it. Bench2Drive's fork
 # passes flush=True on every print and Fail2Drive's does not, which left the F2D log empty for
 # minutes at a time -- exactly while a slow Town13 load is the thing you want to watch.
-CUDA_VISIBLE_DEVICES="$GPU_RANK" PYTHONUNBUFFERED=1 python "$LEADERBOARD_ROOT/leaderboard/leaderboard_evaluator.py" \
+CUDA_VISIBLE_DEVICES="$EFFECTIVE_CUDA" PYTHONUNBUFFERED=1 python "$LEADERBOARD_ROOT/leaderboard/leaderboard_evaluator.py" \
     --routes="$ROUTES" \
     --repetitions=1 \
     --track=SENSORS \
@@ -208,18 +254,23 @@ CUDA_VISIBLE_DEVICES="$GPU_RANK" PYTHONUNBUFFERED=1 python "$LEADERBOARD_ROOT/le
     --port="$CARLA_PORT" \
     --traffic-manager-port="$TM_PORT" \
     --traffic-manager-seed="$TM_SEED" \
-    --gpu-rank="$GPU_RANK" ${RECORD_ARGS[@]+"${RECORD_ARGS[@]}"} >"$SESSION_DIR/evaluator.log" 2>&1 &
+    --gpu-rank="$EVAL_GPU_RANK" ${RECORD_ARGS[@]+"${RECORD_ARGS[@]}"} >"$SESSION_DIR/evaluator.log" 2>&1 &
 EVAL_PID=$!
 echo "    evaluator running (log: $SESSION_DIR/evaluator.log)"
 
 # The evaluator can hang in teardown AFTER scores are written (it then ignores SIGINT). Once the
 # agent has been destroyed, give it up to 120 s to write the global record, then kill it.
 done_since=""
+killed_after_record=0
 while kill -0 "$EVAL_PID" 2>/dev/null; do
     if [ -f "$SESSION_DIR/probe_done.json" ]; then
         [ -z "$done_since" ] && done_since=$(date +%s)
-        if python3 -c "import json,sys; d=json.load(open('result.json')); sys.exit(0 if d.get('_checkpoint',{}).get('global_record') else 1)" 2>/dev/null \
-            || [ $(( $(date +%s) - done_since )) -ge 120 ]; then
+        if python3 -c "import json,sys; d=json.load(open('result.json')); sys.exit(0 if d.get('_checkpoint',{}).get('global_record') else 1)" 2>/dev/null; then
+            killed_after_record=1
+            sleep 5
+            kill -9 "$EVAL_PID" 2>/dev/null || true
+            break
+        elif [ $(( $(date +%s) - done_since )) -ge 120 ]; then
             sleep 5
             kill -9 "$EVAL_PID" 2>/dev/null || true
             break
@@ -227,8 +278,13 @@ while kill -0 "$EVAL_PID" 2>/dev/null; do
     fi
     sleep 5
 done
-wait "$EVAL_PID" 2>/dev/null || true
+eval_rc=0
+wait "$EVAL_PID" 2>/dev/null || eval_rc=$?
 EVAL_PID=""
+if [ "$killed_after_record" -eq 1 ]; then
+    eval_rc=0
+fi
 
 echo "=== probe session ended -> $SESSION_DIR"
 python3 "$REPO_ROOT/tools/summarize_results.py" "$SESSION_DIR" || true
+exit "$eval_rc"

@@ -21,12 +21,12 @@ count() {
     find "$d" -type f ! -name .unpacked ! -path '*/__pycache__/*' ! -path "$d/CarlaUE4/Saved/*" | wc -l
 }
 
-# An install is complete when it has as many of them as when it was unpacked: the purge deletes single files
-# (a map never driven goes first), so checking the binary alone is not enough.
+# An install is complete when it has at least as many files as when it was unpacked: the purge deletes
+# single files (a map never driven goes first), while a stray extra file should not trigger a 50 GB re-unpack.
 complete() {
     local d="${1%/}"
     [ -f "$d/.unpacked" ] && [ -f "$d/CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping" ] \
-        && [ "$(count "$d")" = "$(cat "$d/.unpacked")" ]
+        && [ "$(count "$d")" -ge "$(cat "$d/.unpacked")" ]
 }
 
 if [ "${1:-}" = --check ]; then
@@ -55,7 +55,7 @@ unpack() {   # DIR ARCHIVE...
     local dir="$1"; shift
     if complete "$dir"; then echo "$dir: complete"; return 0; fi
     echo "$dir: unpacking $*"
-    rm -rf "$dir"
+    rm -rf "${dir:?}"
     mkdir -p "$dir"
     for a in "$@"; do tar -xzf "$ARCHIVE/$a" -C "$dir"; done
     chmod +x "$dir/CarlaUE4.sh"

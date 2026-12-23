@@ -23,15 +23,18 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 NOT_YET = 75                     # exit code: no answer yet
 WAIT_S = 300.0                   # how long a login-node command waits before it exits NOT_YET
@@ -39,6 +42,7 @@ POLL_S = 0.1
 IDLE_S = float(os.environ.get("RELAY_IDLE_S", 900))        # no command for this long: the driver is gone
 LANE_IDLE_S = float(os.environ.get("RELAY_LANE_IDLE_S", 900))   # no session for this long: free the GPU
 MIN_LEFT_S = float(os.environ.get("RELAY_MIN_LEFT_S", 2700))    # a route load and a drive: no new one later than this
+LOAD_TIMEOUT_S = float(os.environ.get("RELAY_LOAD_TIMEOUT_S", 1800))  # abort hung simulator load after this long
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 REPO = Path(__file__).resolve().parents[1]
 SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2drive": REPO / "scripts" / "run_session.sh",
@@ -52,15 +56,57 @@ VALUE = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
 
 def write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{socket.gethostname()}")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def write_exclusive(path: Path, text: str) -> bool:
+    """Atomically create `path` only if it does not already exist. Returns True if created, False if already present."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            # Filesystems without hard-link support: fall back to O_CREAT | O_EXCL
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError:
+                return False
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            return True
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def read_json(path: Path) -> Optional[Dict[str, Any]]:
     try:
         return json.loads(path.read_text())
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
         return None
 
 
@@ -82,70 +128,132 @@ class Bridge:
         self.box = session / "relay"
         (self.box / "in").mkdir(parents=True, exist_ok=True)
         (self.box / "out").mkdir(exist_ok=True)
-        self.sent: Dict[str, int] = {}
+        self.sent: Dict[str, Tuple[int, int]] = {}
         self.sock: Optional[socket.socket] = None
+        self._buf = bytearray()
 
-    def ask(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """The daemon's reply; None when it has closed the connection."""
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def ask(self, request: Dict[str, Any], *, check_cancel: bool = True, alive=None,
+            timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """The daemon's reply; None when it has closed the connection, been cancelled, or timed out."""
+        if self.sock is None:
+            return None
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
             self.sock.sendall((json.dumps(request) + "\n").encode())
-            line = self.rfile.readline()
-        except OSError:
+            while True:
+                nl = self._buf.find(b"\n")
+                if nl != -1:
+                    line = bytes(self._buf[:nl + 1])
+                    del self._buf[:nl + 1]
+                    return json.loads(line.decode("utf-8"))
+                if check_cancel and (self.box / "cancel").exists():
+                    return None
+                if alive is not None and not alive():
+                    return None
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                wait = 0.5
+                if deadline is not None:
+                    wait = min(wait, max(0.05, deadline - time.monotonic()))
+                readable, _, _ = select.select([self.sock], [], [], wait)
+                if not readable:
+                    continue
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    return None
+                self._buf.extend(chunk)
+        except (OSError, ValueError):
             return None
-        return json.loads(line) if line else None
 
-    def connect(self, alive) -> bool:
+    def connect(self, alive, timeout: Optional[float] = None) -> bool:
+        deadline = time.monotonic() + (LOAD_TIMEOUT_S if timeout is None else timeout)
         while alive():
+            if (self.box / "cancel").exists():
+                print("[mailbox] cancelled while waiting for daemon", flush=True)
+                return False
+            if time.monotonic() >= deadline:
+                print("[mailbox] load timed out waiting for daemon", flush=True)
+                return False
             try:
                 self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=5.0)
                 self.sock.settimeout(None)
-                self.rfile = self.sock.makefile("r")
+                self._buf = bytearray()
                 return True
             except OSError:
-                time.sleep(1.0)
+                time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
         return False
 
     def new_files(self) -> List[str]:
         """The frames written or rewritten since the last call."""
         out = []
-        for f in sorted((self.session / "frames").rglob("*")):
-            if f.is_file():
-                rel, stamp = str(f.relative_to(self.session)), f.stat().st_mtime_ns
-                if self.sent.get(rel) != stamp:
-                    self.sent[rel] = stamp
-                    out.append(rel)
+        frames = self.session / "frames"
+        if not frames.is_dir():
+            return out
+        for f in sorted(frames.rglob("*")):
+            try:
+                if f.is_file():
+                    st = f.stat()
+                    rel, stamp = str(f.relative_to(self.session)), (st.st_mtime_ns, st.st_size)
+                    if self.sent.get(rel) != stamp:
+                        self.sent[rel] = stamp
+                        out.append(rel)
+            except OSError:
+                continue
         return out
 
-    def run(self, alive) -> None:
-        if not self.connect(alive):
-            return
-        first = self.ask({"cmd": "status"})          # answered once the route is loaded
-        if first is None:
-            return
-        write_atomic(self.box / "ready.json", json.dumps({"status": first, "files": self.new_files()}))
-        last = time.monotonic()
-        while alive():
-            if (self.box / "cancel").exists():
-                print("[mailbox] cancelled: shutting the session down", flush=True)
-                self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"})
-                return
-            pending = sorted((f for f in (self.box / "in").glob("*.json") if not (self.box / "out" / f.name).exists()),
-                             key=lambda f: f.name)
-            if not pending:
-                if time.monotonic() - last > IDLE_S:
-                    print(f"[mailbox] no command for {IDLE_S:.0f} s: shutting the session down", flush=True)
-                    self.ask({"cmd": "shutdown", "why": "operator abort: the driver sent nothing for too long"})
-                    return
-                time.sleep(POLL_S)
-                continue
-            request = json.loads(pending[0].read_text())
-            t0 = time.monotonic()
-            reply = self.ask(request)
-            write_atomic(self.box / "out" / pending[0].name, json.dumps(
-                {"reply": reply, "files": self.new_files(), "daemon_s": round(time.monotonic() - t0, 3)}))
+    def run(self, alive) -> bool:
+        try:
+            if not self.connect(alive):
+                return False
+            first = self.ask({"cmd": "status"}, alive=alive, timeout=LOAD_TIMEOUT_S)  # answered once the route is loaded
+            if first is None:
+                if (self.box / "cancel").exists():
+                    print("[mailbox] cancelled during route load: shutting the session down", flush=True)
+                    self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"}, check_cancel=False, timeout=30.0)
+                return False
+            write_atomic(self.box / "ready.json", json.dumps({"status": first, "files": self.new_files()}))
             last = time.monotonic()
-            if reply is None:
-                return
+            while alive():
+                if (self.box / "cancel").exists():
+                    print("[mailbox] cancelled: shutting the session down", flush=True)
+                    self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"}, check_cancel=False, timeout=30.0)
+                    return True
+                pending = sorted((f for f in (self.box / "in").glob("*.json") if not (self.box / "out" / f.name).exists()),
+                                 key=lambda f: f.name)
+                if not pending:
+                    if time.monotonic() - last > IDLE_S:
+                        print(f"[mailbox] no command for {IDLE_S:.0f} s: shutting the session down", flush=True)
+                        self.ask({"cmd": "shutdown", "why": "operator abort: the driver sent nothing for too long"},
+                                 check_cancel=False, timeout=30.0)
+                        return True
+                    time.sleep(POLL_S)
+                    continue
+                request = read_json(pending[0])
+                if request is None:
+                    time.sleep(POLL_S)
+                    continue
+                t0 = time.monotonic()
+                reply = self.ask(request, alive=alive)
+                if reply is None and (self.box / "cancel").exists():
+                    print("[mailbox] cancelled mid-command: shutting the session down", flush=True)
+                    self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"}, check_cancel=False, timeout=30.0)
+                    return True
+                write_atomic(self.box / "out" / pending[0].name, json.dumps(
+                    {"reply": reply, "files": self.new_files(), "daemon_s": round(time.monotonic() - t0, 3)}))
+                last = time.monotonic()
+                if reply is None:
+                    return True
+            return True
+        finally:
+            self.close()
 
 
 def free_port() -> int:
@@ -206,8 +314,13 @@ def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
             p = subprocess.Popen(["bash", str(script), spec["route"], str(session)],
                                  env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                Bridge(session, port).run(lambda: p.poll() is None)
-                rc = p.wait(timeout=300)
+                clean = Bridge(session, port).run(lambda: p.poll() is None)
+                if clean:
+                    rc = p.wait(timeout=300)
+                else:
+                    rc = p.poll()
+                    if rc is None:
+                        rc = -1
             except subprocess.TimeoutExpired:
                 rc = -1
             finally:
@@ -223,10 +336,14 @@ def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
                 except ProcessLookupError:
                     pass
                 p.wait()
-    except Exception as e:
-        print(f"[lane {k}] {spec['name']}: {e!r}", flush=True)
-        write_atomic(session / "relay" / "ended.json", json.dumps({"rc": 1, "error": repr(e)}))
-        return 1
+    except BaseException as e:
+        if isinstance(e, Exception):
+            print(f"[lane {k}] {spec['name']}: {e!r}", flush=True)
+            write_atomic(session / "relay" / "ended.json", json.dumps({"rc": 1, "error": repr(e)}))
+            return 1
+        if not (session / "relay" / "ended.json").exists():
+            write_atomic(session / "relay" / "ended.json", json.dumps({"rc": -15, "error": repr(e)}))
+        raise
     write_atomic(session / "relay" / "ended.json", json.dumps({"rc": rc}))
     if benchmark == "alpasim" and os.environ.get("RELAY_KEEP_ROLLOUTS", "0") != "1":
         # AlpaSim's rollout images (~350 MB) and staged ego-hood copies
@@ -244,23 +361,41 @@ def time_left() -> float:
 def lane(pool: Path, k: int) -> int:
     box = pool / "lanes" / str(k)
     box.mkdir(parents=True, exist_ok=True)
+    running_slot = box / "running.json"
+    running_slot.unlink(missing_ok=True)  # clear any leftover slot from a SIGKILLed previous job
+    prev_term = None
+    on_main = threading.current_thread() is threading.main_thread()
+    if on_main:
+        def _on_term(signum, _frame):
+            raise SystemExit(128 + signum)
+        prev_term = signal.signal(signal.SIGTERM, _on_term)
     last = time.monotonic()
-    while True:
-        if time_left() < MIN_LEFT_S:                              # what is waiting is for the next job on this pool
-            print(f"[lane {k}] done: the job ends in {time_left() / 60:.0f} min", flush=True)
-            return 0
-        spec = read_json(box / "next.json")
-        if spec is None:
-            if (pool / "stop").exists() or time.monotonic() - last > LANE_IDLE_S:
-                print(f"[lane {k}] done", flush=True)
+    try:
+        while True:
+            if time_left() < MIN_LEFT_S:                              # what is waiting is for the next job on this pool
+                print(f"[lane {k}] done: the job ends in {time_left() / 60:.0f} min", flush=True)
                 return 0
-            time.sleep(0.5)
-            continue
-        print(f"[lane {k}] {time.strftime('%T')} {spec['name']} on {spec['route']}", flush=True)
-        rc = run_one(pool, spec, k)
-        print(f"[lane {k}] {time.strftime('%T')} {spec['name']} ended, exit code {rc}", flush=True)
-        (box / "next.json").unlink()
-        last = time.monotonic()
+            try:
+                os.replace(box / "next.json", running_slot)
+            except FileNotFoundError:
+                if (pool / "stop").exists() or time.monotonic() - last > LANE_IDLE_S:
+                    print(f"[lane {k}] done", flush=True)
+                    return 0
+                time.sleep(0.5)
+                continue
+            try:
+                spec = read_json(running_slot)
+                if spec is None:
+                    continue
+                print(f"[lane {k}] {time.strftime('%T')} {spec['name']} on {spec['route']}", flush=True)
+                rc = run_one(pool, spec, k)
+                print(f"[lane {k}] {time.strftime('%T')} {spec['name']} ended, exit code {rc}", flush=True)
+            finally:
+                running_slot.unlink(missing_ok=True)
+            last = time.monotonic()
+    finally:
+        if on_main and prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 # ------------------------------------------------------------------ on a login node
@@ -271,33 +406,57 @@ def send(session: Path, head: Dict[str, Any], files: List[str]) -> int:
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
         for f in files:
-            if (session / f).is_file():
-                tar.add(str(session / f), arcname=f)
+            p = session / f
+            try:
+                if p.is_file():
+                    tar.add(str(p), arcname=f)
+            except OSError:
+                continue
     return 0
 
 
 def start(pool: Path, k: int, name: str) -> int:
-    spec = json.loads(sys.stdin.read())
-    assert spec["name"] == name and NAME.match(spec["route"]) and spec.get("benchmark", "bench2drive") in SESSION_SCRIPTS, spec
-    session, slot = pool / "sessions" / name, pool / "lanes" / str(k) / "next.json"
+    try:
+        spec = json.loads(sys.stdin.read())
+    except json.JSONDecodeError as e:
+        print(f"bad spec JSON: {e}", file=sys.stderr)
+        return 2
+    if (not isinstance(spec, dict)
+            or spec.get("name") != name
+            or not isinstance(spec.get("route"), str)
+            or not NAME.match(spec["route"])
+            or spec.get("benchmark", "bench2drive") not in SESSION_SCRIPTS):
+        print(f"invalid spec for {name}: {spec!r}", file=sys.stderr)
+        return 2
+    session = pool / "sessions" / name
+    lane_dir = pool / "lanes" / str(k)
+    slot, running_slot = lane_dir / "next.json", lane_dir / "running.json"
     relay = session / "relay"
     deadline = time.monotonic() + WAIT_S
     while not (relay / "queued").exists():
         if (relay / "started.json").exists() or (relay / "ended.json").exists():
             write_atomic(relay / "queued", "")
             break
+        running = read_json(running_slot)
+        if running is not None and running.get("name") == name:
+            write_atomic(relay / "queued", "")
+            break
         existing = read_json(slot)
         if existing is not None and existing.get("name") == name:
             write_atomic(relay / "queued", "")
             break
-        if not slot.parent.is_dir() or existing is not None:      # the job has not started, or the lane is busy
+        if not lane_dir.is_dir() or existing is not None or running is not None or slot.exists() or running_slot.exists():   # job not started, or lane busy
             if time.monotonic() > deadline:
                 return NOT_YET
             time.sleep(1.0)
             continue
         if not (relay / "spec.json").exists():
             write_atomic(relay / "spec.json", json.dumps(spec))
-        write_atomic(slot, json.dumps(spec))
+        if not write_exclusive(slot, json.dumps(spec)):
+            if time.monotonic() > deadline:
+                return NOT_YET
+            time.sleep(1.0)
+            continue
         write_atomic(relay / "queued", "")
     return send(session, {"started": True}, [])
 
@@ -306,14 +465,15 @@ def cancel(pool: Path, k: int, name: str) -> int:
     session, slot = pool / "sessions" / name, pool / "lanes" / str(k) / "next.json"
     relay = session / "relay"
     write_atomic(relay / "cancel", "")
-    existing = read_json(slot)
     removed = False
-    if existing is not None and existing.get("name") == name:
-        try:
-            slot.unlink()
-            removed = True
-        except FileNotFoundError:
-            pass
+    if not (relay / "started.json").exists():
+        existing = read_json(slot)
+        if existing is not None and existing.get("name") == name:
+            try:
+                slot.unlink()
+                removed = True
+            except FileNotFoundError:
+                pass
     if removed and not (relay / "started.json").exists() and not (relay / "ended.json").exists():
         write_atomic(relay / "ended.json", json.dumps({"rc": 1, "cancelled": True}))
     return send(session, {"cancelled": True, "removed_from_queue": removed}, [])
@@ -357,9 +517,19 @@ def finish(pool: Path, name: str) -> int:
     ended = wait_for(session / "relay" / "ended.json", WAIT_S)
     if ended is None:
         return NOT_YET
-    files = [str(f.relative_to(session)) for f in sorted(session.rglob("*")) if f.is_file()]
     skip = ("frames/", "relay/", "alpasim/rollouts/", "alpasim/scene_root/")   # sent already, ours, bulky logs / hoods
-    small = [f for f in files if not f.startswith(skip) and (session / f).stat().st_size < 50e6]
+    small: List[str] = []
+    for f in sorted(session.rglob("*")):
+        try:
+            if not f.is_file():
+                continue
+            rel = str(f.relative_to(session))
+            if rel.startswith(skip):
+                continue
+            if f.stat().st_size < 50e6:
+                small.append(rel)
+        except OSError:
+            continue
     return send(session, {"rc": ended["rc"]}, small)
 
 

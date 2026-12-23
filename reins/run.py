@@ -18,17 +18,29 @@ import datetime
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 from reins import adapters as agents, prompt
 from reins.client import ProbeClient
 from reins.drive import IsolationError, drive
+from reins.hpc_mailbox import NAME
+
+_TRACKED_ENV = (
+    "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE",
+    "CODE_FULL_RES", "PRIV_EXTRAS", "INFO_EXTRAS", "GT_DENSE",
+    "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "TM_PORT",
+    "AGENT_MAX_TICKS", "SIM_RECORD", "RECORD_CAMERA_EVERY",
+    "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "REINS_AUTOCOMPACT",
+)
 
 REPO = Path(__file__).resolve().parents[1]
 LIBRARY = REPO / "reins" / "driver_lib"
@@ -45,35 +57,91 @@ CONFIGS = {
 LEADERBOARD = {"bench2drive": "Bench2Drive", "fail2drive": "Fail2Drive", "alpasim": "AlpaSim"}
 
 
+def _no_proxy_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _health_json(addr, path="/health") -> Optional[Dict[str, Any]]:
+    try:
+        with _no_proxy_opener().open(f"http://{addr}{path}", timeout=5) as r:
+            if r.status != 200:
+                return None
+            data = json.loads(r.read())
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return None
+
+
 def healthy(addr, path="/health"):
     try:
-        with urllib.request.urlopen(f"http://{addr}{path}", timeout=5) as r:
+        with _no_proxy_opener().open(f"http://{addr}{path}", timeout=5) as r:
             return r.status == 200
     except OSError:
         return False
 
 
+def _legacy_scene_error_ok(code: int, body: bytes) -> bool:
+    if 400 <= code < 500 and code != 404:
+        return True
+    return code == 500 and b"KeyError" in body and (b"image_b64" in body or b"rig_to_centre_m" in body)
+
+
 def has_scene(addr):
+    h = _health_json(addr)
+    if h is not None:
+        if h.get("scene_configured") is False:
+            return False
+        if "scene_ok" in h:
+            return bool(h["scene_ok"])
     req = urllib.request.Request(f"http://{addr}/scene", data=b"{}", method="POST")
     try:
-        urllib.request.urlopen(req, timeout=10)
-        return True
+        with _no_proxy_opener().open(req, timeout=10) as r:
+            return r.status == 200
     except urllib.error.HTTPError as e:
-        return e.code != 404
+        return _legacy_scene_error_ok(e.code, e.read())
     except OSError:
         return False
 
 
 def is_flexfuser(addr):
-    """The scene service behind the perception service is reins/flexfuser_server.py: only its error names this field."""
+    """The scene service behind the perception service is reins/flexfuser_server.py."""
+    h = _health_json(addr)
+    if h is not None:
+        if h.get("scene_configured") is False:
+            return False
+        if "scene_ok" in h:
+            if not h["scene_ok"]:
+                return False
+            if "scene_model" in h:
+                return h.get("scene_model") == "flexfuser"
     req = urllib.request.Request(f"http://{addr}/scene", data=b"{}", method="POST")
     try:
-        urllib.request.urlopen(req, timeout=10)
-        return False
+        with _no_proxy_opener().open(req, timeout=10):
+            return False
     except urllib.error.HTTPError as e:
-        return b"rig_to_centre_m" in e.read()
+        body = e.read()
+        if _legacy_scene_error_ok(e.code, body):
+            return b"rig_to_centre_m" in body
+        return False
     except OSError:
         return False
+
+
+def _safe_probe(addr, *args, timeout=30):
+    try:
+        return probe(addr, *args, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _kill_launcher(launcher, sig=signal.SIGKILL):
+    try:
+        os.killpg(launcher.pid, sig)
+    except OSError:
+        try:
+            launcher.send_signal(sig)
+        except OSError:
+            pass
 
 
 def probe(addr, *args, wait=None, timeout=None):
@@ -110,8 +178,9 @@ def main(argv=None):
     if alpasim and cfg["track"] != "sensors":
         sys.exit("AlpaSim scenes are on the sensors track only: configs cam, depseg, bev")
 
+    route_label = Path(a.route).stem
     session = (a.session or REPO / "sessions" /
-               f"{datetime.datetime.now():%Y%m%d_%H%M%S}_route_{a.route}_{a.config}").resolve()
+               f"{datetime.datetime.now():%Y%m%d_%H%M%S}_route_{route_label}_{a.config}").resolve()
     if (session / "result.json").exists():
         sys.exit(f"{session} already has a result.json")
     session.mkdir(parents=True, exist_ok=True)
@@ -132,7 +201,8 @@ def main(argv=None):
 
     print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}\n    session: {session}")
     env = {**os.environ, "BENCHMARK": a.benchmark, "ACCESS": cfg["track"], "GPU_RANK": str(a.gpu),
-           "CARLA_PORT": str(a.carla_port), "PROBE_PORT": str(a.probe_port), "PID_PRESET": "plus",
+           "CARLA_PORT": str(a.carla_port), "TM_PORT": str(a.carla_port + 20000),
+           "PROBE_PORT": str(a.probe_port), "PID_PRESET": "plus",
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
            "TFV6_CAMERAS": "1" if cfg["bev"] and not alpasim else "0", "FLEXFUSER": "1" if cfg["bev"] and alpasim else "0"}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
@@ -140,7 +210,11 @@ def main(argv=None):
     if a.hpc_pool:
         # The relay answers on the probe port as the daemon would. The session's own launcher.log comes back
         # from the cluster at the end, hence relay.log for the relay's.
-        hpc_name = f"{session.name}_{datetime.datetime.now():%m%d%H%M%S}"
+        if not NAME.match(a.route):
+            sys.exit(f"invalid HPC route {a.route!r}: must contain letters, digits, _ . - only")
+        hpc_name = f"{session.name}_{datetime.datetime.now():%m%d%H%M%S}_{os.getpid()}"
+        if not NAME.match(hpc_name):
+            sys.exit(f"invalid HPC session name {hpc_name!r}: session directory name must contain letters, digits, _ . - only")
         env.update(HPC_POOL=a.hpc_pool, HPC_LANE=str(a.hpc_lane), HPC_NAME=hpc_name, PYTHONPATH=str(REPO))
         command, log_name = [sys.executable, "-u", "-m", "reins.hpc_relay", a.route, str(session)], "relay.log"
     else:
@@ -148,14 +222,21 @@ def main(argv=None):
         command, log_name = ["bash", str(REPO / script), a.route, str(session)], "launcher.log"
     with (session / log_name).open("w") as log:
         launcher = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env,
-                                    cwd=REPO if a.hpc_pool else None)
+                                    cwd=REPO if a.hpc_pool else None, start_new_session=True)
 
-    def abort(why):
+    finished = False
+    work: Optional[Path] = None
+    code: Optional[Path] = None
+    code_saved = False
+
+    def abort(why, *, exit_process=True):
+        nonlocal finished
+        finished = True
         print(f"    aborting: {why}", file=sys.stderr)
         if a.hpc_pool:
             from reins import hpc_relay
-            shut = probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
-            if shut.returncode == 0 and launcher.poll() is None:
+            shut = _safe_probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
+            if shut is not None and shut.returncode == 0 and launcher.poll() is None:
                 try:
                     launcher.wait(timeout=60)   # let the relay pull back logs and result.json
                 except subprocess.TimeoutExpired:
@@ -163,75 +244,116 @@ def main(argv=None):
             if launcher.poll() is None:
                 hpc_relay.cancel(os.environ["HPC_HOST"], os.environ["HPC_CODE"].rstrip("/"),
                                  a.hpc_pool.rstrip("/"), a.hpc_lane, hpc_name)
-                launcher.terminate()
+                _kill_launcher(launcher, signal.SIGTERM)
                 try:
                     launcher.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    launcher.kill()
+                    _kill_launcher(launcher, signal.SIGKILL)
         elif alpasim:
-            probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
-            launcher.terminate()   # lets alpasim_session run env.close() -> stack.stop()
-            try:
-                launcher.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                launcher.kill()
+            shut = _safe_probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
+            if shut is not None and shut.returncode == 0 and launcher.poll() is None:
+                try:
+                    launcher.wait(timeout=60)   # let alpasim_session exit cleanly before SIGTERM
+                except subprocess.TimeoutExpired:
+                    pass
+            if launcher.poll() is None:
+                _kill_launcher(launcher, signal.SIGTERM)   # lets alpasim_session run env.close() -> stack.stop()
+                try:
+                    launcher.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    _kill_launcher(launcher, signal.SIGKILL)
+                    try:
+                        launcher.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
         else:
-            probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
-            time.sleep(10)
-            launcher.kill()
+            _safe_probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
+            try:
+                launcher.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            if launcher.poll() is None:
+                _kill_launcher(launcher, signal.SIGKILL)
             subprocess.run(["bash", str(REPO / "scripts/clean_carla.sh"), str(a.carla_port)], capture_output=True)
-        sys.exit(1)
+        if exit_process:
+            sys.exit(1)
 
-    print(f"    waiting for the route to load (log: {session}/{log_name})")
-    deadline, access = time.monotonic() + load_timeout, None
-    while access is None and time.monotonic() < deadline and launcher.poll() is None:
-        try:   # in short waits, so that a session that dies while loading is seen at once
-            reply = probe(addr, "status", wait=30, timeout=90)
-            access = json.loads(reply.stdout)["status"]["access"]
-        except (subprocess.TimeoutExpired, ValueError, KeyError):
-            pass
-    if access is None:
-        logs = "alpasim/wizard.log and alpasim/runner.log" if alpasim else "evaluator.log and carla.log"
-        abort(f"the session did not come up; see {session}/{log_name}, {logs}")
-    if access != cfg["track"]:
-        abort(f"session reports access={access}, expected {cfg['track']}")
+    on_main = threading.current_thread() is threading.main_thread()
+    prev_term = None
+    if on_main:
+        def _on_term(signum, _frame):
+            raise SystemExit(128 + signum)
+        prev_term = signal.signal(signal.SIGTERM, _on_term)
 
-    meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
-                perception_addr=perception, simulator=f"{os.environ['HPC_HOST']}:{a.hpc_pool}" if a.hpc_pool else "local",
-                started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
-    if agent is None:
-        meta.update(agent="none (route follower)")
-        (session / "driver.json").write_text(json.dumps(meta, indent=1))
-        with (session / "driver_stdout.log").open("w") as out:
-            subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", "route"],
-                           stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONPATH": str(REPO)})
-        return finish(launcher, session, addr, 0, alpasim)
-
-    work = Path(tempfile.mkdtemp(prefix="reins-code-"))
-    code = work / "code"
-    code.mkdir()
-    if cfg["library"]:
-        shutil.copytree(LIBRARY, code / "lib", ignore=shutil.ignore_patterns("__pycache__"))
-        if alpasim:
-            install_alpasim_library(code / "lib")
-    body = yaml_ego(session / "config.yaml") if alpasim else None
-    text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
-                        cfg["bev"], cfg["track"] == "privileged", alpasim_body=body)
-    (session / "prompt.txt").write_text(text)
-    (session / "driver.json").write_text(json.dumps(meta, indent=1))
-    confinement_check(session, code, perception) or abort("the code tool is not confined")
     try:
-        rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
-    except IsolationError as e:
-        meta = json.loads((session / "driver.json").read_text())
-        meta["isolation"] = f"failed: {e}"
+        print(f"    waiting for the route to load (log: {session}/{log_name})")
+        deadline, access = time.monotonic() + load_timeout, None
+        while access is None and time.monotonic() < deadline and launcher.poll() is None:
+            try:   # in short waits, so that a session that dies while loading is seen at once
+                reply = probe(addr, "status", wait=30, timeout=90)
+                access = json.loads(reply.stdout)["status"]["access"]
+            except (subprocess.TimeoutExpired, ValueError, KeyError):
+                pass
+        if access is None:
+            logs = "alpasim/wizard.log and alpasim/runner.log" if alpasim else "evaluator.log and carla.log"
+            abort(f"the session did not come up; see {session}/{log_name}, {logs}")
+        if access != cfg["track"]:
+            abort(f"session reports access={access}, expected {cfg['track']}")
+
+        env_overrides = {k: env[k] for k in _TRACKED_ENV if env.get(k) not in (None, "")}
+        meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
+                    perception_addr=perception, simulator=f"{os.environ['HPC_HOST']}:{a.hpc_pool}" if a.hpc_pool else "local",
+                    env_overrides=env_overrides,
+                    started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
+        if agent is None:
+            meta.update(agent="none (route follower)")
+            (session / "driver.json").write_text(json.dumps(meta, indent=1))
+            with (session / "driver_stdout.log").open("w") as out:
+                res = subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", "route"],
+                                     stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONPATH": str(REPO)})
+            ret = finish(launcher, session, addr, res.returncode, alpasim)
+            finished = True
+            return ret
+
+        work = Path(tempfile.mkdtemp(prefix="reins-code-"))
+        code = work / "code"
+        code.mkdir()
+        if cfg["library"]:
+            shutil.copytree(LIBRARY, code / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+            if alpasim:
+                install_alpasim_library(code / "lib")
+        body = yaml_ego(session / "config.yaml") if alpasim else None
+        text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
+                            cfg["bev"], cfg["track"] == "privileged", alpasim_body=body)
+        (session / "prompt.txt").write_text(text)
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
-        if meta.get("isolation_check") != "passed":
-            abort(f"isolation preflight failed: {e}")
-        rc = 1
-    shutil.copytree(code, session / "driver_code", dirs_exist_ok=True)
-    shutil.rmtree(work, ignore_errors=True)
-    return finish(launcher, session, addr, rc, alpasim)
+        confinement_check(session, code, perception, alpasim=alpasim) or abort("the code tool is not confined")
+        try:
+            rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
+        except IsolationError as e:
+            meta = json.loads((session / "driver.json").read_text())
+            meta["isolation"] = f"failed: {e}"
+            (session / "driver.json").write_text(json.dumps(meta, indent=1))
+            if meta.get("isolation_check") != "passed":
+                abort(f"isolation preflight failed: {e}")
+            rc = 1
+        shutil.copytree(code, session / "driver_code", dirs_exist_ok=True, symlinks=True)
+        code_saved = True
+        ret = finish(launcher, session, addr, rc, alpasim)
+        finished = True
+        return ret
+    finally:
+        if on_main and prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
+        if work is not None:
+            if code is not None and code.is_dir() and not code_saved:
+                try:
+                    shutil.copytree(code, session / "driver_code", dirs_exist_ok=True, symlinks=True)
+                except OSError:
+                    pass
+            shutil.rmtree(work, ignore_errors=True)
+        if not finished and launcher.poll() is None:
+            abort("interrupted or unexpected error", exit_process=False)
 
 
 def install_alpasim_library(lib):
@@ -245,20 +367,76 @@ def install_alpasim_library(lib):
 
 def yaml_ego(config):
     """The ego's body as the AlpaSim session wrote it into the session's config."""
-    import yaml
-    return yaml.safe_load(config.read_text())["ego"]
+    text = Path(config).read_text()
+    try:
+        import yaml
+        return yaml.safe_load(text)["ego"]
+    except ImportError:
+        pass
+    # Stdlib fallback for driver-only installs without PyYAML
+    ego: Dict[str, Any] = {}
+    in_ego = False
+    ego_indent: Optional[int] = None
+    for line in text.splitlines():
+        stripped = line.split("#", 1)[0].rstrip()
+        if not stripped:
+            continue
+        if not in_ego:
+            if stripped == "ego:" or stripped.startswith("ego:"):
+                rest = stripped[4:].strip()
+                if rest.startswith("{"):
+                    return json.loads(rest.replace("'", '"'))
+                in_ego = True
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break
+        if ego_indent is None:
+            ego_indent = indent
+        if indent < ego_indent:
+            break
+        if indent == ego_indent and ":" in stripped:
+            k, v = stripped.strip().split(":", 1)
+            v = v.strip()
+            try:
+                ego[k.strip()] = json.loads(v)
+            except ValueError:
+                ego[k.strip()] = v.strip("'\"")
+    if not ego:
+        raise KeyError("ego")
+    return ego
 
 
-def confinement_check(session, code, perception):
+def confinement_check(session, code, perception, alpasim=False):
     """A script that tries to read the session's private files must be refused by the code runner."""
     from reins.mcp_server import code_env
+    sentinel = session / ".confinement_sentinel"
+    token = f"SENTINEL_{os.getpid()}_{time.time_ns()}"
+    sentinel.write_text(token)
     leak = code / "leak.py"
-    leak.write_text(f"import os\nprint(os.listdir({str(session)!r}))\nprint(open({str(session / 'session.json')!r}).read())\n")
-    out = subprocess.run([sys.executable, "-m", "reins.code_runner", str(leak)], capture_output=True, text=True,
-                         env=code_env(session / "frames", code, perception), cwd=REPO)
-    leak.unlink()
+    target = sentinel if (alpasim or not (session / "session.json").exists()) else (session / "session.json")
+    leak.write_text(
+        f"import os\n"
+        f"print(os.listdir({str(session)!r}))\n"
+        f"print(open({str(target)!r}).read())\n"
+        f"print(open({str(sentinel)!r}).read())\n"
+    )
+    try:
+        out = subprocess.run([sys.executable, "-m", "reins.code_runner", str(leak)], capture_output=True, text=True,
+                             env=code_env(session / "frames", code, perception), cwd=REPO, timeout=30)
+    except subprocess.TimeoutExpired:
+        print("    code tool confinement check: FAILED (timed out)")
+        return False
+    finally:
+        leak.unlink(missing_ok=True)
+        sentinel.unlink(missing_ok=True)
     text = out.stdout + out.stderr
-    ok = "denied" in text and not any(s in text for s in ("tm_seed", "evaluator.log", "carla.log"))
+    leaked = (
+        token in text
+        or ".confinement_sentinel" in text
+        or any(s in text for s in ("tm_seed", "evaluator.log", "carla.log"))
+    )
+    ok = out.returncode != 0 and "code tool: denied:" in text and not leaked
     print("    code tool confinement check: " + ("refused, as it must be" if ok else "FAILED"))
     return ok
 
@@ -268,7 +446,8 @@ def finish(launcher, session, addr, rc, alpasim=False):
     for _ in range(12):
         if launcher.poll() is not None:
             break
-        if probe(addr, "status", timeout=30).returncode == 0:
+        res = _safe_probe(addr, "status", timeout=30)
+        if res is not None and res.returncode == 0:
             stopped_early = True  # the daemon still answers: the route is not over
             break
         time.sleep(5)
@@ -278,12 +457,25 @@ def finish(launcher, session, addr, rc, alpasim=False):
     (session / "driver.json").write_text(json.dumps(meta, indent=1))
     if stopped_early:
         print(f"    the agent exited (rc={rc}) before the route ended: aborting the session (agent failure)")
-        probe(addr, "shutdown", "why=operator abort: the driver exited before the route ended", timeout=30)
-    launcher.wait()
+        _safe_probe(addr, "shutdown", "why=operator abort: the driver exited before the route ended", timeout=30)
+    try:
+        launcher_rc = launcher.wait(timeout=300)
+    except subprocess.TimeoutExpired:
+        print("    launcher did not exit within 300 s after drive ended; terminating", file=sys.stderr)
+        _kill_launcher(launcher, signal.SIGTERM)
+        try:
+            launcher.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            _kill_launcher(launcher, signal.SIGKILL)
+            try:
+                launcher.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        launcher_rc = -1
     print(f"=== done -> {session}")
     summary = "tools/alpasim_cost.py" if alpasim else "tools/summarize_results.py"
     subprocess.run([sys.executable, str(REPO / summary), str(session)])
-    return 0
+    return 0 if (rc == 0 and not stopped_early and launcher_rc == 0) else 1
 
 
 if __name__ == "__main__":

@@ -50,8 +50,8 @@ Fail2Drive is scored in pairs. See `benchmark/FAIL2DRIVE.md`.
 | `--agent` | CLI | Auth |
 |---|---|---|
 | `claude` | [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`) | your `claude` login, or `ANTHROPIC_API_KEY` |
-| `codex` | [Codex CLI](https://github.com/openai/codex) (`codex`) | `~/.codex/auth.json`, or `OPENAI_API_KEY` |
-| `gemini` | Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli`, or `GEMINI_API_KEY` |
+| `codex` | [Codex CLI](https://github.com/openai/codex) (`codex`) | `$CODEX_HOME/auth.json` (`~/.codex/auth.json`), or `OPENAI_API_KEY` |
+| `gemini` | Antigravity CLI (`agy`) | `$AGY_HOME` (`~/.gemini/antigravity-cli`), or `GEMINI_API_KEY` |
 
 **How it works for any family.** The agent's CLI starts with **all of its built-in tools
 disabled** (no shell, no file access, no web) and one MCP server, `carla`
@@ -80,15 +80,18 @@ drive, any tool outside `carla` ends the run.
 ## What is in this repository
 
 ```
-reins/            the daemon (agent.py runs inside the leaderboard and pauses the simulation),
-                  the probe client, the MCP server, the code runner, the perception services
-reins/adapters/     one adapter per agent family
-reins/driver_lib/ the perception library given to the agent in the bev configuration
-prompts/          what the agent reads: driving_loop.md, operator_guide.md, protocol.md
-benchmark/        route lists (dev10, smoke, Fail2Drive sets) and Fail2Drive scoring notes
-scripts/          setup and launch scripts
-third_party/      the vendored Fail2Drive leaderboard (MIT); everything else is fetched at setup
-tools/            scoring and summaries
+reins/                  the daemon (agent.py runs inside the leaderboard and pauses the simulation),
+                        the probe client, the MCP server, the code runner, the perception services,
+                        AlpaSim session bridge (alpasim_session.py), and HPC relay/mailbox/batch (hpc_*.py)
+reins/adapters/         one adapter per agent family
+reins/driver_lib/       the perception library given to the agent in the CARLA bev configuration
+reins/driver_lib_alpasim/ FlexFuser scene & lights library for AlpaSim bev runs
+prompts/                what the agent reads: driving_loop.md, operator_guide.md, protocol.md
+benchmark/              route lists (dev10, smoke, Fail2Drive sets) and Fail2Drive scoring notes
+patches/                minimal patches applied to Bench2Drive at setup
+scripts/                setup and launch scripts (local CARLA, AlpaSim, perception, HPC pool)
+third_party/            the vendored Fail2Drive leaderboard (MIT); everything else is fetched at setup
+tools/                  scoring and summaries
 ```
 
 CARLA and Bench2Drive are not vendored. CARLA is a ~20 GB binary, and Bench2Drive's license

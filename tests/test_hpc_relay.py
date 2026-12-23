@@ -156,7 +156,7 @@ def test_a_job_about_to_end_leaves_the_session_to_the_next_one(tmp_path, monkeyp
 
 
 def test_an_answer_cannot_write_outside_the_session(tmp_path):
-    for name in ("../evil", "/tmp/evil"):
+    for name in ("../evil", "/tmp/evil", ".", ""):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tar:
             for n in ("_reply.json", name):
@@ -164,8 +164,17 @@ def test_an_answer_cannot_write_outside_the_session(tmp_path):
                 info.size = 2
                 tar.addfile(info, io.BytesIO(b"{}"))
         buf.seek(0)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="refused"):
             hpc_relay.unpack(buf, tmp_path)
+    # First member must be _reply.json
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo("other.json")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"{}"))
+    buf.seek(0)
+    with pytest.raises(ValueError, match="refused"):
+        hpc_relay.unpack(buf, tmp_path)
 
 
 def test_names_that_reach_a_shell_are_checked():
@@ -299,3 +308,163 @@ def test_reins_run_starts_the_relay_in_place_of_the_session(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="stop here"):
         run.main(["relative/route.xml", "--agent", "none", "--config", "cam", "--session", str(tmp_path / "s2")])
     assert started[1][2] is None                                            # local runs keep caller's cwd
+
+
+def test_cancel_while_running_keeps_lane_alive_and_preserves_next_slot(cluster, tmp_path, monkeypatch):
+    """P0-11: cancelling an active session must not crash the lane or delete a queued next session."""
+    d1 = Drive(cluster, tmp_path / "active1")
+    assert d1.call("status")["status"]["access"] == "sensors"
+    # Simulate another session already placed in next.json while active1 is running
+    slot = cluster / "lanes" / "0" / "next.json"
+    s2_spec = {"name": "queued2", "route": "2091", "benchmark": "bench2drive", "env": {"ACCESS": "sensors"}}
+    hpc_mailbox.write_atomic(slot, json.dumps(s2_spec))
+    # Cancel active1 while it is running (keep stdout writable for the background lane thread)
+    out = io.BytesIO()
+    orig_stdout = sys.stdout
+    sys.stdout = type("S", (), {"buffer": out, "write": lambda self, s: len(s), "flush": lambda self: None})()
+    try:
+        assert hpc_mailbox.cancel(cluster, 0, "active1") == 0
+    finally:
+        sys.stdout = orig_stdout
+    # active1's cancel must NOT unlink queued2's next.json
+    assert slot.exists() and json.loads(slot.read_text())["name"] == "queued2"
+    # Wait for active1 to shut down cleanly and for the lane to pick up queued2!
+    d1.thread.join(timeout=20)
+    deadline = time.monotonic() + 20
+    while not (cluster / "sessions" / "queued2" / "relay" / "ready.json").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert (cluster / "sessions" / "queued2" / "relay" / "ready.json").exists(), "lane died or dropped queued2!"
+    # Shut down queued2 so the cluster fixture exits cleanly
+    hpc_mailbox.write_atomic(cluster / "sessions" / "queued2" / "relay" / "cancel", "")
+    deadline = time.monotonic() + 20
+    while not (cluster / "sessions" / "queued2" / "relay" / "ended.json").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert (cluster / "sessions" / "queued2" / "relay" / "ended.json").exists()
+
+
+def test_bridge_connect_aborts_on_cancel_and_timeout(tmp_path):
+    unused_port = free_port()
+    s1 = tmp_path / "s1"
+    b1 = hpc_mailbox.Bridge(s1, unused_port)
+    hpc_mailbox.write_atomic(s1 / "relay" / "cancel", "")
+    t0 = time.monotonic()
+    assert b1.connect(lambda: True, timeout=30.0) is False
+    assert time.monotonic() - t0 < 2.0
+    b1.close()
+
+    s2 = tmp_path / "s2"
+    b2 = hpc_mailbox.Bridge(s2, unused_port)
+    t0 = time.monotonic()
+    assert b2.connect(lambda: True, timeout=0.3) is False
+    assert time.monotonic() - t0 < 3.0
+    b2.close()
+
+
+def test_bridge_ask_aborts_on_cancel_when_daemon_hangs(tmp_path):
+    import socket as _socket
+    srv = _socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    accepted = []
+
+    def accept_and_hang():
+        conn, _ = srv.accept()
+        accepted.append(conn)
+        time.sleep(5)
+
+    t = threading.Thread(target=accept_and_hang, daemon=True)
+    t.start()
+    try:
+        s = tmp_path / "hang"
+        b = hpc_mailbox.Bridge(s, port)
+        assert b.connect(lambda: True, timeout=5.0) is True
+        threading.Timer(0.2, lambda: hpc_mailbox.write_atomic(s / "relay" / "cancel", "")).start()
+        t0 = time.monotonic()
+        assert b.ask({"cmd": "status"}, alive=lambda: True, timeout=10.0) is None
+        assert time.monotonic() - t0 < 3.0
+        b.close()
+    finally:
+        for c in accepted:
+            c.close()
+        srv.close()
+
+
+def test_start_rejects_bad_spec_without_assert(tmp_path, monkeypatch):
+    (tmp_path / "lanes" / "0").mkdir(parents=True)
+    for payload in ("not json", json.dumps({"name": "wrong", "route": "2091"}),
+                    json.dumps({"name": "s1", "route": "../bad"})):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+        assert hpc_mailbox.start(tmp_path, 0, "s1") == 2
+
+
+def test_remote_run_retries_timeout_and_ssh_prefix_has_double_dash(tmp_path, monkeypatch):
+    monkeypatch.setattr(hpc_relay, "RETRY_WAITS_S", (0, 0))
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(kw.get("timeout"))
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 1))
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            data = json.dumps({"ok": True}).encode()
+            info = tarfile.TarInfo("_reply.json")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        kw["stdout"].write(buf.getvalue())
+        return subprocess.CompletedProcess(cmd, 0, stderr=b"")
+
+    monkeypatch.setattr(hpc_relay.subprocess, "run", fake_run)
+    prefix = hpc_relay.ssh_prefix("jz-host", 0)
+    assert prefix[-2:] == ["--", "jz-host"]
+    remote = hpc_relay.Remote(prefix, "/code", "/pool", "s1", tmp_path)
+    assert remote.run("ready", "s1") == {"ok": True}
+    assert len(calls) == 2 and all(t == hpc_mailbox.WAIT_S + 60 for t in calls)
+
+
+def test_start_does_not_spin_on_corrupt_or_empty_next_json(tmp_path, monkeypatch):
+    """Corrupt/empty next.json must sleep and honour deadline instead of tight-spinning."""
+    lane_dir = tmp_path / "lanes" / "0"
+    lane_dir.mkdir(parents=True)
+    (lane_dir / "next.json").write_text("")  # empty / corrupt JSON
+    spec = {"name": "s1", "route": "2091", "benchmark": "bench2drive", "env": {}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(spec)))
+    monkeypatch.setattr(hpc_mailbox, "WAIT_S", 0.15)
+    sleeps = []
+    real_sleep = time.sleep
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        real_sleep(0.05)
+
+    monkeypatch.setattr(hpc_mailbox.time, "sleep", fake_sleep)
+    rc = hpc_mailbox.start(tmp_path, 0, "s1")
+    assert rc == hpc_mailbox.NOT_YET
+    assert 1 <= len(sleeps) <= 10, f"expected bounded sleeps, got {len(sleeps)}"
+
+
+def test_bridge_run_returns_false_and_run_one_skips_300s_wait(tmp_path, monkeypatch):
+    """When Bridge.run() fails before load (cancel or LOAD_TIMEOUT_S), run_one() must skip the 300 s wait."""
+    # Also verify dead rfile attribute was removed
+    b = hpc_mailbox.Bridge(tmp_path / "chk", free_port())
+    assert not hasattr(b, "rfile")
+
+    # Hanging script that never listens on PROBE_PORT
+    hung = tmp_path / "hung.sh"
+    hung.write_text("#!/bin/bash\nexec sleep 60\n")
+    hung.chmod(0o755)
+    monkeypatch.setitem(hpc_mailbox.SESSION_SCRIPTS, "bench2drive", hung)
+    monkeypatch.setattr(hpc_mailbox, "LOAD_TIMEOUT_S", 0.3)
+
+    t0 = time.monotonic()
+    rc = hpc_mailbox.run_one(tmp_path, {"name": "hung1", "route": "2091", "benchmark": "bench2drive", "env": {}})
+    elapsed = time.monotonic() - t0
+    assert rc == -1
+    assert elapsed < 5.0, f"run_one waited too long ({elapsed:.1f}s) instead of skipping 300s wait"
+    ended = json.loads((tmp_path / "sessions" / "hung1" / "relay" / "ended.json").read_text())
+    assert ended["rc"] == -1
+
+    # Also verify Bridge.run() directly returns False on cancel-before-connect
+    s2 = tmp_path / "cancelled_s"
+    b2 = hpc_mailbox.Bridge(s2, free_port())
+    hpc_mailbox.write_atomic(s2 / "relay" / "cancel", "")
+    assert b2.run(lambda: True) is False
