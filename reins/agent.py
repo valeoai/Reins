@@ -170,6 +170,13 @@ _TICK_S = 0.05   # the leaderboard's fixed simulation step
 
 class ProbeAgent(autonomous_agent.AutonomousAgent):
     # ------------------------------------------------------------------ lifecycle
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._collisions_lock = threading.Lock()
+
+    def _coll_lock(self) -> threading.Lock:
+        return self.__dict__.setdefault("_collisions_lock", threading.Lock())
+
     def setup(self, path_to_conf_file: str) -> None:
         self.track = autonomous_agent.Track.SENSORS
         with open(_resolve_config_path(path_to_conf_file)) as f:
@@ -622,7 +629,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "waypoints must be finite [[fwd,left], ...]"
 
     def _start_advance(self, kind: str, cmd: Dict[str, Any], **extra: Any) -> None:
-        with self._collisions_lock:
+        with self._coll_lock():
             coll0 = len(self._collisions)
         self._advance = {
             "kind": kind,
@@ -640,7 +647,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _advance_reason(self) -> Optional[str]:
         a = self._advance
         assert a is not None
-        with self._collisions_lock:
+        with self._coll_lock():
             n_coll = len(self._collisions)
         if a["stop_on_collision"] and n_coll > a["coll0"]:
             return "collision"
@@ -670,7 +677,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 result["notices"] = a["notices"]
             if not self._sensors_only:
                 score = self._live_score(detail=True)
-                with self._collisions_lock:
+                with self._coll_lock():
                     result["collisions_during"] = list(self._collisions[a["coll0"]:])
                 result["new_infractions"] = _new_events(score["events"] if score else [], a["inf0"])
             reply: Dict[str, Any] = {"ok": True, "result": result}
@@ -1091,7 +1098,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 status["speed_limit_mps"] = _r(hero.get_speed_limit() / 3.6, 1) if hero is not None else None
             except RuntimeError:
                 status["speed_limit_mps"] = None
-            with self._collisions_lock:
+            with self._coll_lock():
                 status["collision_contacts"] = len(self._collisions)
             status["score"] = self._live_score(detail=False)
         return status
@@ -1982,7 +1989,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             cv2.imwrite(str(cam_dir / f"step_{self.step:05d}.jpg"), np.ascontiguousarray(img))
 
     def _recent_collisions(self, n: int) -> List[Dict[str, Any]]:
-        with self._collisions_lock:
+        with self._coll_lock():
             return list(self._collisions[-n:])
 
     def _ensure_collision_sensor(self) -> None:
@@ -2013,7 +2020,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "other_id": other_id,
                 "impulse": impulse,
             }
-            with self._collisions_lock:
+            with self._coll_lock():
                 self._collisions.append(row)
 
         sensor.listen(_on_collision)
