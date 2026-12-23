@@ -14,12 +14,27 @@ To add a family, subclass Agent in a new module and register it in reins/adapter
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
 
 from reins.mcp_server import TOOLS
+
+
+def copy_secret(src: Path, dst: Path) -> None:
+    """Copy a credential file atomically with mode 0o600 (no permissive umask window)."""
+    data = src.read_bytes()
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 @dataclass
@@ -48,7 +63,9 @@ class Agent:
     def version(self) -> str:
         import subprocess
         try:
-            return subprocess.check_output([self.cli, "--version"], text=True).strip()
+            return subprocess.check_output(
+                [self.cli, "--version"], text=True, stderr=subprocess.PIPE, timeout=15
+            ).strip()
         except (OSError, subprocess.SubprocessError):
             return "unknown"
 

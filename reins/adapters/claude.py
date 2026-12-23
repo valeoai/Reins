@@ -11,6 +11,7 @@ from reins.adapters.base import Agent, Event
 from reins.mcp_server import REPO
 
 PREFIX = "mcp__carla__"
+_TOOL_USE_TYPES = ("tool_use", "server_tool_use", "mcp_tool_use")
 
 
 class Claude(Agent):
@@ -20,18 +21,48 @@ class Claude(Agent):
 
     def __init__(self):
         self._calls = {}
+        self._allowed = []
 
     def logged_in(self):
-        return bool(os.environ.get("ANTHROPIC_API_KEY")) or (Path.home() / ".claude").is_dir()
+        if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            return True
+        claude_dir = Path.home() / ".claude"
+        for cred in (claude_dir / ".credentials.json", claude_dir / "credentials.json"):
+            try:
+                if cred.is_file() and cred.stat().st_size > 0:
+                    return True
+            except OSError:
+                pass
+        claude_json = Path.home() / ".claude.json"
+        if claude_json.is_file():
+            try:
+                data = json.loads(claude_json.read_text())
+                if isinstance(data, dict) and data.get("oauthAccount"):
+                    return True
+            except (OSError, ValueError):
+                pass
+        return False
 
     def environment(self, home):
-        # Claude Code keeps its login under the real HOME; isolation comes from the flags in command():
-        # no built-in tools, no settings, CLAUDE.md or memory from anywhere, and only this MCP server.
-        env = dict(os.environ)
-        env.update(TMPDIR=str(home), LANG="C.UTF-8")
+        # Claude Code keeps its login under the real HOME; build a minimal allowlisted environment
+        # rather than forwarding os.environ (which would leak unrelated API keys and tokens).
+        env = {
+            "HOME": os.environ.get("HOME", str(Path.home())),
+            "PATH": os.environ.get("PATH", os.defpath),
+            "TMPDIR": str(home),
+            "LANG": "C.UTF-8",
+        }
+        for key in ("TERM", "USER", "LOGNAME", "ANTHROPIC_API_KEY"):
+            val = os.environ.get(key)
+            if val:
+                env[key] = val
+        for key, val in os.environ.items():
+            if (key.startswith("LC_") or key.startswith("CLAUDE_CODE_")) and val:
+                env[key] = val
         return env
 
     def prepare(self, home, work, mcp_argv, allowed):
+        self._calls.clear()
         self._allowed = [PREFIX + t for t in allowed]
         config = {"mcpServers": {"carla": {
             "type": "stdio", "command": sys.executable, "args": mcp_argv,
@@ -58,17 +89,26 @@ class Claude(Agent):
         for block in message.get("content") or []:
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "tool_use":
-                name = block.get("name", "")
-                tool = name[len(PREFIX):] if name.startswith(PREFIX) else name
-                self._calls[block.get("id")] = (tool, block.get("input") or {})
-                yield Event(tool, block.get("input") or {})
-            elif block.get("type") == "tool_result" and block.get("tool_use_id") in self._calls:
-                tool, args = self._calls[block["tool_use_id"]]
-                body = block.get("content")
-                if isinstance(body, list):
-                    body = "".join(b.get("text", "") for b in body if isinstance(b, dict))
-                yield Event(tool, args, text=str(body or ""), ok=not block.get("is_error"))
+            btype = block.get("type")
+            if btype in _TOOL_USE_TYPES:
+                name = block.get("name") or ""
+                if not isinstance(name, str):
+                    name = str(name)
+                tool = name[len(PREFIX):] if name.startswith(PREFIX) else f"external:{name}"
+                raw_input = block.get("input")
+                args = raw_input if isinstance(raw_input, dict) else {}
+                call_id = block.get("id")
+                if call_id is not None:
+                    self._calls[call_id] = (tool, args)
+                yield Event(tool, args)
+            elif btype == "tool_result":
+                call_id = block.get("tool_use_id")
+                if call_id in self._calls:
+                    tool, args = self._calls.pop(call_id)
+                    body = block.get("content")
+                    if isinstance(body, list):
+                        body = "".join(b.get("text", "") for b in body if isinstance(b, dict))
+                    yield Event(tool, args, text=str(body or ""), ok=not block.get("is_error"))
 
     def final_text(self, row):
         return row.get("result") if row.get("type") == "result" else None

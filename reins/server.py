@@ -16,6 +16,9 @@ import json
 import socket
 from typing import Any, Dict, Optional
 
+MAX_LINE_BYTES = 1024 * 1024  # 1 MiB cap per JSON-lines request
+WRITE_TIMEOUT_S = 30.0
+
 
 class CommandServer:
     def __init__(self, host: str, port: int) -> None:
@@ -50,18 +53,29 @@ class CommandServer:
             if self._conn is None:
                 conn, addr = self._listener.accept()
                 self._conn = conn
-                self._rfile = conn.makefile("r")
+                self._rfile = conn.makefile("rb")
                 print(f"[PROBE] client connected from {addr[0]}:{addr[1]}", flush=True)
             assert self._rfile is not None
             try:
-                line = self._rfile.readline()
+                raw = self._rfile.readline(MAX_LINE_BYTES + 1)
             except OSError:
-                line = ""
-            if not line:  # client hung up: back to accept, sim stays paused
+                raw = b""
+            if not raw:  # client hung up: back to accept, sim stays paused
                 print("[PROBE] client disconnected", flush=True)
                 self._drop_client()
                 continue
-            line = line.strip()
+            if len(raw) > MAX_LINE_BYTES and not raw.endswith(b"\n"):
+                self.send({"ok": False, "error": f"request line exceeds {MAX_LINE_BYTES} bytes"})
+                self._drop_client()
+                continue
+            if len(raw) > MAX_LINE_BYTES:
+                self.send({"ok": False, "error": f"request line exceeds {MAX_LINE_BYTES} bytes"})
+                continue
+            try:
+                line = raw.decode("utf-8").strip()
+            except UnicodeDecodeError as e:
+                self.send({"ok": False, "error": f"invalid utf-8: {e}"})
+                continue
             if not line:
                 continue
             try:
@@ -78,10 +92,17 @@ class CommandServer:
         """Best-effort reply to the current client (silently dropped if it went away)."""
         if self._conn is None:
             return
+        conn = self._conn
         try:
-            self._conn.sendall((json.dumps(obj) + "\n").encode())
+            conn.settimeout(WRITE_TIMEOUT_S)
+            conn.sendall((json.dumps(obj) + "\n").encode("utf-8"))
         except OSError:
             self._drop_client()
+        else:
+            try:
+                conn.settimeout(None)
+            except OSError:
+                self._drop_client()
 
     def close(self) -> None:
         self._drop_client()
