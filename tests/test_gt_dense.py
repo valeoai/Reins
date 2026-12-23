@@ -40,3 +40,76 @@ def test_camera_model_intrinsics_scale_with_each_file():
 def test_sensors_camera_model_lists_no_dense_files():
     m = camera_model(CAMS, rgb_scale=0.5, dense_scale=0.0, full_res=False)["cameras"]["CAM_FRONT"]
     assert set(m["intrinsics"]) == {"jpg"}
+
+
+def test_dense_rig_destroys_partial_spawns_on_failure(monkeypatch):
+    import types
+    import reins.gt_dense as gd
+
+    spawned = []
+
+    class FakeActor:
+        def __init__(self, idx):
+            self.idx = idx
+            self.is_alive = True
+            self.stopped = False
+            self.destroyed = False
+
+        def listen(self, _cb):
+            pass
+
+        def stop(self):
+            self.stopped = True
+
+        def destroy(self):
+            self.destroyed = True
+            self.is_alive = False
+
+    class FakeBP:
+        def set_attribute(self, _k, _v):
+            pass
+
+    class FakeWorld:
+        def get_blueprint_library(self):
+            return types.SimpleNamespace(find=lambda _name: FakeBP())
+
+        def spawn_actor(self, _bp, _tf, attach_to=None):
+            if len(spawned) == 2:
+                raise RuntimeError("boom on 3rd sensor")
+            a = FakeActor(len(spawned))
+            spawned.append(a)
+            return a
+
+    fake_carla = types.SimpleNamespace(
+        Transform=lambda loc, rot: (loc, rot),
+        Location=lambda **k: k,
+        Rotation=lambda **k: k,
+    )
+    monkeypatch.setattr(gd, "carla", fake_carla)
+    cams = [
+        {**CAMS[0], "id": "CAM_FRONT"},
+        {**CAMS[0], "id": "CAM_BACK"},
+    ]
+    with pytest.raises(RuntimeError, match="boom"):
+        gd.DenseRig(FakeWorld(), object(), cams, 0.5)
+    assert len(spawned) == 2
+    assert all(a.stopped and a.destroyed for a in spawned)
+
+
+def test_dense_rig_wait_frame_uses_monotonic(monkeypatch):
+    import reins.gt_dense as gd
+    rig = object.__new__(gd.DenseRig)
+    import threading
+    rig._lock = threading.Lock()
+    rig._latest = {}
+    rig.keys = ["CAM_FRONT:depth"]
+    calls = []
+    real_mono = gd.time.monotonic
+
+    def fake_mono():
+        calls.append(1)
+        return real_mono()
+
+    monkeypatch.setattr(gd.time, "monotonic", fake_mono)
+    assert rig.wait_frame(1, timeout_s=0.02) is False
+    assert len(calls) >= 2

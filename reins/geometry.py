@@ -56,14 +56,37 @@ def wrap_deg(a: float) -> float:
 
 
 def order_footprint(pts: np.ndarray) -> np.ndarray:
-    """Collapse a box's (8 or 4) corner points to its unique footprint corners, ordered around the
-    centroid, so a filled polygon draws the rectangle rather than a bowtie."""
+    """Collapse a box's (8 or 4) corner points to its 2D convex hull footprint in CCW order
+    (Andrew's monotone chain), so flat or pitched vehicles stay convex without bowties or sawtooth edges."""
     p = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    if len(p) <= 2:
+        return p.copy()
     _uniq, idx = np.unique(np.round(p, 3), axis=0, return_index=True)
-    corners = p[np.sort(idx)]
-    c = corners.mean(axis=0)
-    order = np.argsort(np.arctan2(corners[:, 1] - c[1], corners[:, 0] - c[0]))
-    return corners[order]
+    uniq = p[np.sort(idx)]
+    if len(uniq) <= 2:
+        return uniq
+    pts_sorted = uniq[np.lexsort((uniq[:, 1], uniq[:, 0]))]
+
+    def _cross(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+    lower = []
+    for pt in pts_sorted:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], pt) <= 1e-9:
+            lower.pop()
+        lower.append(pt)
+    upper = []
+    for pt in pts_sorted[::-1]:
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], pt) <= 1e-9:
+            upper.pop()
+        upper.append(pt)
+    hull = np.array(lower[:-1] + upper[:-1], dtype=np.float64)
+    if len(hull) < 3:
+        return uniq
+    c = hull.mean(axis=0)
+    angles = np.arctan2(hull[:, 1] - c[1], hull[:, 0] - c[0])
+    start = int(np.argmin(angles))
+    return np.roll(hull, -start, axis=0)
 
 
 # --------------------------------------------------------------------------- the ego's own body

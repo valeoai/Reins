@@ -71,3 +71,28 @@ def test_a_car_already_near_its_target_does_not_replay_the_launch_overshoot():
                              "offset": [], "arc": []}}}
     v = MotionModel(tab, "x", 0.4, 1.1).speed_profile(5.9, 6.0, 40)
     assert v.max() <= 6.0 + 1e-6 and v[-1] == pytest.approx(6.0, abs=0.01)
+
+
+def test_predict_clamps_target_speed_and_deduplicates_waypoints():
+    m = MotionModel(table(), "pid075", brake_speed=0.4, brake_ratio=1.1, max_speed=8.0)
+    # Clamp > max_speed and < 0
+    hi = m.predict(np.array([[5.0, 0.0], [10.0, 0.0]]), 5.0, 50.0, 0.5, 10)
+    assert hi["target_speed"] == pytest.approx(8.0)
+    lo = m.predict(np.array([[5.0, 0.0], [10.0, 0.0]]), 5.0, -5.0, 0.5, 10)
+    assert lo["target_speed"] == pytest.approx(0.0)
+    # Duplicate start/end waypoints on a +left path must preserve 90 deg heading past plan end
+    dup = m.predict(np.array([[0.0, 0.0], [0.0, 5.0], [0.0, 10.0], [0.0, 10.0]]), 5.0, 5.0, 0.5, 60)
+    assert dup["reaches_plan_end"]
+    assert dup["poses"][-1]["yaw_rel_deg"] == pytest.approx(90.0)
+    assert dup["poses"][-1]["left"] == pytest.approx(15.0, abs=0.05)
+
+
+def test_poly_distance_handles_zero_size_and_collinear_polygons():
+    p1 = box_corners(0.0, 0.0, 0.0, 0.0, 0.0)
+    p2 = box_corners(5.0, 0.0, 0.0, 0.0, 0.0)
+    assert poly_distance(p1, p2) == pytest.approx(5.0)
+    assert poly_distance(p1, p1) == pytest.approx(0.0)
+    # Collinear separated 1D segments
+    s1 = box_corners(0.0, 0.0, 0.0, 1.0, 0.0)
+    s2 = box_corners(5.0, 0.0, 0.0, 1.0, 0.0)
+    assert poly_distance(s1, s2) == pytest.approx(3.0)

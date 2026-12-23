@@ -33,10 +33,11 @@ DT = 0.05
 
 class MotionModel:
     def __init__(self, table: Dict[str, Any], config: str, brake_speed: float, brake_ratio: float,
-                 cruise_target=None) -> None:
+                 cruise_target=None, max_speed: float = 1e9) -> None:
         # the controller's own target mapping (pid.PIDController.cruise_target), so a prediction holds
         # the speed the car will actually hold
         self.cruise_target = cruise_target or (lambda v: v)
+        self.max_speed = float(max_speed)
         assert config in table["configs"], f"controller_model.json has no config {config!r}"
         c = table["configs"][config]
         self.config = config
@@ -49,8 +50,10 @@ class MotionModel:
         self.max_curvature = float(self._err[:, 1].max()) if len(self._err) else 0.0
 
     @classmethod
-    def load(cls, path: Path, config: str, brake_speed: float, brake_ratio: float, cruise_target=None) -> "MotionModel":
-        return cls(json.loads(Path(path).read_text()), config, brake_speed, brake_ratio, cruise_target)
+    def load(cls, path: Path, config: str, brake_speed: float, brake_ratio: float,
+             cruise_target=None, max_speed: float = 1e9) -> "MotionModel":
+        return cls(json.loads(Path(path).read_text()), config, brake_speed, brake_ratio,
+                   cruise_target=cruise_target, max_speed=max_speed)
 
     # ------------------------------------------------------------------ longitudinal
     def _follow(self, curve: np.ndarray, v: float, rising: bool) -> int:
@@ -103,30 +106,46 @@ class MotionModel:
                 ticks: int) -> Dict[str, Any]:
         wps = np.asarray(plan_ego, float).reshape(-1, 2)
         assert len(wps) >= 2, "plan needs >= 2 waypoints"
+        if not np.all(np.isfinite(wps)):
+            raise ValueError("plan_ego waypoints must be finite")
         if target_speed is None:
             spacing = float(np.linalg.norm(np.diff(wps, axis=0), axis=1).sum())
             target_speed = spacing / (plan_interval_s * (len(wps) - 1))
-        pts = np.vstack([[0.0, 0.0], wps])
-        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-        cum = np.concatenate([[0.0], np.cumsum(seg)])
-        headings = np.arctan2(np.diff(pts[:, 1]), np.diff(pts[:, 0]))
-        # curvature per segment: heading change over the mean length of the two segments either side
-        curv = np.zeros(len(seg))
-        for j in range(1, len(seg)):
-            dh = math.atan2(math.sin(headings[j] - headings[j - 1]), math.cos(headings[j] - headings[j - 1]))
-            curv[j] = dh / max((seg[j] + seg[j - 1]) / 2, 1e-3)
-        target_speed = float(self.cruise_target(float(target_speed)))
+        # Deduplicate consecutive identical points so duplicate start/end waypoints never inject
+        # zero-length segments with bogus atan2(0, 0) = 0 headings or inflated curvature.
+        raw_pts = np.vstack([[0.0, 0.0], wps])
+        dedup = [raw_pts[0]]
+        for pt in raw_pts[1:]:
+            if float(np.hypot(pt[0] - dedup[-1][0], pt[1] - dedup[-1][1])) > 1e-6:
+                dedup.append(pt)
+        pts = np.asarray(dedup, dtype=float)
+        if len(pts) >= 2:
+            seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+            cum = np.concatenate([[0.0], np.cumsum(seg)])
+            headings = np.arctan2(np.diff(pts[:, 1]), np.diff(pts[:, 0]))
+            # curvature per segment: heading change over the mean length of the two segments either side
+            curv = np.zeros(len(seg))
+            for j in range(1, len(seg)):
+                dh = math.atan2(math.sin(headings[j] - headings[j - 1]), math.cos(headings[j] - headings[j - 1]))
+                curv[j] = dh / max((seg[j] + seg[j - 1]) / 2, 1e-3)
+        else:
+            seg = np.zeros(0, dtype=float)
+            cum = np.array([0.0], dtype=float)
+            headings = np.array([0.0], dtype=float)
+            curv = np.zeros(0, dtype=float)
+        clamped = min(max(float(target_speed), 0.0), self.max_speed)
+        target_speed = min(max(float(self.cruise_target(clamped)), 0.0), self.max_speed)
         vs = self.speed_profile(speed, target_speed, ticks)
         s, poses, beyond = 0.0, [], False
         for t in range(ticks):
             s += float(vs[t]) * DT
-            if s <= cum[-1]:
+            if len(seg) > 0 and s <= cum[-1]:
                 j = min(int(np.searchsorted(cum, s, side="right")) - 1, len(seg) - 1)
                 frac = (s - cum[j]) / max(seg[j], 1e-9)
                 p = pts[j] + frac * (pts[j + 1] - pts[j])
                 h, k = headings[j], curv[j]
             else:
-                h, k = headings[-1], 0.0
+                h, k = float(headings[-1]), 0.0
                 p = pts[-1] + (s - cum[-1]) * np.array([math.cos(h), math.sin(h)])
             beyond = bool(beyond or (self.max_curvature > 0 and abs(float(k)) > self.max_curvature * 1.25))
             poses.append({"t": round((t + 1) * DT, 2), "fwd": round(float(p[0]), 2), "left": round(float(p[1]), 2),
@@ -154,18 +173,26 @@ def _seg_dist(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
 
 
 def poly_distance(a: np.ndarray, b: np.ndarray) -> float:
-    """Distance between two convex polygons; 0 when they touch or overlap (separating-axis test)."""
+    """Distance between two convex polygons; 0 when they touch or overlap (separating-axis test).
+    Handles degenerate zero-size (point or collinear) polygons safely."""
+    separated = False
+    tested_axis = False
     for poly in (a, b):
         for i in range(len(poly)):
             edge = poly[(i + 1) % len(poly)] - poly[i]
-            axis = np.array([-edge[1], edge[0]])
-            pa, pb = a @ axis, b @ axis
-            if pa.max() < pb.min() or pb.max() < pa.min():
+            if float(np.dot(edge, edge)) < 1e-18:
+                continue
+            tested_axis = True
+            for axis in (np.array([-edge[1], edge[0]]), edge):
+                pa, pb = a @ axis, b @ axis
+                if pa.max() < pb.min() or pb.max() < pa.min():
+                    separated = True
+                    break
+            if separated:
                 break
-        else:
-            continue
-        break
-    else:
+        if separated:
+            break
+    if tested_axis and not separated:
         return 0.0
     best = math.inf
     for p, q in ((a, b), (b, a)):

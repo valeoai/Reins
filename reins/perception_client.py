@@ -15,6 +15,7 @@ import base64
 import io
 import json
 import os
+import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -38,15 +39,33 @@ class PerceptionClient:
     def _post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-        with self._opener.open(req, timeout=self.timeout_s) as r:
-            out = json.loads(r.read())
+        try:
+            with self._opener.open(req, timeout=self.timeout_s) as r:
+                out = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                err = json.loads(raw)
+                msg = err.get("error") if isinstance(err, dict) else None
+            except ValueError:
+                msg = None
+            raise RuntimeError(f"perception service (HTTP {e.code}): {msg or e.reason}") from e
         if not out.get("ok", False):
             raise RuntimeError(f"perception service: {out.get('error')}")
         return out
 
     def info(self) -> Dict[str, Any]:
-        with self._opener.open(self.base + "/health", timeout=self.timeout_s) as r:
-            return json.loads(r.read())
+        try:
+            with self._opener.open(self.base + "/health", timeout=self.timeout_s) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                err = json.loads(raw)
+                msg = err.get("error") if isinstance(err, dict) else None
+            except ValueError:
+                msg = None
+            raise RuntimeError(f"perception service (HTTP {e.code}): {msg or e.reason}") from e
 
     @staticmethod
     def _image(path: str) -> str:
