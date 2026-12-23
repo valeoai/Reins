@@ -306,13 +306,16 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if tm["enabled"]:
             assert self._access == "sensors", "text_map needs access: sensors"
             assert self._tfv6_cameras or "tfv6" not in tm["sources"], "text_map source tfv6 needs TFV6_CAMERAS=1"
+            assert os.environ.get("FLEXFUSER", "0") == "1" or "flexfuser" not in tm["sources"], \
+                "text_map source flexfuser needs FLEXFUSER=1"
             from reins.map_builder import MapBuilder
             ids = [c["id"] for c in self._cameras]
             sam_cams = [c for c in tm["sam3_cams"]] or [
                 c for c in ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "TFV6_1", "TFV6_3", "CAM_BACK") if c in ids]
             assert set(sam_cams) <= set(ids), f"text_map.sam3_cams: {sam_cams} not all in {ids}"
             self._map_cams = sam_cams if "CAM_FRONT" in sam_cams else ["CAM_FRONT", *sam_cams]
-            self._map_builder = MapBuilder({**tm, "sam3_cams": sam_cams}, self._ego_body, self._out / "maps")
+            alpasim_map = os.environ.get("FLEXFUSER", "0") == "1" or "flexfuser" in tm["sources"]
+            self._map_builder = MapBuilder({**tm, "sam3_cams": sam_cams, "alpasim": alpasim_map}, self._ego_body, self._out / "maps")
             # Where the driver's refined maps are: its code dir (PROBE_MAP_DIR, set by reins.run). Nothing outside it is read.
             self._map_dir = Path(os.environ.get("PROBE_MAP_DIR") or self._out / "frames" / "refined").resolve()
             self._map_dir.mkdir(parents=True, exist_ok=True)
@@ -1817,8 +1820,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             names += self._dense_rig.write(out_dir, cams or [c["id"] for c in self._cameras], self._frame)
         if self._tfv6_cameras:
             self._write_tfv6(out_dir)
+        names += self._write_extra_percept(out_dir)
         if self._map_builder is not None:
             draft = self._draft_map(out_dir)
+            if (out_dir / "lights_sheet.png").is_file() and "lights_sheet.png" not in names:
+                names.append("lights_sheet.png")
         if self._ego_state_file and self._sensors_only:
             self._write_ego_state(out_dir)
         if self._truth_log:
@@ -1845,6 +1851,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         return out
 
     # ------------------------------------------------------------------ map-first sessions (config text_map)
+    def _write_extra_percept(self, out_dir: Path) -> List[str]:
+        """Hook for subclasses (AlpaSim) to write extra per-frame inputs before map building."""
+        return []
+
     def _draft_map(self, out_dir: Path) -> List[str]:
         """The draft text map of this tick, from the session's own cameras. Built once per tick."""
         if self._map_rows[0] != self.step:

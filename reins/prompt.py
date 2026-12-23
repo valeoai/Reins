@@ -103,6 +103,11 @@ traffic, ask `crossing` for a start time and go with apply_plan start_in= (READM
 MAP_LIDAR = """The draft is also checked against a LiDAR scan of the same tick: what that changes is marked LiDAR (README, section on the LiDAR check).
 """
 
+MAP_ALPASIM = """On AlpaSim the draft is made by FlexFuser (ahead only, 0 to 62 m, lane centrelines) and SAM 3 + Depth Pro 2
+(surround objects, plus traffic lights on CAM_TELE and CAM_LIGHTS with an enlarged lights_sheet.png in frames_dir
+when any are found — open it to decide which head is yours).
+"""
+
 PRIVILEGED = """
 This session has the privileged extras (OPERATOR_GUIDE.md §8e): every actor's type and how it
 treats you, the scorer's rules with its live state, the scenarios ahead, and the predict and
@@ -131,6 +136,8 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
         text += ALPASIM.format(**alpasim_body)
     if map_first is not None:
         text += MAP_FIRST.format(read=n["read"])
+        if alpasim_body:
+            text += MAP_ALPASIM
         if map_first["stop_zones"]:
             text += MAP_STOP_ZONES if map_first["tfv6"] else MAP_STOP_AT
         if map_first["tracks"]:

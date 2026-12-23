@@ -385,7 +385,7 @@ def draft_light(m: Dict) -> Optional[Dict]:
             st = _box_state(m, o)
             return {"state": "RED or AMBER" if st.startswith("RED or AMBER") else st, "where": f"its stop line at fwd {f0:.1f}..{f1:.1f}, in your lane"}
     for d in m.get("lights") or []:
-        if not d.get("by") and d["state"] in STOP_STATES and _light_in_your_lane(m, d):
+        if not d.get("by") and not d.get("cam") and d.get("source") != "lights" and d["state"] in STOP_STATES and _light_in_your_lane(m, d):
             return {"state": d["state"].upper(), "where": f"at fwd {d['fwd']:.1f}, in your lane"}
     return None
 
@@ -424,9 +424,17 @@ def _spot(d: Dict) -> Dict:
 
 
 def light_line(m: Dict, d: Dict) -> str:
-    s = f"  light: {d['state']} at fwd {d['fwd']:.1f}, left {d['left']:+.1f}"
     if d.get("by"):
-        return s + f" (set by you{': ' + d['head'] if d.get('head') else ''})"
+        return (f"  light: {d['state']} at fwd {d['fwd']:.1f}, left {d['left']:+.1f}"
+                f" (set by you{': ' + d['head'] if d.get('head') else ''})")
+    if d.get("source") == "lights" or d.get("cam"):
+        sure = "" if d["state"] == "unknown" else f" ({d.get('state_conf', 0.0):.2f}{', tiny: look' if d.get('lamp_px', 99) < 12 else ''})"
+        night = ", night: check sheet" if d.get("night") else ""
+        up = f", up {d['up']:.0f} m" if d.get("up") is not None else ""
+        bearing = f", bearing {d['bearing_deg']:+.0f} deg" if d.get("bearing_deg") is not None else ""
+        return (f"  light: {d['state']}{sure} at ~fwd {d['fwd']:.0f}, left {d['left']:+.0f}{up}{bearing} "
+                f"[{d.get('cam', 'lights')}{night}; none is marked as yours]")
+    s = f"  light: {d['state']} at fwd {d['fwd']:.1f}, left {d['left']:+.1f}"
     w = _where(m, _spot(d))
     return s + (f", {w}" if w else "") + " (a stop line on TransFuser's road map: not a signal head)"
 
@@ -465,6 +473,8 @@ def object_lines(m: Dict, limit: int = 14) -> List[str]:
                     + ", ".join(f"{o['id']} at ({o['fwd']:.0f},{o['left']:+.0f})" for o in rest[:12]))
     if not objs:
         rows.append("  none seen")
+    if m.get("lights_sheet") and any(d.get("source") == "lights" or d.get("cam") for d in m.get("lights") or []):
+        rows.append(f"  traffic lights (SAM 3 + Depth Pro 2 on CAM_TELE/CAM_LIGHTS; enlarged sheet: {m['lights_sheet']} in frames_dir — open before trusting a colour):")
     rows += [light_line(m, d) for d in m.get("lights") or []]
     return rows
 
@@ -525,6 +535,7 @@ def road_lines(m: Dict) -> List[str]:
     rows.append("  lane centre ahead (fwd: left): " + "  ".join(
         f"{f}: {v:+.1f}" for f in (5, 10, 15, 20, 30, 40) for v in [_at(ln["path"], f)] if v is not None))
     rows.append(f"  followed to {end:.0f} m ahead" + {"markings": "; its markings end there (a junction or an open area)",
+                                                      "centerlines": "; its centreline ends there (a junction or an open area)",
                                                       "road": "; the road under it ends there (a bend or a junction)",
                                                       "range": " (the marking finder looks no farther)"}.get(ln.get("end"), "") + ".")
     return rows
@@ -587,6 +598,7 @@ def cut_lines(m: Dict) -> List[str]:
     for c in sorted(cuts, key=lambda c: -c["fwd"]):
         f = c["fwd"]
         items = [(x, f"line {x:+.1f}") for x in c.get("lines") or []]
+        items += [(x, f"centre {x:+.1f}") for x in c.get("centres") or []]
         if c.get("road"):
             items += [(c["road"][1], f"road edge {c['road'][1]:+.1f}"), (c["road"][0], f"road edge {c['road'][0]:+.1f}")]
         r = _at([[0.0, 0.0]] + list(m.get("route") or []), f) if f > 0 else None
@@ -631,7 +643,9 @@ def ascii_lines(m: Dict) -> List[str]:
     for i, f in enumerate(fwds):
         if abs(f) <= g["fwd_step"] / 2 + 1e-6:
             grid[i][int(round(lefts[0] / g["left_step"]))] = f"{'@':>{w}}"
-    rows = [f"GRID ({g['fwd_step']:g} m per row, {g['left_step']:g} m per column; forward is up; @ you, * route, | lane line, "
+    has_centre = any(":" in row for row in g["rows"])
+    line_key = ": lane centreline" if has_centre else "| lane line"
+    rows = [f"GRID ({g['fwd_step']:g} m per row, {g['left_step']:g} m per column; forward is up; @ you, * route, {line_key}, "
             f"# road, . {g.get('blank', 'off the road')}, V1 = object id):",
             "   left  " + " ".join(f"{int(x):>{w}}" for x in lefts)]
     for f, row in zip(fwds, grid):
@@ -660,7 +674,8 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
     rows += road_lines(m)
     if m.get("route"):
         nc = m.get("next_command")
-        rows.append("ROUTE (GPS, +-0.5 m): " + " ".join(f"({p[0]:g},{p[1]:+g})" for p in m["route"])
+        rlabel = "ROUTE (40-80 m ahead announced, exact): " if m.get("alpasim") else "ROUTE (GPS, +-0.5 m): "
+        rows.append(rlabel + " ".join(f"({p[0]:g},{p[1]:+g})" for p in m["route"])
                     + (f"; next: {nc['command']} in {nc['distance_m']:.0f} m" if nc else ""))
     zones = zone_lines(m)
     rows += zones

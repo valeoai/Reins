@@ -488,13 +488,12 @@ def make_agent_class():
                 return None
             return super()._advance_reason()
 
-        def _percept(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
-            out = super()._percept(cmd)
+        def _write_extra_percept(self, out_dir: Path) -> List[str]:
             if self._full_res_frames:
-                self._write_cameras(Path(out["frames_dir"]), [c["id"] for c in LIGHT_CAMERAS], 1.0, suffix="_full")
+                self._write_cameras(out_dir, [c["id"] for c in LIGHT_CAMERAS], 1.0, suffix="_full")
             if self.alpasim_scene_input is not None:
-                (Path(out["frames_dir"]) / "scene_input.json").write_text(json.dumps(self.alpasim_scene_input()))
-            return out
+                (out_dir / "scene_input.json").write_text(json.dumps(self.alpasim_scene_input()))
+            return []
 
         def _estimate_pose(self, input_data: dict, speed: float) -> Dict[str, float]:
             return {**self.alpasim_pose, "speed": speed}       # the runtime's egomotion, no GNSS

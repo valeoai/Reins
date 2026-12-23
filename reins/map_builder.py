@@ -39,6 +39,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 
 from reins.driver_lib import ascii_bev, lanes, objects, road, scene
+from reins.driver_lib_alpasim import lights as alpasim_lights, scene as alpasim_scene
 from reins import crossing
 from reins.lidar import BEV, LidarLook, Occupancy
 from reins.map_lib import textmap
@@ -215,6 +216,227 @@ def _static_labels(s: Dict) -> np.ndarray:
     return lab
 
 
+# ------------------------------------------------------------------------------ FlexFuser (AlpaSim)
+_FF_ROAD = ("road", "centerline", "vehicle", "walker", "obstacle")
+
+
+def flexfuser_objects(s: Dict) -> List[Dict]:
+    return [{"cls": TFV6_CLASS.get(o["class"], "obstacle"), "fwd": _r(o["fwd"]), "left": _r(o["left"]),
+             "length_m": _r(o["length_m"]), "width_m": _r(o["width_m"]), "yaw_rel_deg": _r(o["yaw_rel_deg"], 1),
+             "speed_mps": abs(_r(o["speed_mps"], 1)), "braking": False, "score": _r(o.get("score", 0.0)),
+             "by": "FlexFuser"} for o in s["objects"]]
+
+
+def _ff_class_ids(s: Dict) -> Tuple[List[int], int]:
+    names = list(s["classes"])
+    cl = names.index("centerline") if "centerline" in names else -1
+    return [i for i, n in enumerate(names) if n in _FF_ROAD], cl
+
+
+def _ff_axis(s: Dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    lab = s["labels"]
+    ppm = float(s["px_per_m"])
+    fwd = (np.arange(lab.shape[0]) + 0.5) / ppm + float(s["fwd_min"])
+    left = (np.arange(lab.shape[1]) + 0.5) / ppm + float(s["left_min"])
+    return lab, fwd, left
+
+
+def _ff_cut(s: Dict, f: float, ids_road: Sequence[int], id_cl: int) -> Dict:
+    """One cut across FlexFuser's [fwd, left] BEV at fwd f: road stretches and lane centrelines (ascending left)."""
+    lab, fwd, left = _ff_axis(s)
+    ppm = float(s["px_per_m"])
+    if f < fwd[0] - 0.5 or f > fwd[-1] + 0.5:
+        return {"fwd": f, "centres": [], "roads": []}
+    r = int(np.argmin(np.abs(fwd - f)))
+    w = max(1, int(round(1.0 * ppm)))
+    band = lab[max(0, r - w):r + w + 1, :]
+    rd = np.isin(lab[r, :], ids_road)
+    roads = [(float(left[a]) - 0.5 / ppm, float(left[b]) + 0.5 / ppm) for a, b in road._runs(rd, gap=2)]
+    centres: List[float] = []
+    if id_cl >= 0:
+        cl_mask = (band == id_cl).any(axis=0)
+        raw = [((float(left[a]) + float(left[b])) / 2.0, int(b - a + 1)) for a, b in road._runs(cl_mask, gap=2)]
+        # Merge adjacent centreline blobs closer than 2.0 m (split strokes of one lane centre)
+        for c, span in raw:
+            if centres and abs(c - centres[-1]) < 2.0:
+                centres[-1] = (centres[-1] + c) / 2.0
+            else:
+                centres.append(c)
+    return {"fwd": f, "centres": centres, "roads": roads}
+
+
+def _ff_road_at(cut: Dict, near: float, tol: float = 1.5) -> Optional[Tuple[float, float]]:
+    best = None
+    for r0, r1 in cut["roads"]:
+        d = 0.0 if r0 <= near <= r1 else min(abs(near - r0), abs(near - r1))
+        if d <= tol and (best is None or d < best[0]):
+            best = (d, r0, r1)
+    return None if best is None else (best[1], best[2])
+
+
+def flexfuser_lane(s: Dict) -> Dict:
+    """Your lane and adjacent lanes from FlexFuser's bird's-eye centrelines (ahead only, 0..45 m)."""
+    ids_road, id_cl = _ff_class_ids(s)
+    cuts: Dict[float, Dict] = {}
+
+    def cut(f: float) -> Dict:
+        if f not in cuts:
+            cuts[f] = _ff_cut(s, f, ids_road, id_cl)
+        return cuts[f]
+
+    start = None
+    for f in (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0):
+        c = cut(f)
+        rd = _ff_road_at(c, 0.0)
+        if rd is None:
+            continue
+        near = [x for x in c["centres"] if rd[0] - 0.5 <= x <= rd[1] + 0.5 and abs(x) <= 2.0]
+        if near:
+            x0 = min(near, key=abs)
+            start = (f, x0, c, rd)
+            break
+
+    if start is None:
+        # Fallback to connected-component quadratic fit from alpasim_scene.centrelines(s)
+        cl = s.get("lanes") or alpasim_scene.centrelines(s)
+        if cl.get("centre_left") is not None and cl.get("lines"):
+            ln0 = cl["lines"][0]
+            end_f = min(45.0, float(ln0["fwd_to"]))
+            path = [[float(f), _r(ln0["left0"] + ln0["slope"] * f + 0.5 * ln0["curvature"] * f * f)]
+                    for f in range(0, int(math.floor(end_f)) + 1)]
+            if len(path) >= 2:
+                return {"width": 3.5, "left_lanes": [], "right_lanes": [], "path": path, "end": "centerlines"}
+        return {"why": "FlexFuser's map shows no lane centreline under you (a junction or open area); use the cameras and your route points."}
+
+    f0, x0, c0, _ = start
+    track = [(f0, x0, c0)]
+    misses, end = 0, None
+    f = f0
+    while f + 1.0 <= 45.0:
+        f += 1.0
+        pts = track[-6:]
+        slope = float(np.polyfit([p[0] for p in pts], [p[1] for p in pts], 1)[0]) if len(pts) >= 3 else 0.0
+        pred = track[-1][1] + slope * (f - track[-1][0])
+        c = cut(f)
+        rd = _ff_road_at(c, pred, tol=2.0)
+        cand = [x for x in c["centres"] if abs(x - pred) <= 1.4 and (rd is None or rd[0] - 0.5 <= x <= rd[1] + 0.5)]
+        if cand:
+            track.append((f, min(cand, key=lambda x: abs(x - pred)), c))
+            misses = 0
+            continue
+        misses += 1
+        if misses > 6:
+            end = "road" if rd is None else "centerlines"
+            break
+
+    followed = track[-1][0]
+    fs = np.array([t[0] for t in track], float)
+    cs = np.array([t[1] for t in track], float)
+    if len(fs) < 2:
+        return {"why": "FlexFuser's map shows a lane centreline only right under your car; use the cameras and your route points."}
+
+    keep = np.ones(len(fs), bool)
+    if len(fs) >= 5:
+        pred_arr = cs.copy()
+        for i in range(1, len(fs) - 1):
+            df = fs[i + 1] - fs[i - 1]
+            t = (fs[i] - fs[i - 1]) / df if abs(df) > 1e-6 else 0.5
+            pred_arr[i] = cs[i - 1] + t * (cs[i + 1] - cs[i - 1])
+        keep = np.abs(cs - pred_arr) < 0.45
+        if keep.sum() < 3:
+            keep = np.ones(len(fs), bool)
+
+    def local(x: float, half: float = 5.0) -> float:
+        d = np.abs(fs[keep] - x)
+        w = np.clip(1.0 - (d / half) ** 3, 0.0, None) ** 3
+        if (w > 0).sum() < 3:
+            return float(np.interp(x, fs[keep], cs[keep]))
+        b, a = np.polyfit(fs[keep], cs[keep], 1, w=np.sqrt(w))
+        return float(a + b * x)
+
+    path = [[float(x), _r(local(float(x)))] for x in np.arange(0.0, followed + 0.01, 1.0)]
+    if len(path) < 2:
+        return {"why": "FlexFuser's map shows a lane centreline only right under your car; use the cameras and your route points."}
+
+    # Reference cut around 8..10 m ahead for adjacent lanes and lane width
+    ref_t = min(track, key=lambda t: abs(t[0] - min(10.0, followed)))
+    ref_f, ref_c, ref_cut = ref_t
+    ref_rd = _ff_road_at(ref_cut, ref_c, tol=2.0)
+    on_road = [x for x in ref_cut["centres"] if ref_rd is None or ref_rd[0] - 0.5 <= x <= ref_rd[1] + 0.5]
+    if not on_road:
+        on_road = [ref_c]
+    gaps = [b - a for a, b in zip(on_road, on_road[1:]) if 2.2 <= b - a <= 5.5]
+    width = _r(float(np.clip(np.median(gaps), 2.8, 4.5))) if gaps else 3.5
+
+    here = textmap.lane_centre({"lane": {"path": path}}, ref_f)
+    here = ref_c if here is None else here
+    left_c = sorted(x for x in on_road if x - here >= 2.2)
+    right_c = sorted((x for x in on_road if here - x >= 2.2), reverse=True)
+
+    # Infer lane direction from FlexFuser's vehicle boxes
+    veh = [o for o in s.get("objects", []) if o.get("class") in ("vehicle", "biker") and 0.0 <= o["fwd"] <= followed + 2.0]
+
+    def direction(offset: float) -> str:
+        ds = []
+        for o in veh:
+            lc = textmap.lane_centre({"lane": {"path": path}}, float(o["fwd"]))
+            if lc is not None and abs(float(o["left"]) - (lc + offset)) <= 0.5 * width:
+                yaw = abs(((float(o["yaw_rel_deg"]) + 180.0) % 360.0) - 180.0)
+                if yaw < 45.0:
+                    ds.append("your way")
+                elif yaw > 135.0:
+                    ds.append("oncoming")
+        if not ds:
+            return "unknown"
+        return "oncoming" if ds.count("oncoming") > ds.count("your way") else "your way"
+
+    left_lanes = [{"width": width, "offset": _r(x - here), "direction": direction(x - here)} for x in left_c[:4]]
+    right_lanes = [{"width": width, "offset": _r(x - here), "direction": direction(x - here)} for x in right_c[:4]]
+    return {"width": width, "left_lanes": left_lanes, "right_lanes": right_lanes, "path": path, "end": end}
+
+
+def flexfuser_cuts(s: Dict, lane: Dict) -> List[Dict]:
+    """Road edges and lane centrelines at each forward distance (0..45 m)."""
+    ids_road, id_cl = _ff_class_ids(s)
+    m = {"lane": lane}
+    out = []
+    f_min = max(0.0, float(s["fwd_min"]))
+    for f in CUTS_AT:
+        if f < f_min - 0.5:
+            continue
+        c = _ff_cut(s, float(f), ids_road, id_cl)
+        near = textmap.lane_centre(m, float(f)) or 0.0
+        rd = _ff_road_at(c, near, tol=3.0)
+        if rd is None:
+            out.append({"fwd": f, "road": None, "lines": [], "centres": []})
+            continue
+        out.append({"fwd": f, "road": [_r(rd[0], 1), _r(rd[1], 1)], "lines": [],
+                    "centres": [_r(x, 1) for x in c["centres"] if rd[0] - 0.5 <= x <= rd[1] + 0.5]})
+    return out
+
+
+def flexfuser_grid(s: Dict) -> Dict:
+    g = GRID
+    fwds, lefts = ascii_bev._grid_axes(g["ahead_m"], g["back_m"], g["left_m"], g["right_m"], g["fwd_step"], g["left_step"])
+    ids_road, id_cl = _ff_class_ids(s)
+    lab = s["labels"]
+    ppm, f0, l0 = float(s["px_per_m"]), float(s["fwd_min"]), float(s["left_min"])
+    grid = np.full((len(fwds), len(lefts)), ".", dtype="<U1")
+    for i, f in enumerate(fwds):
+        r = int(math.floor((float(f) - f0) * ppm))
+        if not (0 <= r < lab.shape[0]):
+            continue
+        for j, lv in enumerate(lefts):
+            c = int(math.floor((float(lv) - l0) * ppm))
+            if 0 <= c < lab.shape[1] and int(lab[r, c]) in ids_road:
+                grid[i, j] = "#"
+        for x in _ff_cut(s, float(f), ids_road, id_cl)["centres"]:
+            j = int(round((lefts[0] - x) / g["left_step"]))
+            if 0 <= j < len(lefts) and grid[i, j] in "#.":
+                grid[i, j] = ":"
+    return {**g, "rows": ["".join(r) for r in grid], "blank": "off the road or behind FlexFuser's range"}
+
+
 # ------------------------------------------------------------------------------ SAM 3 + Depth Pro 2
 def sam_objects(objs: Sequence[Dict]) -> List[Dict]:
     out = []
@@ -298,8 +520,9 @@ def _miss(box: Dict, pt: Sequence[float]) -> Tuple[float, float]:
     return abs(float(best @ u)), abs(float(best[0] * u[1] - best[1] * u[0]))
 
 
-def fuse(tf: List[Dict], sam: List[Dict], look_m: float = 35.0) -> Dict[str, Any]:
-    """Match the two object lists; TransFuser's box wins where both see a thing."""
+def fuse(tf: List[Dict], sam: List[Dict], look_m: float = 35.0, scene_name: str = "TransFuser",
+         ahead_only: bool = False) -> Dict[str, Any]:
+    """Match the two object lists; the BEV scene model's box wins where both see a thing."""
     doubts: List[str] = []
     pairs = []
     for i, t in enumerate(tf):
@@ -322,7 +545,7 @@ def fuse(tf: List[Dict], sam: List[Dict], look_m: float = 35.0) -> Dict[str, Any
             if d > 1.5:
                 t["doubt"] = f"SAM 3 puts its nearest point at ({sam[j]['near'][0]:.1f},{sam[j]['near'][1]:+.1f}), {d:.1f} m from this box"
         elif t["cls"] in GROUP and math.hypot(t["fwd"], t["left"]) < look_m and sam is not None and not t.get("lidar_n"):
-            t["doubt"] = "only TransFuser reports it" + (f" (score {t['score']:.2f})" if t["score"] < 0.6 else "")
+            t["doubt"] = f"only {scene_name} reports it" + (f" (score {t['score']:.2f})" if t["score"] < 0.6 else "")
         out.append(t)
     for j, o in enumerate(sam):
         if j in used_s:
@@ -332,6 +555,8 @@ def fuse(tf: List[Dict], sam: List[Dict], look_m: float = 35.0) -> Dict[str, Any
             continue
         o = dict(o)
         why = "only SAM 3 reports it, on " + o["cam"]
+        if ahead_only and o["near"][0] < 1.0:
+            why += f" ({scene_name} looks ahead only)"
         if o["partial"]:
             why += ", cut off by the image edge"
         if o.get("smeared"):
@@ -473,7 +698,9 @@ class MapBuilder:
         self.addr = str(cfg["perception_addr"])
         assert self.addr, "text_map.perception_addr must be set (host:port of reins/perception_server.py)"
         self.sources = [str(x) for x in cfg["sources"]]
-        assert self.sources and set(self.sources) <= {"tfv6", "sam3"}, f"text_map.sources: {self.sources!r}"
+        assert self.sources and set(self.sources) <= {"tfv6", "flexfuser", "sam3"}, f"text_map.sources: {self.sources!r}"
+        assert not ({"tfv6", "flexfuser"} <= set(self.sources)), "text_map.sources cannot mix tfv6 and flexfuser"
+        self.alpasim = bool(cfg.get("alpasim")) or ("flexfuser" in self.sources)
         self.fmt = str(cfg["format"])
         assert all(p in textmap.FORMATS for p in self.fmt.split("+")), f"text_map.format must be from {textmap.FORMATS}"
         self.prompts = [str(p) for p in cfg["sam3_prompts"]]
@@ -481,8 +708,8 @@ class MapBuilder:
         self.keep_m = float(cfg["keep_m"])
         self.ego = dict(ego)
         self.odo = Odometry()
-        # Their memory. The agent ticks it with the car's motion; None = stop signs are plain objects.
-        self.zones = StopZones(float(cfg["stop_done_m"]), float(cfg["stop_aim_m"]), float(cfg["stop_stand_s"]), self.odo) if cfg["stop_zones"] else None
+        # Their memory. The agent ticks it with the car's motion; None = stop signs are plain objects (or AlpaSim).
+        self.zones = StopZones(float(cfg["stop_done_m"]), float(cfg["stop_aim_m"]), float(cfg["stop_stand_s"]), self.odo) if (cfg["stop_zones"] and not self.alpasim) else None
         # Road users followed from result to result, also between looks (burst()).
         self.every = int(cfg["track_every_ticks"]) if "tfv6" in self.sources else 0
         assert self.every >= 0, "text_map.track_every_ticks must be 0 (off) or positive"
@@ -498,7 +725,7 @@ class MapBuilder:
         self.lidar_step = -1
         # MAP_LIDAR=1: every TransFuser result is checked against that cloud (lidar_boxes, lidar_only), and so are the cars
         # remembered from before; the last check's occupancy, the car's pose and the sim time then. None = no check.
-        self.lidar = LidarRules.of(cfg) if cfg["lidar_refine"] else None
+        self.lidar = LidarRules.of(cfg) if (cfg["lidar_refine"] and not self.alpasim) else None
         self.occ: Optional[Tuple[Occupancy, Pose, float]] = None
         self.out = out_dir
         self.out.mkdir(parents=True, exist_ok=True)
@@ -753,11 +980,20 @@ class MapBuilder:
         fd = str(frame_dir)
         self._keep_lidar(lidar)
         payload = None if lidar is None else lidar.payload
-        s = self._try("TransFuser", lambda: scene.read(fd, lidar=payload), errors) if "tfv6" in self.sources else None
+        use_flex = "flexfuser" in self.sources
+        scene_name = "FlexFuser" if use_flex else "TransFuser"
+        if self.alpasim:
+            m["alpasim"] = True
+        if use_flex:
+            s = self._try("FlexFuser", lambda: alpasim_scene.read(fd), errors)
+        elif "tfv6" in self.sources:
+            s = self._try("TransFuser", lambda: scene.read(fd, lidar=payload), errors)
+        else:
+            s = None
         sam = None
         if "sam3" in self.sources:
             sam = self._try("SAM 3 + Depth Pro 2", lambda: objects.scan(fd, cams=self.sam_cams, prompts=self.prompts), errors)
-        tf = tfv6_objects(s) if s is not None else []
+        tf = (flexfuser_objects(s) if use_flex else tfv6_objects(s)) if s is not None else []
         occ, said = None, {"step": int(step), "look": True}           # the LiDAR check of this look (maps/lidar.jsonl)
         if self.lidar is not None and s is not None:
             t1 = time.time()
@@ -780,7 +1016,12 @@ class MapBuilder:
                     k = o.get("track")
                     if k and (k["known"] or k["flow"] or k["still_s"]):
                         o["speed_mps"] = k["speed_mps"]
-        if s is not None:
+        if s is not None and use_flex:
+            def from_flexfuser():
+                m["lane"] = flexfuser_lane(s)
+                m["cuts"], m["grid"] = flexfuser_cuts(s, m["lane"]), flexfuser_grid(s)
+            self._try("reading FlexFuser's road map", from_flexfuser, errors)
+        elif s is not None:
             def from_tfv6():
                 m["lane"] = tfv6_lane(s)
                 m["cuts"], m["grid"] = tfv6_cuts(s, m["lane"]), tfv6_grid(s)
@@ -791,8 +1032,19 @@ class MapBuilder:
                 mk = lanes.markings(fd)
                 m["lane"], m["cuts"], m["grid"] = camera_lane(mk), camera_cuts(mk), camera_grid(mk)
             self._try("the lane-marking finder", from_camera, errors)
+        if self.alpasim and "sam3" in self.sources:
+            found_lights = self._try("SAM 3 + Depth Pro 2 traffic lights", lambda: alpasim_lights.scan(fd), errors)
+            if found_lights:
+                m["lights"] = [{**d, "source": "lights"} for d in found_lights]
+                sheet = self._try(
+                    "traffic light sheet",
+                    lambda: alpasim_lights.sheet(fd, found_lights, out=str(Path(frame_dir) / "lights_sheet.png")),
+                    errors,
+                )
+                if sheet:
+                    m["lights_sheet"] = Path(sheet).name
         if s is not None and sam is not None:
-            fused = fuse(tf, sam_objects(sam))["objects"]
+            fused = fuse(tf, sam_objects(sam), scene_name=scene_name, ahead_only=use_flex)["objects"]
         else:
             fused = tf + (sam_objects(sam) if sam else [])
             for o in fused:
@@ -827,7 +1079,7 @@ class MapBuilder:
             self._log_lidar(said)
         m["off_route"] = self.beside_route(m, route_nodes)
         if (s is None) != (sam is None):                # one model only, by configuration or because the other failed
-            m["single_source"] = "TransFuser" if s is not None else "SAM 3 + Depth Pro 2"
+            m["single_source"] = scene_name if s is not None else "SAM 3 + Depth Pro 2"
         (Path(frame_dir) / "map.json").write_text(json.dumps(m, indent=1))
         rows = textmap.render(m)
         with open(self.out / "builds.jsonl", "a") as f:

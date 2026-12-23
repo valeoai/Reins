@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import socket
 import stat
@@ -28,11 +29,20 @@ import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from reins.hpc_mailbox import NAME, NOT_YET, PASSED_ON, WAIT_S
+REPO = Path(__file__).resolve().parents[1]
 SSH_FAILED = 255
 RETRY_WAITS_S = (2, 5, 15, 30, 60, 120)         # a dropped connection; then give up
+_MOVING_COMMANDS = {"apply_plan", "set_control", "hold", "tick", "run_until_event", "run_until_progress"}
+_MAP_MAX_BYTES = 128 * 1024
+_MAP_HELP = {
+    "percept (map-first)": "reply also carries `map`, a draft text map made from this tick's cameras, and "
+        "frames_dir/map.json. Refine it with code before you decide (prompts/map_first.md)",
+    "map=<path>": "REQUIRED on every command that moves the car: the refined map of the CURRENT step, a text "
+        "file in your code dir starting with `MAP step=<n>` and carrying `CHECKED: <views, what you found>`",
+}
 
 
 def ssh_prefix(host: str, lane: int) -> List[str]:
@@ -144,27 +154,184 @@ class Remote:
             time.sleep(wait)
 
 
+class RelayMapLayer:
+    """Runs map-first draft building and refined-map gating on the relay side (where perception and the
+    driver's code dir live), while the HPC cluster only runs the simulator."""
+
+    def __init__(self, builder: Any, session: Path, map_dir: Path, gate: bool = True) -> None:
+        self.builder = builder
+        self.session = session
+        self.map_dir = map_dir.resolve()
+        self.map_dir.mkdir(parents=True, exist_ok=True)
+        self.gate = gate
+        self.current_step: Optional[int] = None
+        self.last_status: Optional[Dict[str, Any]] = None
+        self.map_rows: Tuple[int, List[str]] = (-1, [])
+        self._accepted: Optional[Tuple[int, Dict[str, str]]] = None
+        self._last_t: Optional[float] = None
+
+    @classmethod
+    def from_env(cls, session: Path, environ: Optional[Dict[str, str]] = None) -> Optional["RelayMapLayer"]:
+        e = os.environ if environ is None else environ
+        if e.get("MAP_FIRST") != "1":
+            return None
+        import yaml
+        from reins.map_builder import MapBuilder
+
+        base = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())
+        tm = dict(base["text_map"])
+        alpasim = e.get("BENCHMARK", "bench2drive") == "alpasim"
+        sources = [s.strip() for s in (e.get("MAP_SOURCES") or ("flexfuser,sam3" if alpasim else "tfv6,sam3")).split(",") if s.strip()]
+        tm.update(
+            enabled=True,
+            perception_addr=e["MAP_PERCEPTION_ADDR"],
+            sources=sources,
+            format=e.get("MAP_FORMAT") or tm["format"],
+            gate=(e.get("MAP_GATE", "1") == "1"),
+            stop_zones=False,
+            track_every_ticks=0,
+            lidar_refine=False,
+            alpasim=alpasim,
+        )
+        # Choose SAM 3 surround cameras from the session's config (or standard rig default)
+        sess_cfg = yaml.safe_load((session / "config.yaml").read_text()) if (session / "config.yaml").is_file() else {}
+        ego = (sess_cfg or {}).get("ego") or base["ego"]
+        cam_ids = [c["id"] for c in (sess_cfg or {}).get("cameras") or [] if isinstance(c, dict) and "id" in c]
+        default_cams = ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "TFV6_1", "TFV6_3", "CAM_BACK")
+        if e.get("TFV6_CAMERAS") == "1":
+            cam_ids = list(dict.fromkeys([*cam_ids, "TFV6_1", "TFV6_3"]))
+        tm["sam3_cams"] = [c for c in default_cams if c in cam_ids] or ["CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK"]
+        builder = MapBuilder(tm, ego, session / "maps")
+        map_dir = Path(e.get("PROBE_MAP_DIR") or session / "frames" / "refined")
+        return cls(builder, session, map_dir, gate=tm["gate"])
+
+    def _check_map(self, name: str, given: Any) -> Optional[str]:
+        self._accepted = None
+        step = self.current_step
+        how = ("percept, compare its `map` with the camera images, correct it with code (lib/textmap.py), save() it, "
+               "read it, and pass its path as map=...")
+        if not str(given or "").strip():
+            return f"{name} needs map=<path of your refined map of step {step}>. First: {how}"
+        if step is None or self.map_rows[0] != step:
+            return f"{name}: you have not looked at step {step} yet, so there is no map of it to refine. First: {how}"
+        path = Path(str(given))
+        path = (path if path.is_absolute() else self.map_dir / path).resolve()
+        if self.map_dir not in path.parents:
+            return f"map={given} is not in your code dir ({self.map_dir})"
+        if not path.is_file() or path.stat().st_size > _MAP_MAX_BYTES:
+            return f"map={given}: no such file, or larger than {_MAP_MAX_BYTES} bytes"
+        text = path.read_text(errors="replace")
+        head = re.match(r"\s*MAP step=(\d+)\b", text)
+        if head is None:
+            return f"map={given} does not start with `MAP step=<n>`: is it the text map (.txt) that textmap's save() wrote?"
+        if int(head.group(1)) != step:
+            return (f"map={given} is of step {int(head.group(1))} and the car is now at step {step}: the scene has "
+                    f"moved on. Look again: {how}")
+        if not re.search(r"^CHECKED:\s*\S", text, re.M):
+            return (f"map={given} is a draft: it has no `CHECKED: ...` line saying which camera views you compared it with "
+                    "and what you found (save(checked=...) writes it)")
+        rows = {" ".join(row.split()) for row in text.splitlines()}
+        gone = [z for z in self.builder.zone_lines if " ".join(z.split()) not in rows]
+        if gone:
+            return (f"map={given}: the STOP ZONES part was changed or left out. Missing: {' | '.join(g.strip() for g in gone)}")
+        accepted = {".txt": text}
+        data = path.with_suffix(".json")
+        if data.is_file() and data.resolve().parent == path.parent and data.stat().st_size <= 10 * _MAP_MAX_BYTES:
+            accepted[".json"] = data.read_text(errors="replace")
+        self._accepted = (step, accepted)
+        return None
+
+    def before_ask(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        self._accepted = None
+        name = str(request.get("cmd") or "")
+        if name in _MOVING_COMMANDS and not (name == "hold" and not request.get("ticks")):
+            refused = self._check_map(name, request.get("map"))
+            if refused is not None and self.gate:
+                out: Dict[str, Any] = {"ok": False, "error": refused}
+                if self.last_status is not None:
+                    out["status"] = self.last_status
+                return out
+        return None
+
+    def after_ask(self, request: Dict[str, Any], reply: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], float]:
+        if reply is None:
+            self._accepted = None
+            return None, 0.0
+        if reply.get("ok") and self._accepted is not None:
+            step_acc, files = self._accepted
+            maps_dir = self.session / "maps"
+            maps_dir.mkdir(parents=True, exist_ok=True)
+            for suffix, text in files.items():
+                (maps_dir / f"step_{step_acc:05d}{suffix}").write_text(text)
+        self._accepted = None
+        if isinstance(reply.get("status"), dict):
+            self.last_status = reply["status"]
+            if "step" in reply["status"]:
+                self.current_step = int(reply["status"]["step"])
+        if request.get("cmd") == "help" and reply.get("ok") and isinstance(reply.get("commands"), dict):
+            reply["commands"] = {**reply["commands"], **_MAP_HELP}
+        map_s = 0.0
+        if "frames_dir" in reply and isinstance(reply.get("observe"), dict):
+            obs = reply["observe"]
+            step = int(obs["step"])
+            self.current_step = step
+            sim_t = float(obs.get("sim_time", 0.0))
+            ego_st = obs.get("ego_status") or {}
+            speed = float(ego_st.get("speed_mps", 0.0))
+            pose_est = obs.get("pose_estimate") or {}
+            if "yaw_deg" in pose_est:
+                dt = 0.0 if self._last_t is None else max(0.0, sim_t - self._last_t)
+                self.builder.tick(speed, float(pose_est["yaw_deg"]), dt)
+            self._last_t = sim_t
+            frame_dir = Path(reply["frames_dir"])
+            if self.map_rows[0] != step:
+                t0 = time.monotonic()
+                nav = obs.get("nav")
+                route_nodes = (nav or {}).get("route_points_ego") or []
+                rows = self.builder.build(frame_dir, step, speed, nav, t=sim_t, route_nodes=route_nodes)
+                self.map_rows = (step, rows)
+                map_s = round(time.monotonic() - t0, 3)
+            reply["map"] = self.map_rows[1]
+            if (frame_dir / "lights_sheet.png").is_file() and isinstance(reply.get("files"), list):
+                if "lights_sheet.png" not in reply["files"]:
+                    reply["files"].append("lights_sheet.png")
+        return reply, map_s
+
+
 class Relay:
     """Serves the daemon's JSON-lines protocol from a Remote until the session ends."""
 
-    def __init__(self, remote: Remote, remote_dir: str, port: int, log) -> None:
+    def __init__(self, remote: Remote, remote_dir: str, port: int, log, map_layer: Optional[RelayMapLayer] = None) -> None:
         self.remote, self.remote_dir, self.log = remote, remote_dir, log
+        self.map_layer = map_layer
         self.server = socket.create_server(("127.0.0.1", port))
         self.count, self.lock, self.over = 0, threading.Lock(), threading.Event()
         self.error: Optional[Exception] = None
 
     def ask(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if self.map_layer is not None:
+            refused = self.map_layer.before_ask(request)
+            if refused is not None:
+                return refused
         self.count += 1
         t0 = time.monotonic()
         head = self.remote.run("call", self.remote.name, f"{self.count:06d}", stdin=json.dumps(request))
-        reply, total = head["reply"], time.monotonic() - t0
-        self.log.write(json.dumps({"n": self.count, "cmd": request.get("cmd"), "total_s": round(total, 3),
-                                   "daemon_s": head.get("daemon_s"), "retries": self.remote.retries}) + "\n")
-        self.log.flush()
+        reply = head["reply"]
         reason = ((reply or {}).get("result") or {})
         if reply is None or (isinstance(reason, dict) and reason.get("reason") in ("route_end", "shutdown")):
             self.over.set()
-        return None if reply is None else rewrite(reply, self.remote_dir, str(self.remote.session))
+        reply = None if reply is None else rewrite(reply, self.remote_dir, str(self.remote.session))
+        map_s = 0.0
+        if self.map_layer is not None:
+            reply, map_s = self.map_layer.after_ask(request, reply)
+        total = time.monotonic() - t0
+        row: Dict[str, Any] = {"n": self.count, "cmd": request.get("cmd"), "total_s": round(total, 3),
+                               "daemon_s": head.get("daemon_s"), "retries": self.remote.retries}
+        if map_s:
+            row["map_s"] = map_s
+        self.log.write(json.dumps(row) + "\n")
+        self.log.flush()
+        return reply
 
     def client(self, conn: socket.socket) -> None:
         with conn, conn.makefile("r") as lines:
@@ -220,8 +387,9 @@ def main(argv: List[str]) -> int:
     up = remote.run("ready", name)
     if up["ready"]:
         print(f"[relay] session ready after {time.monotonic() - t0:.0f} s", flush=True)
+        map_layer = RelayMapLayer.from_env(session, e)
         with open(session / "relay.jsonl", "w") as log:
-            Relay(remote, up["session"], int(e.get("PROBE_PORT", "8790")), log).serve()
+            Relay(remote, up["session"], int(e.get("PROBE_PORT", "8790")), log, map_layer=map_layer).serve()
     rc = int(remote.run("finish", name)["rc"])
     print(f"[relay] session ended with exit code {rc} after {time.monotonic() - t0:.0f} s, {remote.retries} ssh retries", flush=True)
     return 0 if rc == 0 else 1

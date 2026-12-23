@@ -82,6 +82,22 @@ is about to do or whose turn it is.
 
 <!-- /tfv6 -->
 
+<!-- flexfuser -->
+## FlexFuser & traffic lights (AlpaSim)
+
+- FlexFuser looks **ahead only** (0 to 62 m, 32 m to each side) and gives lane **centrelines** (not lane markings).
+  Objects beside or behind you come from SAM 3 and the side/back cameras: open `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`
+  and `CAM_BACK` before changing lanes or turning.
+- Traffic lights in the draft come from SAM 3 + Depth Pro 2 on `CAM_TELE` (28 deg telephoto) and `CAM_LIGHTS`
+  (90 deg tilted up). **None is marked as yours**: pedestrian, tram and cross-street lights come back too, and at
+  night glowing signs or tail lights can slip in.
+- When lights are found, the harness writes an enlarged contact sheet `lights_sheet.png` into `frames_dir` — open
+  it before trusting a colour (especially when a line says `tiny: look` or `night`), then set your own lane's light
+  with `m.light(state, fwd, left, head="where it hangs, why it is yours")`. No light in the draft is not proof that
+  there are none: inspect `CAM_FRONT` or crop `CAM_TELE_full.jpg` near a junction.
+
+<!-- /flexfuser -->
+
 <!-- lidar -->
 ## The LiDAR check
 
