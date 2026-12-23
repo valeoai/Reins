@@ -56,9 +56,23 @@ def test_lanes_per_gpu(tmp_path, args, lanes):
 def test_files_carla_writes_later_do_not_count(tmp_path):
     carla_install(tmp_path / "carla", files=("a", "maps/b", "CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping",
                                              "x/__pycache__/c.pyc", "CarlaUE4/Saved/Logs/l"))
-    p, started, pool = run_pool(tmp_path, "2", gpus="0", site="CARLA_INSTALLS={t}/carla\n")
+    p, started, pool = run_pool(tmp_path, "2", gpus="0", site="CARLA_INSTALLS={t}/carla/\n")
     assert p.returncode == 0, p.stderr
     assert json.loads(pool.read_text())["lanes"] == 2
+
+
+def test_a_failing_lane_fails_the_pool_job(tmp_path):
+    p, _, _ = run_pool(tmp_path, "1", gpus="0")
+    assert p.returncode == 0
+    bin_ = tmp_path / "bin"
+    (bin_ / "python").write_text("#!/bin/bash\nexit 3\n")
+    (tmp_path / "site.sh").write_text("CARLA_INSTALLS=\n")
+    env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "CUDA_VISIBLE_DEVICES": "0",
+           "SLURM_SUBMIT_DIR": str(tmp_path), "SLURM_JOB_ID": "2", "HPC_SITE": str(tmp_path / "site.sh")}
+    env.pop("SLURM_JOB_END_TIME", None)
+    p = subprocess.run(["bash", str(REPO / "scripts" / "hpc_pool.sbatch"), str(tmp_path / "pool2"), "1"],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 1 and "a lane failed" in p.stdout
 
 
 def test_a_purged_carla_stops_the_job(tmp_path):
@@ -140,3 +154,26 @@ def test_a_scored_route_is_not_driven_again_and_a_failed_one_is_moved(batch, tmp
 def test_run_options_the_batch_sets_are_refused(batch):
     with pytest.raises(SystemExit, match="--probe-port is set by the batch"):
         batch("--hpc-lanes", "2", "--probe-port", "9000")
+
+
+def test_duplicate_routes_are_deduplicated(batch, tmp_path):
+    (tmp_path / "routes.txt").write_text("2001\n2002\n2001\n")
+    _, runs = batch("--hpc-lanes", "2")
+    assert [r[r.index("reins.run") + 1] for r in runs] == ["2001", "2002"]
+
+
+def test_failed_rename_handles_same_second_collision(batch, tmp_path, monkeypatch):
+    monkeypatch.setattr(hpc_batch.time, "strftime", lambda fmt: "0101_000000")
+    (tmp_path / "out" / "2001").mkdir(parents=True)
+    (tmp_path / "out" / "failed" / "2001_0101_000000").mkdir(parents=True)
+    (tmp_path / "routes.txt").write_text("2001\n")
+    batch("--hpc-lanes", "1")
+    assert sorted(p.name for p in (tmp_path / "out" / "failed").iterdir()) == ["2001_0101_000000", "2001_0101_000000_1"]
+
+
+def test_hpc_batch_flags_require_hpc_lanes(tmp_path, monkeypatch):
+    (tmp_path / "routes.txt").write_text("2001\n")
+    for flag in (["--stop-pool"], ["--first-lane", "1"], ["--out", str(tmp_path / "out")]):
+        monkeypatch.setattr(sys, "argv", ["reins", "batch", str(tmp_path / "routes.txt"), *flag])
+        with pytest.raises(SystemExit):
+            cli.main()

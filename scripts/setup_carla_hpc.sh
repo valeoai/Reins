@@ -17,14 +17,16 @@ set -euo pipefail
 
 # The files an install was unpacked with: those CARLA and Python write later (logs, bytecode) are left out
 count() {
-    find "$1" -type f ! -name .unpacked ! -path '*/__pycache__/*' ! -path "$1/CarlaUE4/Saved/*" | wc -l
+    local d="${1%/}"
+    find "$d" -type f ! -name .unpacked ! -path '*/__pycache__/*' ! -path "$d/CarlaUE4/Saved/*" | wc -l
 }
 
 # An install is complete when it has as many of them as when it was unpacked: the purge deletes single files
 # (a map never driven goes first), so checking the binary alone is not enough.
 complete() {
-    [ -f "$1/.unpacked" ] && [ -f "$1/CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping" ] \
-        && [ "$(count "$1")" = "$(cat "$1/.unpacked")" ]
+    local d="${1%/}"
+    [ -f "$d/.unpacked" ] && [ -f "$d/CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping" ] \
+        && [ "$(count "$d")" = "$(cat "$d/.unpacked")" ]
 }
 
 if [ "${1:-}" = --check ]; then
@@ -72,8 +74,10 @@ unpack "$INSTALL/f2d_carla" fail2drive_simulator.tar.gz
 
 if [ ! -f "$INSTALL/local/lib/libjpeg.so.8" ]; then
     build="$(mktemp -d "${TMPDIR:-$INSTALL}/jpeg.XXXXXX")"
+    trap 'rm -rf "$build"' EXIT
     tar -xzf "$ARCHIVE/jpegsrc.v8.tar.gz" -C "$build"
     (cd "$build/jpeg-8" && ./configure --prefix="$INSTALL/local" > /dev/null && make -s && make -s install)
     rm -rf "$build"
+    trap - EXIT
 fi
 echo "CARLA_ROOT=$INSTALL/carla F2D_CARLA_ROOT=$INSTALL/f2d_carla LD_LIBRARY_PATH=$INSTALL/local/lib"

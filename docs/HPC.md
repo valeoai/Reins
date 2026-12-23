@@ -35,7 +35,7 @@ on Jean Zay (IDRIS): CARLA on its V100s, the agent on a GPU machine outside the 
 ## Set up once
 
 **On the cluster**, a checkout of this repository with its `.venv` (`source scripts/env.sh` on a login node) and
-`scripts/setup_bench2drive.sh` run. The two CARLA builds:
+`scripts/setup_bench2drive.sh` (plus `scripts/setup_fail2drive.sh` for Fail2Drive's speed-limit maps) run. The two CARLA builds:
 
 ```bash
 bash scripts/setup_carla_hpc.sh <ARCHIVE> <INSTALL>
@@ -51,7 +51,7 @@ another machine.
 Then a site file for the job:
 
 ```bash
-module load python/3.10.4                      # whatever gives python >= 3.8 and what env.sh needs
+module load python/3.10.4                      # whatever gives python (or python3 / HPC_PYTHON) >= 3.8 and what env.sh needs
 CARLA_ROOT=<INSTALL>/carla
 F2D_CARLA_ROOT=<INSTALL>/f2d_carla
 LD_LIBRARY_PATH=<INSTALL>/local/lib:$LD_LIBRARY_PATH
@@ -75,8 +75,10 @@ export HPC_HOST=<ssh alias> HPC_CODE=<the repository on the cluster> HPC_POOL=<P
 
 `reins batch --hpc-lanes N` drives N routes at once, one on each lane, each with its own probe port. Run the same
 command again to drive only the routes without a scored result: a route the leaderboard scored counts as done,
-whatever its score, and a failed attempt is moved to `<out>/failed/` first. `--stop-pool` ends the job when the
-batch is done. A route is named by its id or name, as the cluster's checkout resolves it, not by a file.
+whatever its score, and a failed attempt is moved to `<out>/failed/` first (do not run two `reins batch` processes
+against the same `--out` directory). `--stop-pool` ends the job when the batch is done. Use absolute paths (not
+`~`) for `HPC_CODE` and `HPC_POOL`. A route is named by its id or name, as the cluster's checkout resolves it, not
+by a file.
 
 The pool script's second argument is the number of CARLAs on each GPU (1 to 25, default 2). The `#SBATCH` lines are
 Jean Zay's V100s; override them on the command line elsewhere. Each lane renders on its GPU through CARLA's

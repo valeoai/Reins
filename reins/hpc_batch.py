@@ -68,14 +68,25 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
         raise SystemExit(f"lanes {first_lane} to {first_lane + lanes - 1} asked for, the job has {have}")
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    unique = list(dict.fromkeys(routes))
+    if len(unique) < len(routes):
+        print(f"warning: dropped {len(routes) - len(unique)} duplicate route(s)", flush=True)
+    routes = unique
     todo: "queue.Queue[str]" = queue.Queue()
     for r in routes:
         if completed(out / r):
             print(f"{r}: done before", flush=True)
             continue
         if (out / r).exists():
-            (out / "failed").mkdir(exist_ok=True)
-            (out / r).rename(out / "failed" / f"{r}_{time.strftime('%m%d_%H%M%S')}")
+            failed_dir = out / "failed"
+            failed_dir.mkdir(exist_ok=True)
+            stamp = time.strftime("%m%d_%H%M%S")
+            dest = failed_dir / f"{r}_{stamp}"
+            n = 1
+            while dest.exists():
+                dest = failed_dir / f"{r}_{stamp}_{n}"
+                n += 1
+            (out / r).rename(dest)
         todo.put(r)
 
     def worker(i: int) -> None:
@@ -89,7 +100,7 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
             print(f"{time.strftime('%T')} lane {lane}: {route}", flush=True)
             (out / "logs").mkdir(exist_ok=True)
             with open(out / "logs" / f"{route}_{time.strftime('%m%d_%H%M%S')}.log", "w") as log:
-                subprocess.run([sys.executable, "-m", "reins.run", route, *rest, "--hpc-pool", pool,
+                subprocess.run([sys.executable, "-u", "-m", "reins.run", route, *rest, "--hpc-pool", pool,
                                 "--hpc-lane", str(lane), "--probe-port", str(first_port + lane), "--session", str(out / route)],
                                env={**os.environ, "PYTHONPATH": str(REPO)}, cwd=REPO,
                                stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -103,7 +114,9 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
     for t in threads:
         t.join()
     if stop_pool:
-        ssh(f"touch {shlex.quote(pool + '/stop')}")
+        p = ssh(f"touch {shlex.quote(pool + '/stop')}")
+        if p.returncode != 0:
+            print(f"warning: could not create {pool}/stop: {p.stderr.strip()[-200:]}", flush=True)
     done = [r for r in routes if completed(out / r)]
     print(f"BATCH_DONE {len(done)} of {len(routes)} routes scored", flush=True)
     if done:

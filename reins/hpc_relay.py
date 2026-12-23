@@ -37,9 +37,23 @@ RETRY_WAITS_S = (2, 5, 15, 30, 60, 120)         # a dropped connection; then giv
 def ssh_prefix(host: str, lane: int) -> List[str]:
     """One connection per few lanes, kept open between commands: sshd takes 10 sessions on each by default."""
     control = Path(tempfile.gettempdir()) / f"relay-{os.getuid()}"
+    # Unix domain sockets cap at ~108 bytes; leave room for %C (40 hex) and OpenSSH's temp bind suffix.
+    if len(f"{control}/" + "0" * 40 + f"-{lane // 6}") + 20 > 104:
+        control = Path("/tmp") / f"relay-{os.getuid()}"
     control.mkdir(mode=0o700, exist_ok=True)
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=15",
             "-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o", f"ControlPath={control}/%C-{lane // 6}", host]
+
+
+def cancel(host: str, code: str, pool: str, lane: int, name: str, python: str = "python3") -> bool:
+    """Best-effort cancellation of a queued or running remote session."""
+    command = " ".join(shlex.quote(a) for a in (python, f"{code}/reins/hpc_mailbox.py", "cancel", pool, str(lane), name))
+    try:
+        p = subprocess.run([*ssh_prefix(host, lane), command], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        return p.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def unpack(stream, dest: Path) -> Dict[str, Any]:
@@ -175,7 +189,8 @@ def main(argv: List[str]) -> int:
         raise SystemExit(f"the session's name on the cluster takes letters, digits, _ . - only, not {name!r}")
     pool = e["HPC_POOL"].rstrip("/")
     remote = Remote(ssh_prefix(e["HPC_HOST"], lane), e["HPC_CODE"].rstrip("/"), pool, name, session)
-    spec = {"name": name, "route": route, "benchmark": e.get("BENCHMARK", "bench2drive"), "env": {k: e[k] for k in PASSED_ON if k in e}}
+    spec = {"name": name, "route": route, "benchmark": e.get("BENCHMARK", "bench2drive"),
+            "env": {k: e[k] for k in PASSED_ON if k in e and e[k] != ""}}
     t0 = time.monotonic()
     remote.run("start", str(lane), name, stdin=json.dumps(spec))
     print(f"[relay] {route} handed to lane {lane} after {time.monotonic() - t0:.0f} s", flush=True)

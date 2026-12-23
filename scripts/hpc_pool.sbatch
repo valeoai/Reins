@@ -43,8 +43,11 @@ mkdir -p "$POOL/lanes" "$POOL/sessions"
 IFS=, read -r -a GPUS <<< "${CUDA_VISIBLE_DEVICES:?}"
 echo "host $(hostname)  code $(git -C "$CODE" rev-parse --short HEAD 2>/dev/null || cat "$CODE/GIT_HEAD_SHA" 2>/dev/null || echo unknown)  CARLA ${CARLA_INSTALLS:-unchecked}  GPUs ${GPUS[*]}, $PER_GPU lanes each"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+PY="${HPC_PYTHON:-python}"
+command -v "$PY" >/dev/null 2>&1 || PY=python3
 (while true; do nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv,noheader,nounits; sleep 10; done) > "$POOL/gpu_$SLURM_JOB_ID.csv" &
 WATCH=$!
+trap 'kill "$WATCH" 2>/dev/null || true' EXIT
 cd "$CODE"
 pids=()
 # Lane k is on GPU k modulo the number of GPUs: the first lanes of a small batch are on different GPUs.
@@ -53,13 +56,16 @@ for ((j = 0; j < PER_GPU; j++)); do
         k=$((j * ${#GPUS[@]} + g))
         # LANE_GPU_INDEX: CARLA renders with Vulkan, which ignores CUDA_VISIBLE_DEVICES: hpc_mailbox passes it as
         # CARLA's -graphicsadapter
-        env CUDA_VISIBLE_DEVICES="${GPUS[g]}" LANE_GPU_INDEX="$g" python -u reins/hpc_mailbox.py lane "$POOL" "$k" &
+        env CUDA_VISIBLE_DEVICES="${GPUS[g]}" LANE_GPU_INDEX="$g" "$PY" -u reins/hpc_mailbox.py lane "$POOL" "$k" &
         pids+=($!)
     done
 done
 echo "{\"lanes\": ${#pids[@]}, \"gpus\": ${#GPUS[@]}, \"lanes_per_gpu\": $PER_GPU, \"job\": \"$SLURM_JOB_ID\"}" > "$POOL/.pool.json"
 mv "$POOL/.pool.json" "$POOL/pool.json"
 echo "POOL_UP ${#pids[@]} lanes"
-for p in "${pids[@]}"; do wait "$p" || echo "a lane failed"; done
-kill "$WATCH" 2> /dev/null || true
+failed=0
+for p in "${pids[@]}"; do
+    wait "$p" || { echo "a lane failed"; failed=1; }
+done
 echo "POOL_DONE"
+exit "$failed"

@@ -89,7 +89,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.hpc_pool and not (os.environ.get("HPC_HOST") and os.environ.get("HPC_CODE")):
         sys.exit("--hpc-pool needs HPC_HOST (an ssh alias for the cluster) and HPC_CODE (this repository there)")
-    load_timeout = a.load_timeout or (3600 if a.hpc_pool else 900)
+    load_timeout = (3600 if a.hpc_pool else 900) if a.load_timeout is None else a.load_timeout
     cfg = CONFIGS[a.config]
 
     session = (a.session or REPO / "sessions" /
@@ -115,23 +115,41 @@ def main(argv=None):
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
            "TFV6_CAMERAS": "1" if cfg["bev"] else "0"}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
+    hpc_name = ""
     if a.hpc_pool:
         # The relay answers on the probe port as the daemon would. The session's own launcher.log comes back
         # from the cluster at the end, hence relay.log for the relay's.
-        env.update(HPC_POOL=a.hpc_pool, HPC_LANE=str(a.hpc_lane),
-                   HPC_NAME=f"{session.name}_{datetime.datetime.now():%m%d%H%M%S}", PYTHONPATH=str(REPO))
+        hpc_name = f"{session.name}_{datetime.datetime.now():%m%d%H%M%S}"
+        env.update(HPC_POOL=a.hpc_pool, HPC_LANE=str(a.hpc_lane), HPC_NAME=hpc_name, PYTHONPATH=str(REPO))
         command, log_name = [sys.executable, "-u", "-m", "reins.hpc_relay", a.route, str(session)], "relay.log"
     else:
         command, log_name = ["bash", str(REPO / "scripts/run_session.sh"), a.route, str(session)], "launcher.log"
     with (session / log_name).open("w") as log:
-        launcher = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=REPO)
+        launcher = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                    cwd=REPO if a.hpc_pool else None)
 
     def abort(why):
         print(f"    aborting: {why}", file=sys.stderr)
-        probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
-        time.sleep(10)
-        launcher.kill()
-        if not a.hpc_pool:
+        if a.hpc_pool:
+            from reins import hpc_relay
+            shut = probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
+            if shut.returncode == 0 and launcher.poll() is None:
+                try:
+                    launcher.wait(timeout=60)   # let the relay pull back logs and result.json
+                except subprocess.TimeoutExpired:
+                    pass
+            if launcher.poll() is None:
+                hpc_relay.cancel(os.environ["HPC_HOST"], os.environ["HPC_CODE"].rstrip("/"),
+                                 a.hpc_pool.rstrip("/"), a.hpc_lane, hpc_name)
+                launcher.terminate()
+                try:
+                    launcher.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    launcher.kill()
+        else:
+            probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
+            time.sleep(10)
+            launcher.kill()
             subprocess.run(["bash", str(REPO / "scripts/clean_carla.sh"), str(a.carla_port)], capture_output=True)
         sys.exit(1)
 

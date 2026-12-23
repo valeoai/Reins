@@ -126,6 +126,8 @@ def main():
         args, extra = p.parse_known_args(rest)
         if args.hpc_lanes and not args.out:
             p.error("--hpc-lanes needs --out")
+        if not args.hpc_lanes and (args.first_lane or args.out or args.stop_pool):
+            p.error("--first-lane, --out and --stop-pool need --hpc-lanes")
         return batch(args, extra)
     if cmd == "summarize":
         return subprocess.call([sys.executable, str(REPO / "tools/summarize_results.py"), *rest])

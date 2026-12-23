@@ -8,6 +8,7 @@ the session's relay/in/, its reply a file in relay/out/, both on the cluster's s
       (through ssh)    ready POOL NAME        wait until the session is loaded and paused
                        call POOL NAME ID      one daemon command (on stdin): its reply, then the new frames
                        finish POOL NAME       wait until the session has ended: its logs and result
+                       cancel POOL K NAME     drop a queued or running session on lane K
 
 The login-node commands write a tar on stdout, and can all be repeated: a request is known by its ID and is
 handed to the daemon once, so a dropped connection never advances the car twice. They exit 75 when the answer
@@ -43,8 +44,8 @@ SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2dri
 # What the driver's side may set for a session: the session scripts' own switches. Their values reach sed
 # and the shell there, hence the short alphabet.
 PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "TM_SEED", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
-             "RECORD_CAMERA_EVERY", "SIM_RECORD", "AGENT_MAX_TICKS")
-VALUE = re.compile(r"[A-Za-z0-9_.-]{0,32}\Z")
+             "RECORD_CAMERA_EVERY", "SIM_RECORD", "AGENT_MAX_TICKS", "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE")
+VALUE = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -122,6 +123,10 @@ class Bridge:
         write_atomic(self.box / "ready.json", json.dumps({"status": first, "files": self.new_files()}))
         last = time.monotonic()
         while alive():
+            if (self.box / "cancel").exists():
+                print("[mailbox] cancelled: shutting the session down", flush=True)
+                self.ask({"cmd": "shutdown", "why": "operator abort: cancelled"})
+                return
             pending = sorted((f for f in (self.box / "in").glob("*.json") if not (self.box / "out" / f.name).exists()),
                              key=lambda f: f.name)
             if not pending:
@@ -150,6 +155,8 @@ def free_port() -> int:
 def session_env(spec: Dict[str, Any]) -> Dict[str, str]:
     """The switches the spec sets, checked: anything else is refused."""
     env = spec.get("env", {})
+    if not isinstance(env, dict):
+        raise ValueError(f"refused session settings {env!r}")
     bad = {k: v for k, v in env.items() if k not in PASSED_ON or not isinstance(v, str) or not VALUE.match(v)}
     if bad:
         raise ValueError(f"refused session settings {bad}")
@@ -173,6 +180,10 @@ def carla_port(k: int) -> int:
 def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
     session = pool / "sessions" / spec["name"]
     session.mkdir(parents=True, exist_ok=True)
+    write_atomic(session / "relay" / "started.json", json.dumps({"lane": k}))
+    if (session / "relay" / "cancel").exists():
+        write_atomic(session / "relay" / "ended.json", json.dumps({"rc": 1, "cancelled": True}))
+        return 1
     benchmark = spec.get("benchmark", "bench2drive")
     port = free_port()
     try:
@@ -182,23 +193,28 @@ def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
         print(f"[lane {k}] {spec['name']}: {e!r}", flush=True)
         write_atomic(session / "relay" / "ended.json", json.dumps({"rc": 2, "error": repr(e)}))
         return 2
-    carla = carla_port(k)
-    # GPU_RANK: the Vulkan device CARLA renders on, the lane's GPU counted among the job's (hpc_pool.sbatch)
-    env.update(CARLA_PORT=str(carla), TM_PORT=str(carla + 20000), GPU_RANK=os.environ.get("LANE_GPU_INDEX", "0"))
-    with open(session / "launcher.log", "w") as log:
-        p = subprocess.Popen(["bash", str(script), spec["route"], str(session)],
-                             env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            Bridge(session, port).run(lambda: p.poll() is None)
-            rc = p.wait(timeout=300)
-        except subprocess.TimeoutExpired:
-            rc = -1
-        finally:
+    try:
+        carla = carla_port(k)
+        # GPU_RANK: the Vulkan device CARLA renders on, the lane's GPU counted among the job's (hpc_pool.sbatch)
+        env.update(CARLA_PORT=str(carla), TM_PORT=str(carla + 20000), GPU_RANK=os.environ.get("LANE_GPU_INDEX", "0"))
+        with open(session / "launcher.log", "w") as log:
+            p = subprocess.Popen(["bash", str(script), spec["route"], str(session)],
+                                 env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                os.killpg(p.pid, signal.SIGKILL)     # whatever the session left running
-            except ProcessLookupError:
-                pass
-            p.wait()
+                Bridge(session, port).run(lambda: p.poll() is None)
+                rc = p.wait(timeout=300)
+            except subprocess.TimeoutExpired:
+                rc = -1
+            finally:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)     # whatever the session left running
+                except ProcessLookupError:
+                    pass
+                p.wait()
+    except Exception as e:
+        print(f"[lane {k}] {spec['name']}: {e!r}", flush=True)
+        write_atomic(session / "relay" / "ended.json", json.dumps({"rc": 1, "error": repr(e)}))
+        return 1
     write_atomic(session / "relay" / "ended.json", json.dumps({"rc": rc}))
     return rc
 
@@ -248,16 +264,43 @@ def start(pool: Path, k: int, name: str) -> int:
     spec = json.loads(sys.stdin.read())
     assert spec["name"] == name and NAME.match(spec["route"]) and spec.get("benchmark", "bench2drive") in SESSION_SCRIPTS, spec
     session, slot = pool / "sessions" / name, pool / "lanes" / str(k) / "next.json"
+    relay = session / "relay"
     deadline = time.monotonic() + WAIT_S
-    while not (session / "relay" / "spec.json").exists():        # handed over already: a repeated call
-        if not slot.parent.is_dir() or slot.exists():             # the job has not started, or the lane is busy
+    while not (relay / "queued").exists():
+        if (relay / "started.json").exists() or (relay / "ended.json").exists():
+            write_atomic(relay / "queued", "")
+            break
+        existing = read_json(slot)
+        if existing is not None and existing.get("name") == name:
+            write_atomic(relay / "queued", "")
+            break
+        if not slot.parent.is_dir() or existing is not None:      # the job has not started, or the lane is busy
             if time.monotonic() > deadline:
                 return NOT_YET
             time.sleep(1.0)
             continue
-        write_atomic(session / "relay" / "spec.json", json.dumps(spec))
+        if not (relay / "spec.json").exists():
+            write_atomic(relay / "spec.json", json.dumps(spec))
         write_atomic(slot, json.dumps(spec))
+        write_atomic(relay / "queued", "")
     return send(session, {"started": True}, [])
+
+
+def cancel(pool: Path, k: int, name: str) -> int:
+    session, slot = pool / "sessions" / name, pool / "lanes" / str(k) / "next.json"
+    relay = session / "relay"
+    write_atomic(relay / "cancel", "")
+    existing = read_json(slot)
+    removed = False
+    if existing is not None and existing.get("name") == name:
+        try:
+            slot.unlink()
+            removed = True
+        except FileNotFoundError:
+            pass
+    if removed and not (relay / "started.json").exists() and not (relay / "ended.json").exists():
+        write_atomic(relay / "ended.json", json.dumps({"rc": 1, "cancelled": True}))
+    return send(session, {"cancelled": True, "removed_from_queue": removed}, [])
 
 
 def ready(pool: Path, name: str) -> int:
@@ -305,18 +348,32 @@ def finish(pool: Path, name: str) -> int:
 
 
 def main(argv: List[str]) -> int:
-    if len(argv) < 3 or argv[0] not in ("lane", "start", "ready", "call", "finish"):
+    if len(argv) < 3 or argv[0] not in ("lane", "start", "ready", "call", "finish", "cancel"):
         print(__doc__, file=sys.stderr)
         return 2
     what, pool = argv[0], Path(argv[1])
+    if what in ("start", "call", "cancel") and len(argv) < 4:
+        print(__doc__, file=sys.stderr)
+        return 2
+    if what in ("lane", "start", "cancel"):
+        try:
+            k = int(argv[2])
+        except ValueError:
+            print(f"bad lane in {argv}", file=sys.stderr)
+            return 2
+        if k < 0:
+            print(f"bad lane in {argv}", file=sys.stderr)
+            return 2
     if what == "lane":
-        return lane(pool, int(argv[2]))
-    name = argv[3] if what == "start" else argv[2]
+        return lane(pool, k)
+    name = argv[3] if what in ("start", "cancel") else argv[2]
     if not NAME.match(name) or (what == "call" and not NAME.match(argv[3])):
         print(f"bad name in {argv}", file=sys.stderr)
         return 2
     if what == "start":
-        return start(pool, int(argv[2]), name)
+        return start(pool, k, name)
+    if what == "cancel":
+        return cancel(pool, k, name)
     if what == "call":
         return call(pool, name, argv[3])
     return {"ready": ready, "finish": finish}[what](pool, name)

@@ -169,8 +169,15 @@ def test_an_answer_cannot_write_outside_the_session(tmp_path):
 
 
 def test_names_that_reach_a_shell_are_checked():
-    p = subprocess.run([sys.executable, str(REPO / "reins" / "hpc_mailbox.py"), "call", "/tmp", "../x", "1"], capture_output=True)
-    assert p.returncode == 2
+    for args in (
+        ["call", "/tmp", "../x", "1"],
+        ["start", "/tmp", "0"],
+        ["call", "/tmp", "x"],
+        ["cancel", "/tmp", "0"],
+        ["lane", "/tmp", "-1"],
+    ):
+        p = subprocess.run([sys.executable, str(REPO / "reins" / "hpc_mailbox.py"), *args], capture_output=True)
+        assert p.returncode == 2, args
 
 
 def test_the_session_gets_the_lane_gpu_its_ports_and_the_switches(cluster, tmp_path):
@@ -190,12 +197,52 @@ def test_the_session_gets_the_lane_gpu_its_ports_and_the_switches(cluster, tmp_p
 @pytest.mark.parametrize("benchmark, env", [
     ("bench2drive", {"LD_PRELOAD": "/x.so"}),                 # not a session switch
     ("bench2drive", {"PID_PRESET": "plus/; s/x/y/"}),         # reaches sed on the cluster
+    ("bench2drive", {"TM_SEED": ""}),                         # empty value breaks session.json
+    ("bench2drive", "not-a-dict"),                            # malformed env
     ("carla", {}),                                            # no such benchmark
 ])
 def test_settings_the_cluster_refuses(tmp_path, benchmark, env):
     rc = hpc_mailbox.run_one(tmp_path, {"name": "x", "route": "2091", "benchmark": benchmark, "env": env})
     assert rc == 2
     assert json.loads((tmp_path / "sessions" / "x" / "relay" / "ended.json").read_text())["rc"] == 2
+
+
+def test_agent_switches_are_passed_on():
+    for key in ("EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE"):
+        assert key in hpc_mailbox.PASSED_ON
+
+
+def test_run_one_records_error_instead_of_killing_lane(tmp_path, monkeypatch):
+    def boom(_k):
+        raise RuntimeError("no free port")
+    monkeypatch.setattr(hpc_mailbox, "carla_port", boom)
+    rc = hpc_mailbox.run_one(tmp_path, {"name": "x", "route": "2091", "benchmark": "bench2drive", "env": {}})
+    assert rc == 1
+    ended = json.loads((tmp_path / "sessions" / "x" / "relay" / "ended.json").read_text())
+    assert ended["rc"] == 1 and "no free port" in ended["error"]
+
+
+def test_start_recovers_after_crash_before_next_json(tmp_path, monkeypatch):
+    (tmp_path / "lanes" / "0").mkdir(parents=True)
+    spec = {"name": "s1", "route": "2091", "benchmark": "bench2drive", "env": {}}
+    hpc_mailbox.write_atomic(tmp_path / "sessions" / "s1" / "relay" / "spec.json", json.dumps(spec))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(spec)))
+    out = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", type("S", (), {"buffer": out})())
+    assert hpc_mailbox.start(tmp_path, 0, "s1") == 0
+    assert json.loads((tmp_path / "lanes" / "0" / "next.json").read_text())["name"] == "s1"
+    assert (tmp_path / "sessions" / "s1" / "relay" / "queued").exists()
+
+
+def test_cancel_removes_queued_session(tmp_path, monkeypatch):
+    slot = tmp_path / "lanes" / "0" / "next.json"
+    hpc_mailbox.write_atomic(slot, json.dumps({"name": "s1", "route": "2091"}))
+    out = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", type("S", (), {"buffer": out})())
+    assert hpc_mailbox.cancel(tmp_path, 0, "s1") == 0
+    assert not slot.exists()
+    assert (tmp_path / "sessions" / "s1" / "relay" / "cancel").exists()
+    assert json.loads((tmp_path / "sessions" / "s1" / "relay" / "ended.json").read_text())["cancelled"] is True
 
 
 def test_lanes_get_their_own_carla_ports():
@@ -213,7 +260,7 @@ def test_reins_run_starts_the_relay_in_place_of_the_session(tmp_path, monkeypatc
     started = []
 
     def popen(cmd, **kw):
-        started.append((cmd, kw["env"]))
+        started.append((cmd, kw["env"], kw.get("cwd")))
         raise RuntimeError("stop here")
 
     monkeypatch.setattr(run.subprocess, "Popen", popen)
@@ -225,8 +272,12 @@ def test_reins_run_starts_the_relay_in_place_of_the_session(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="stop here"):
         run.main(["2091", "--agent", "none", "--config", "cam", "--hpc-pool", "/pool", "--hpc-lane", "3",
                   "--session", str(tmp_path / "s1")])
-    cmd, env = started[0]
+    cmd, env, cwd = started[0]
     assert cmd[-3:] == ["reins.hpc_relay", "2091", str(tmp_path / "s1")]
+    assert cwd == run.REPO
     assert (env["HPC_POOL"], env["HPC_LANE"], env["ACCESS"], env["PID_PRESET"]) == ("/pool", "3", "sensors", "plus")
     assert hpc_mailbox.NAME.match(env["HPC_NAME"]) and env["HPC_NAME"].startswith("s1_")
     assert (tmp_path / "s1" / "relay.log").exists() and not (tmp_path / "s1" / "launcher.log").exists()
+    with pytest.raises(RuntimeError, match="stop here"):
+        run.main(["relative/route.xml", "--agent", "none", "--config", "cam", "--session", str(tmp_path / "s2")])
+    assert started[1][2] is None                                            # local runs keep caller's cwd
