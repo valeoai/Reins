@@ -70,11 +70,22 @@ def letters(i: int) -> str:
     return letters(i // 26 - 1) + letters(i % 26) if i >= 26 else "abcdefghijklmnopqrstuvwxyz"[i]
 
 
-def speed_text(o: Dict) -> str:
+def speed_text(o: Dict, compact: bool = False) -> str:
     """A road user's speed and what it rests on."""
     k = o.get("track")
     if o.get("speed_mps") is None:
         return ""
+    if compact:
+        if not k or "speed_mps" in (o.get("mine") or ()):
+            return f"{o['speed_mps']:.1f}m/s"
+        if k["still_s"]:
+            ge = ">=" if k["still_s"] >= k["age_s"] - 0.3 else ""
+            return f"still({ge}{k['still_s']:.0f}s)"
+        if k["known"]:
+            return f"{o['speed_mps']:.1f}m/s({k['age_s']:.1f}s)"
+        if k.get("flow"):
+            return f"~{o['speed_mps']:.0f}m/s(flow)"
+        return f"{o['speed_mps']:.1f}m/s(1img)"
     if not k or "speed_mps" in (o.get("mine") or ()):
         return f"{o['speed_mps']:.1f} m/s"
     if k["still_s"]:
@@ -424,6 +435,17 @@ def _spot(d: Dict) -> Dict:
 
 
 def light_line(m: Dict, d: Dict) -> str:
+    if m.get("compact"):
+        if d.get("by"):
+            return f"  light: {d['state']} f={d['fwd']:.1f} l={d['left']:+.1f} (you{': ' + d['head'] if d.get('head') else ''})"
+        if d.get("source") == "lights" or d.get("cam"):
+            sure = "" if d["state"] == "unknown" else f"({d.get('state_conf', 0.0):.2f}{',tiny' if d.get('lamp_px', 99) < 12 else ''})"
+            night = ",night" if d.get("night") else ""
+            up = f" u={d['up']:.0f}" if d.get("up") is not None else ""
+            bearing = f" b={d['bearing_deg']:+.0f}°" if d.get("bearing_deg") is not None else ""
+            return f"  light: {d['state']}{sure} ~f={d['fwd']:.0f} l={d['left']:+.0f}{up}{bearing} [{d.get('cam', 'lights')}{night}]"
+        w = _where(m, _spot(d))
+        return f"  light: {d['state']} f={d['fwd']:.1f} l={d['left']:+.1f}" + (f" {w}" if w else "") + " (TFv6 stop line)"
     if d.get("by"):
         return (f"  light: {d['state']} at fwd {d['fwd']:.1f}, left {d['left']:+.1f}"
                 f" (set by you{': ' + d['head'] if d.get('head') else ''})")
@@ -444,8 +466,68 @@ def _ordered(m: Dict) -> List[Dict]:
     return sorted(m["objects"], key=lambda o: (o["cls"] in NOT_BODIES, gap(o, m.get("ego"))))
 
 
+def _compact_select(m: Dict, objs: List[Dict], limit: int) -> Tuple[List[Dict], List[Dict]]:
+    """Keep up to `limit` objects prioritizing own_light, your lane (k=0), adjacent lanes (|k|<=1), then nearest."""
+    if len(objs) <= limit:
+        return objs, []
+    def prio(o: Dict) -> Tuple[int, float]:
+        if own_light(m, o):
+            return (0, gap(o, m.get("ego")))
+        ls = lanes_of(m, o)
+        if ls:
+            ks = [k for k, _ in ls]
+            if 0 in ks:
+                return (1, gap(o, m.get("ego")))
+            if any(abs(k) == 1 for k in ks):
+                return (2, gap(o, m.get("ego")))
+        return (3, gap(o, m.get("ego")))
+    picked_ids = {id(o) for o in sorted(objs, key=prio)[:limit]}
+    # Also ensure own_light is never cut off
+    for o in objs:
+        if own_light(m, o):
+            picked_ids.add(id(o))
+    kept = [o for o in objs if id(o) in picked_ids]
+    rest = [o for o in objs if id(o) not in picked_ids]
+    return kept, rest
+
+
 def object_lines(m: Dict, limit: int = 14) -> List[str]:
     objs = _ordered(m)
+    compact = bool(m.get("compact"))
+    if compact:
+        eff_limit = min(limit, 10)
+        shown, rest = _compact_select(m, objs, eff_limit)
+        rows = [f"OBJECTS ({len(objs)}, gap-sorted):"]
+        for o in shown:
+            f0, f1, l0, l1 = spans(o)
+            if own_light(m, o):
+                rows.append(
+                    f"  {o['id']:<3} YOUR LIGHT (TFv6 stop line, NOT head): {_box_state(m, o)} "
+                    f"f={f0:.1f}..{f1:.1f} l={l0:+.1f}..{l1:+.1f} [{o['by']}] — drop only if own head is green"
+                )
+                rows += [f"      - {n}" for n in o.get("notes") or []]
+                continue
+            bits = [f"{o['id']:<3} {WORDS.get(o['cls'], o['cls'])} f={f0:.1f}..{f1:.1f} l={l0:+.1f}..{l1:+.1f}"]
+            w = _where(m, o)
+            if w:
+                bits.append(w)
+            fc = _facing(o)
+            if fc:
+                bits.append(fc)
+            if o.get("speed_mps") is not None and o["cls"] not in ("obstacle",) + NOT_BODIES:
+                bits.append(speed_text(o, compact=True) + (" braking" if o.get("braking") and not (o.get("track") or {}).get("still_s") else ""))
+            if o["cls"] not in NOT_BODIES:
+                bits.append(f"gap {gap(o, m.get('ego')):.1f}m")
+            if o.get("by"):
+                bits.append(f"[{o['by']}]")
+            rows.append("  " + "; ".join(bits))
+            rows += [f"      - {n}" for n in o.get("notes") or []]
+        if rest:
+            rows.append(f"  ... +{len(rest)} far: " + ", ".join(f"{o['id']}({o['fwd']:.0f},{o['left']:+.0f})" for o in rest[:12]))
+        if not objs:
+            rows.append("  none seen")
+        rows += [light_line(m, d) for d in m.get("lights") or []]
+        return rows
     rows = [f"OBJECTS ({len(objs)}; smallest gap to your bodywork first; spans are of the body, + = left):"]
     mine = [o for o in objs[limit:] if own_light(m, o)]           # your light is never cut off
     for o in objs[:limit] + mine:
@@ -512,7 +594,9 @@ def zone_lines(m: Dict) -> List[str]:
             rows += [s, f"{ASIDE}the map also shows a light at {z['id']}: if you see one for your lane, the light decides, so no stop on green."]
             continue
         rows.append(s)
-    return ["STOP ZONES (the piece of road in the lane where a stop for a stop sign is judged; NOT the sign's pole, which stands elsewhere. Fixed: you cannot move them):"] + rows if rows else []
+    header = ("STOP ZONES (fixed, road stop area):" if m.get("compact")
+              else "STOP ZONES (the piece of road in the lane where a stop for a stop sign is judged; NOT the sign's pole, which stands elsewhere. Fixed: you cannot move them):")
+    return [header] + rows if rows else []
 
 
 def road_lines(m: Dict) -> List[str]:
@@ -571,7 +655,8 @@ def lane_lines(m: Dict) -> List[str]:
     ln = m.get("lane") or {}
     if not ln.get("path") or not ln.get("width"):
         return ["LANES: not available here (no lane under you). Use the object spans and CUTS."] + cut_lines(m)
-    rows = ["LANES (leftmost first; each read along the road, from behind you to ahead, fwd in metres; you cover -2.4..2.4):"]
+    rows = ["LANES (left->right, fwd m; ego -2.4..2.4):" if m.get("compact")
+            else "LANES (leftmost first; each read along the road, from behind you to ahead, fwd in metres; you cover -2.4..2.4):"]
     left, right = ln.get("left_lanes") or [], ln.get("right_lanes") or []
     for k in range(len(left), -len(right) - 1, -1):
         side = left[k - 1] if k > 0 else right[-k - 1] if k < 0 else None
@@ -664,9 +749,13 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
     """The whole map as lines of text. fmt: lanes | cuts | ascii, or several joined with '+'."""
     fmt = fmt or m.get("format") or "lanes"
     e = m.get("ego") or EGO
-    head = (f"MAP step={m['step']} {'REFINED' if m.get('checked') else 'DRAFT'}  speed {m.get('speed_mps', 0.0):.1f} m/s  "
-            f"(ego frame, metres: fwd ahead, left + to your left; your body is fwd {-e['rear_m']:.2f}..{e['front_m']:.2f}, "
-            f"left {-e['half_width_m']:.2f}..{e['half_width_m']:.2f})")
+    compact = bool(m.get("compact"))
+    if compact:
+        head = f"MAP step={m['step']} {'REFINED' if m.get('checked') else 'DRAFT'}  v={m.get('speed_mps', 0.0):.1f}m/s"
+    else:
+        head = (f"MAP step={m['step']} {'REFINED' if m.get('checked') else 'DRAFT'}  speed {m.get('speed_mps', 0.0):.1f} m/s  "
+                f"(ego frame, metres: fwd ahead, left + to your left; your body is fwd {-e['rear_m']:.2f}..{e['front_m']:.2f}, "
+                f"left {-e['half_width_m']:.2f}..{e['half_width_m']:.2f})")
     rows = [head]
     if m.get("errors"):
         rows += [f"!! {x}" for x in m["errors"]]
@@ -674,7 +763,7 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
     rows += road_lines(m)
     if m.get("route"):
         nc = m.get("next_command")
-        rlabel = "ROUTE (40-80 m ahead announced, exact): " if m.get("alpasim") else "ROUTE (GPS, +-0.5 m): "
+        rlabel = "ROUTE: " if compact else ("ROUTE (40-80 m ahead announced, exact): " if m.get("alpasim") else "ROUTE (GPS, +-0.5 m): ")
         rows.append(rlabel + " ".join(f"({p[0]:g},{p[1]:+g})" for p in m["route"])
                     + (f"; next: {nc['command']} in {nc['distance_m']:.0f} m" if nc else ""))
     zones = zone_lines(m)
@@ -683,12 +772,13 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
         rows += [f"      - about {z['id']}: {n}" for z in m["stop_zones"] for n in z.get("notes") or []]
     rows += object_lines(m)
     if m.get("remembered"):
-        rows.append("NOT IN THIS IMAGE, seen just before (`crossing` takes them to have driven on; if the cameras show one is gone, drop(id, why)):")
+        rows.append("NOT IN THIS IMAGE (crossing assumes moving; drop if gone):" if compact
+                    else "NOT IN THIS IMAGE, seen just before (`crossing` takes them to have driven on; if the cameras show one is gone, drop(id, why)):")
         rows += [f"  {r['id']:<3} now about fwd {r['fwd']:.0f}, left {r['left']:+.0f}, {r['speed_mps']:.0f} m/s; last seen {r['seen_s_ago']:.1f} s ago" for r in m["remembered"]]
     for part in fmt.split("+"):
         rows += {"lanes": lane_lines, "cuts": cut_lines, "ascii": ascii_lines}[part](m)
     if m.get("doubts") and not m.get("checked"):
-        rows.append("DOUBTS (check these on the cameras first):")
+        rows.append("DOUBTS:" if compact else "DOUBTS (check these on the cameras first):")
         rows += [f"  - {d}" for d in m["doubts"]]
     if m.get("single_source") and not m.get("checked"):
         rows.append(f"NOT CROSS-CHECKED: only {m['single_source']} made this map. Any object may be missing, misplaced or not there.")
@@ -940,9 +1030,11 @@ class TextMap:
     def text(self, fmt: Optional[str] = None) -> str:
         return "\n".join(render(self.data, fmt))
 
-    def save(self, checked: str, fmt: Optional[str] = None) -> str:
+    def save(self, checked: str, fmt: Optional[str] = None, delta: Optional[bool] = None) -> str:
         """Write the refined map (map_<step>.txt and .json in your code dir) and return it as text.
-        checked: which camera views you compared it with, and what you concluded."""
+        checked: which camera views you compared it with, and what you concluded.
+        delta: when True (or when map.json carries save_delta=True), return a concise confirmation
+        plus any !! alerts and EDITS instead of echoing the full map (full map is still written to disk)."""
         if not str(checked or "").strip():
             raise ValueError("save(checked=...): say which camera views you compared the map with, and what you found")
         if fmt and not all(p in FORMATS for p in str(fmt).split("+")):
@@ -956,6 +1048,19 @@ class TextMap:
             f.write(text + "\n")
         with open(path[:-4] + ".json", "w") as f:
             json.dump(self.data, f, indent=1)
+        use_delta = bool(self.data.get("save_delta")) if delta is None else bool(delta)
+        if use_delta and not fmt:
+            out = [f"MAP step={self.data['step']} REFINED"]
+            if self.data.get("errors"):
+                out += [f"!! {x}" for x in self.data["errors"]]
+            out += [x for x in (off_route_line(self.data), light_doubt(self.data)) if x]
+            edits = self.data.get("edits") or []
+            if any(e.startswith("lanes:") for e in edits):
+                out += road_lines(self.data) + lane_lines(self.data)
+            out.append(f"CHECKED: {self.data['checked']}")
+            out.append("EDITS: " + ("; ".join(edits) if edits else "none, the draft stands"))
+            out.append(f"refined map saved: map={path}")
+            return "\n".join(out)
         return f"{text}\nrefined map saved: map={path}"
 
 

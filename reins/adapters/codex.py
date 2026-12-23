@@ -8,6 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 
+from reins import tokopt
 from reins.adapters.base import Agent, Event, copy_secret
 from reins.mcp_server import REPO, TOOLS
 
@@ -53,10 +54,20 @@ class Codex(Agent):
         # JSON strings and string arrays are also valid TOML for these values. Tool restriction is
         # enforced by the server itself (preflight mode exposes only probe status and read).
         (home / ".codex").mkdir(exist_ok=True)
+        tok = tokopt.parse()
+        extra_top = ""
+        if tok.autocompact_limit > 0:
+            extra_top += f"model_auto_compact_token_limit = {tok.autocompact_limit}\n"
+        extra_features = ""
+        if tok.codex_yield:
+            extra_features += f"\n[features.code_mode]\ndefault_exec_yield_time_ms = {tokopt.DEFAULT_CODEX_YIELD_MS}\n"
+        extra_env = ""
+        if tok.spec:
+            extra_env += f"REINS_TOKOPT = {json.dumps(tok.spec)}\n"
         (home / ".codex/config.toml").write_text(f"""web_search = "disabled"
 cli_auth_credentials_store = "file"
 suppress_unstable_features_warning = true
-
+{extra_top}
 [agents]
 enabled = false
 
@@ -70,7 +81,7 @@ view_image = false
 image_generation = false
 sleep_tool = false
 goals = false
-
+{extra_features}
 [mcp_servers.carla]
 command = {json.dumps(sys.executable)}
 args = {json.dumps(mcp_argv)}
@@ -81,7 +92,7 @@ tool_timeout_sec = 300
 [mcp_servers.carla.env]
 PYTHONPATH = {json.dumps(str(REPO))}
 PYTHONDONTWRITEBYTECODE = "1"
-""")
+{extra_env}""")
 
     def command(self, home, prompt, model, effort):
         cmd = [shutil.which(self.cli) or self.cli, "-a", "never", "exec", "--sandbox", "read-only",

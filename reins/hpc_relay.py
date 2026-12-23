@@ -158,17 +158,20 @@ class RelayMapLayer:
     """Runs map-first draft building and refined-map gating on the relay side (where perception and the
     driver's code dir live), while the HPC cluster only runs the simulator."""
 
-    def __init__(self, builder: Any, session: Path, map_dir: Path, gate: bool = True) -> None:
+    def __init__(self, builder: Any, session: Path, map_dir: Path, gate: bool = True, tok: Any = None) -> None:
+        from reins import tokopt
         self.builder = builder
         self.session = session
         self.map_dir = map_dir.resolve()
         self.map_dir.mkdir(parents=True, exist_ok=True)
         self.gate = gate
+        self.tok = tokopt.parse() if tok is None else tok
         self.current_step: Optional[int] = None
         self.last_status: Optional[Dict[str, Any]] = None
         self.map_rows: Tuple[int, List[str]] = (-1, [])
         self._accepted: Optional[Tuple[int, Dict[str, str]]] = None
         self._last_t: Optional[float] = None
+        self._legend_sent = False
 
     @classmethod
     def from_env(cls, session: Path, environ: Optional[Dict[str, str]] = None) -> Optional["RelayMapLayer"]:
@@ -203,9 +206,10 @@ class RelayMapLayer:
         tm["sam3_cams"] = [c for c in default_cams if c in cam_ids] or ["CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK"]
         builder = MapBuilder(tm, ego, session / "maps")
         map_dir = Path(e.get("PROBE_MAP_DIR") or session / "frames" / "refined")
-        return cls(builder, session, map_dir, gate=tm["gate"])
+        from reins import tokopt
+        return cls(builder, session, map_dir, gate=tm["gate"], tok=tokopt.parse(e))
 
-    def _check_map(self, name: str, given: Any) -> Optional[str]:
+    def _check_map(self, name: str, given: Any, checked: Any = None) -> Optional[str]:
         self._accepted = None
         step = self.current_step
         how = ("percept, compare its `map` with the camera images, correct it with code (lib/textmap.py), save() it, "
@@ -214,6 +218,21 @@ class RelayMapLayer:
             return f"{name} needs map=<path of your refined map of step {step}>. First: {how}"
         if step is None or self.map_rows[0] != step:
             return f"{name}: you have not looked at step {step} yet, so there is no map of it to refine. First: {how}"
+        if self.tok.draft_fastpath and str(given).strip().lower() == "draft":
+            chk = " ".join(str(checked or "").split())
+            if not chk:
+                return (f'{name}: map="draft" requires checked="...": say which camera views you compared the draft '
+                        "with and what you found")
+            draft_path = self.session / "frames" / f"frame_{step:05d}" / "map.json"
+            if not draft_path.is_file():
+                return f"{name}: draft map.json missing for step {step}"
+            from reins.map_lib import textmap
+            data = json.loads(draft_path.read_text(errors="replace"))
+            tm = textmap.TextMap(data)
+            tm.data["checked"] = chk
+            rendered = tm.text() + "\n"
+            self._accepted = (step, {".txt": rendered, ".json": json.dumps(tm.data, indent=1)})
+            return None
         path = Path(str(given))
         path = (path if path.is_absolute() else self.map_dir / path).resolve()
         if self.map_dir not in path.parents:
@@ -245,7 +264,7 @@ class RelayMapLayer:
         self._accepted = None
         name = str(request.get("cmd") or "")
         if name in _MOVING_COMMANDS and not (name == "hold" and not request.get("ticks")):
-            refused = self._check_map(name, request.get("map"))
+            refused = self._check_map(name, request.get("map"), request.get("checked"))
             if refused is not None and self.gate:
                 out: Dict[str, Any] = {"ok": False, "error": refused}
                 if self.last_status is not None:
@@ -292,6 +311,11 @@ class RelayMapLayer:
                 self.map_rows = (step, rows)
                 map_s = round(time.monotonic() - t0, 3)
             reply["map"] = self.map_rows[1]
+            if self.tok.lean_probe and "legend" in obs:
+                if self._legend_sent:
+                    obs.pop("legend", None)
+                else:
+                    self._legend_sent = True
             if (frame_dir / "lights_sheet.png").is_file() and isinstance(reply.get("files"), list):
                 if "lights_sheet.png" not in reply["files"]:
                     reply["files"].append("lights_sheet.png")
