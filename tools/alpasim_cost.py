@@ -29,7 +29,7 @@ def _rows(path: Path) -> List[Dict[str, Any]]:
 
 def collect(s: Path) -> Dict[str, Any]:
     res = json.loads((s / "result.json").read_text()) if (s / "result.json").is_file() else {}
-    m, t = res.get("metrics", {}), res.get("timing", {})
+    m, t = res.get("metrics") or {}, res.get("timing") or {}
     out: Dict[str, Any] = {"session": s.name, "status": res.get("status"), "score": m.get("alpasim_score"),
                            "failure": m.get("alpasim_failure"), "timing": t}
     transcript = _rows(s / "driver_transcript.jsonl")
@@ -68,6 +68,13 @@ def main() -> int:
                   f"tokens: {tok['cache_read'] or 0:,} cache read, {tok['cache_write'] or 0:,} cache write, {tok['output'] or 0:,} output")
             print(f"  driver {r['driver_s']} s, of which the simulator advancing {r['sim_advance_s']} s")
         print(f"  simulator: {json.dumps(r['timing'])}")
+    if len(rows) > 1:
+        scores = [r["score"] for r in rows if isinstance(r.get("score"), (int, float))]
+        done = sum(1 for r in rows if r.get("status") == "completed")
+        mean = f"{sum(scores) / len(scores):.3f}" if scores else "n/a"
+        costs = [r["cost_usd"] for r in rows if isinstance(r.get("cost_usd"), (int, float))]
+        cost_str = f", mean ${sum(costs) / len(costs):.2f}" if costs else ""
+        print(f"summary: {done}/{len(rows)} completed, mean score {mean} ({len(scores)} scored){cost_str}")
     return 0
 
 

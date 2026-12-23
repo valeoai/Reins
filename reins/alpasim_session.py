@@ -1,6 +1,6 @@
 """One probe session on an AlpaSim PAI scene (NuRec reconstruction, NRE renderer) instead of CARLA.
 
-    source <Drive_gym>/alpasim_env.sh
+    source <Alpasim_garage>/env.sh
     PYTHONPATH=<this repo>:$PYTHONPATH python -m reins.alpasim_session SCENE_ID SESSION_DIR
 
 Launched by scripts/run_session_alpasim.sh (reins run --benchmark alpasim). The daemon is the real
@@ -13,9 +13,9 @@ This file only replaces the two ends that touch the simulator:
   control   the daemon's active plan (or hold / raw control) as the trajectory AlpaSim's own linear
             MPC tracks (its default, the nonlinear one, swerved). The daemon's PID, and so PID_PRESET, has no effect here.
 
-AlpaSim comes through Drive_gym's ``AlpasimDriveEnv``. The renderer is the full one: NRE with its
-harmonizer, and the ego's hood drawn on the front camera (checked at start: without its overlay NRE
-silently leaves the hood out). Only speed-ups that leave the photos alone are used: no drive call during
+AlpaSim comes through Alpasim_garage's ``AlpasimDriveEnv``. The renderer is the full one: NRE with its
+harmonizer, and the ego's hood drawn on the front camera (Alpasim_garage checks and stages the overlay,
+refusing to start without it). Only speed-ups that leave the photos alone are used: no drive call during
 the 1.7 s the recording is replayed, JPEGs decoded only on the steps the driver looks at.
 
 With every percept, frames/frame_<step>/scene_input.json holds what FlexFuser (flexfuser_server.py,
@@ -32,12 +32,13 @@ middle of the car. ``d`` below is how far the body's middle is ahead of the rig'
 from __future__ import annotations
 
 import base64
-import dataclasses
 import io
 import json
 import math
 import os
+import signal
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -59,15 +60,16 @@ def speed_profile(v0: float, v_target: float, a0: float = 0.0, accel: float = AC
     """Distance driven after 1..n steps, from v0 towards v_target, the acceleration building up from the
     car's own (a0) at JERK_MPS3. Full braking at once is a trajectory no car can follow: it runs past the
     poses and the controller turns the car to get back to them (2026-12-10: 6 deg at 14 m/s)."""
+    v_target = max(float(v_target), 0.0)
     v, a, s, out = max(v0, 0.0), float(np.clip(a0, -brake, accel)), 0.0, []
     for _ in range(n):
         gap = v_target - v
         # ease off in time: the speed still to change while the acceleration comes back to zero
         ease = math.sqrt(2.0 * JERK_MPS3 * abs(gap))
-        want = min(accel, ease) if gap > 0 else -min(brake, ease)
+        want = min(accel, ease) if gap > 0 else (-min(brake, ease) if gap < 0 else 0.0)
         a = float(np.clip(want, a - JERK_MPS3 * dt, a + JERK_MPS3 * dt))
         new = max(v + a * dt, 0.0)
-        if (new - v_target) * (v - v_target) <= 0:
+        if gap != 0.0 and (new - v_target) * (v - v_target) <= 0:
             new, a = v_target, 0.0
         s += 0.5 * (v + new) * dt
         v = new
@@ -79,6 +81,8 @@ def plan_speed(plan_ego: np.ndarray, target_speed, interval_s: float) -> float:
     """The speed a plan asks for: target_speed, else its spacing (points interval_s apart)."""
     if target_speed is not None:
         return max(float(target_speed), 0.0)
+    if len(plan_ego) < 2:
+        return 0.0
     return float(np.linalg.norm(np.diff(plan_ego, axis=0), axis=1).mean() / interval_s)
 
 
@@ -183,14 +187,14 @@ def route_ahead(route: np.ndarray, ego_xy: np.ndarray, spacing_m: float = 8.0) -
 # ------------------------------------------------------------------ cameras
 class RigViews:
     """The daemon's pinhole cameras resampled from the PAI rig's f-theta images: rotation only, each
-    pixel from the source camera that sees its ray closest to its axis (Drive_gym's pai_views)."""
+    pixel from the source camera that sees its ray closest to its axis (Alpasim_garage's ftheta)."""
 
     def __init__(self, available: Dict[str, Any], source_ids: Tuple[str, ...], cameras: List[Dict[str, Any]], d: float):
-        from drive_gym.env.alpasim.pai_views import _FthetaSource
+        from alpasim_garage.ftheta import FthetaCamera
 
         self.ids = source_ids            # the sources of a camera that names none itself ("sources")
         used = {c for cam in cameras for c in cam.get("sources", source_ids)}
-        self.src = {c: _FthetaSource(available[c]) for c in used}
+        self.src = {c: FthetaCamera(available[c]) for c in used}
         self.pos = {c: available[c].rig_to_camera.vec for c in used}
         self.cams = cameras
         self.maps: Dict[str, list] = {}
@@ -276,6 +280,7 @@ class Recorder:
     KEEP_US = 2_500_000
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self.start = b""
         self.images: Dict[int, bytes] = {}
         self.ego: Dict[int, bytes] = {}
@@ -293,7 +298,9 @@ class Recorder:
         wrap("submit_egomotion_observation", self._egomotion)
 
     def _start(self, request) -> None:
-        self.start, self.images, self.ego = request.SerializeToString(), {}, {}
+        data = request.SerializeToString()
+        with self._lock:
+            self.start, self.images, self.ego = data, {}, {}
 
     def _image(self, request) -> None:
         if request.camera_image.logical_id == FRONT:
@@ -304,15 +311,26 @@ class Recorder:
             self._add(self.ego, int(request.trajectory.poses[-1].timestamp_us), request)
 
     def _add(self, store: Dict[int, bytes], t_us: int, request) -> None:
-        store[t_us] = request.SerializeToString()
-        for t in [t for t in store if t < t_us - self.KEEP_US]:
-            del store[t]
+        data = request.SerializeToString()
+        with self._lock:
+            store[t_us] = data
+            for t in [t for t in store if t < t_us - self.KEEP_US]:
+                del store[t]
 
     def scene_input(self, image_time_us: int, now_us: int, d: float) -> Dict[str, Any]:
-        past = min(self.images, key=lambda t: abs(t - (image_time_us - 1_000_000)))
+        with self._lock:
+            if not self.images:
+                raise RuntimeError("no front camera frame recorded yet for scene_input")
+            keys = sorted(self.images)
+            candidates = [t for t in keys if t <= image_time_us]
+            cur = candidates[-1] if candidates else keys[0]
+            past = min(keys, key=lambda t: abs(t - (cur - 1_000_000)))
+            selected = [self.images[t] for t in sorted({past, cur})]
+            ego_msgs = [self.ego[t] for t in sorted(self.ego) if t <= now_us]
+            start_msg = self.start
         b64 = lambda m: base64.b64encode(m).decode()  # noqa: E731
-        return {"session": b64(self.start), "images": [b64(self.images[t]) for t in sorted({past, image_time_us})],
-                "egomotion": [b64(self.ego[t]) for t in sorted(self.ego) if t <= now_us],
+        return {"session": b64(start_msg), "images": [b64(m) for m in selected],
+                "egomotion": [b64(m) for m in ego_msgs],
                 "time_us": now_us, "rig_to_centre_m": d}
 
 
@@ -428,33 +446,37 @@ def make_agent_class():
 def main(argv: List[str]) -> int:
     scene_id, out = argv[0], Path(argv[1]).resolve()
     import yaml
-    from drive_gym.env.alpasim.driver_server import EgoDriver
-    from drive_gym.env.alpasim.env import AlpasimDriveEnv, EnvConfig
-    from drive_gym.env.alpasim.pai_views import PAI_SOURCE_IDS
+    from alpasim_garage.driver_server import EgoDriver
+    from alpasim_garage.env import AlpasimDriveEnv, EnvConfig
+    from alpasim_garage.ftheta import PAI_SOURCE_IDS
 
     install_stubs()
     Agent = make_agent_class()
     t_start = time.time()
     flexfuser = os.environ.get("FLEXFUSER", "0") == "1"
-    hood = check_hood()
     recorder = Recorder()
     recorder.install(EgoDriver)
     env = AlpasimDriveEnv(EnvConfig(
-        track="pai", scenes=(scene_id,), rig="pai_views", skip_force_gt_drive=True,
+        track="pai", scenes=(scene_id,), rig="pai", render=False, ego_hood=True, skip_force_gt_drive=True,
         renderer_cache_size=2, plan_poses=HORIZON, plan_timestep=STEP_S, log_dir=str(out / "alpasim"),
         # the simulation waits inside a drive call while the driver thinks
         drive_timeout_s=86400.0, gpu=int(os.environ.get("GPU_RANK", "0")),
         wizard_overrides=("controller=default",)))           # AlpaSim's linear MPC; its preset's is the nonlinear one
-    env.cfg = dataclasses.replace(env.cfg, render=False)     # NRE renders; the env itself decodes nothing
-    env.driver.cameras = (*env.driver.cameras, TELE)         # the env keeps the five pai_views needs; lights need it too
+    def _on_signal(signum, _frame):
+        raise SystemExit(128 + signum)
+    prev_term = signal.signal(signal.SIGTERM, _on_signal)
+    prev_int = signal.signal(signal.SIGINT, _on_signal)
     timing: Dict[str, Any] = {"services_up_s": round(time.time() - t_start, 1), "step_s": []}
     agent = None
-    result: Dict[str, Any] = {"benchmark": "alpasim", "scene": scene_id, "harmonizer": True, "ego_hood": hood, "controller": "linear"}
+    result: Dict[str, Any] = {"benchmark": "alpasim", "scene": scene_id, "harmonizer": True, "ego_hood": True, "controller": "linear"}
     try:
         t0 = time.time()
         _, info = env.reset(options={"scenario": scene_id})
         timing["reset_s"] = round(time.time() - t0, 1)
-        session = env.driver.session(env._ep.uuid)
+        ep = env._ep
+        if getattr(ep, "stack", None) is not None and getattr(ep.stack, "hood_file", None):
+            result["ego_hood"] = ep.stack.hood_file
+        session = env.driver.session(ep.uuid)
         box, centre = session.bounding_box, session.rig_to_bounding_box.vec
         d = float(centre.x)
 
@@ -467,7 +489,7 @@ def main(argv: List[str]) -> int:
         cfg["cameras"] += [{"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, **c} for c in LIGHT_CAMERAS]
         views = RigViews(session.available_cameras, PAI_SOURCE_IDS, cfg["cameras"], d)
         from PIL import Image
-        views.build({c: Image.open(io.BytesIO(j)).size[::-1] for c, j in env._ep.snapshot.jpegs.items()})
+        views.build({c: Image.open(io.BytesIO(j)).size[::-1] for c, j in ep.snapshot.jpegs.items()})
         (out / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
         result.update(ego_body=cfg["ego"], rig_to_centre_m=round(d, 3), view_coverage=views.coverage)
 
@@ -495,11 +517,17 @@ def main(argv: List[str]) -> int:
             _, _, _, done, info = env.step(agent.alpasim_plan(d).astype(np.float64))
             timing["step_s"].append(round(time.time() - t0, 3))
             step += 1
-        result.update(status="completed", steps=step, metrics=info["episode_metrics"])
-    except RuntimeError as e:
-        result.update(status=f"failed: {e}", metrics={"alpasim_score": 0.0})
+        metrics = info["episode_metrics"]
+        if metrics.get("alpasim_status") == "crashed":
+            result.update(status=f"failed: {metrics.get('alpasim_failure') or 'crashed'}", steps=step, metrics=metrics)
+        else:
+            result.update(status="completed", steps=step, metrics=metrics)
+    except BaseException as e:
+        result.update(status=f"failed: {e!r}", metrics={"alpasim_score": 0.0})
         print(f"[alpasim] {e!r}", flush=True)
     finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
         steps = timing.pop("step_s")
         if len(steps) > 1:     # the last one includes the scene's evaluation
             timing.update(step_mean_s=round(float(np.mean(steps[:-1])), 3), step_p95_s=round(float(np.percentile(steps[:-1], 95)), 3),

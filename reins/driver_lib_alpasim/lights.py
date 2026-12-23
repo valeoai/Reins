@@ -122,6 +122,9 @@ def scan(frame_dir: str, min_score: float = 0.5) -> List[Dict]:
         if not segs:
             continue
         img, depth = cv2.imread(path), pc.depth(path, f_px=cam.fx)
+        if img is None:
+            raise RuntimeError(f"could not read {path}")
+        ih, iw = img.shape[:2]
         for s in segs:
             m = labels == s["id"]
             v, u = np.nonzero(m)
@@ -130,7 +133,11 @@ def scan(frame_dir: str, min_score: float = 0.5) -> List[Dict]:
             if good.sum() < 4:
                 continue
             fwd, left, up = (float(x) for x in np.median(cam.point_at_depth(u[good], v[good], z[good]), axis=0))
-            x0, y0, x1, y1 = s["bbox"]
+            x0, y0, x1, y1 = (int(b) for b in s["bbox"])
+            x0, x1 = max(0, min(x0, iw - 1)), max(0, min(x1, iw - 1))
+            y0, y1 = max(0, min(y0, ih - 1)), max(0, min(y1, ih - 1))
+            if x1 < x0 or y1 < y0:
+                continue
             box = (slice(y0, y1 + 1), slice(x0, x1 + 1))
             # the lamp glows past its mask's edge and masks leave it out when it is bright: fill the mask
             filled = cv2.morphologyEx(m[box].astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool)
@@ -184,7 +191,9 @@ def sheet(frame_dir: str, found: List[Dict], out: Optional[str] = None, tile: in
     tiles, images = [], {}
     for i, o in enumerate(found[:12]):
         img = images.setdefault(o["cam"], cv2.imread(os.path.join(frame_dir, f"{o['cam']}_full.jpg")))
-        x0, y0, x1, y1 = o["bbox"]
+        if img is None:
+            continue
+        x0, y0, x1, y1 = (int(b) for b in o["bbox"])
         r = int(max(x1 - x0, y1 - y0) * 0.9) + 6
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         c = cv2.copyMakeBorder(img, r, r, r, r, cv2.BORDER_CONSTANT)[cy:cy + 2 * r, cx:cx + 2 * r]
@@ -192,6 +201,8 @@ def sheet(frame_dir: str, found: List[Dict], out: Optional[str] = None, tile: in
         c = cv2.copyMakeBorder(c, 22, 0, 0, 4, cv2.BORDER_CONSTANT)
         cv2.putText(c, f"[{i}] {o['state']} {o['fwd']:.0f}m", (4, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
         tiles.append(c)
+    if not tiles:
+        return None
     while len(tiles) % 6 and len(tiles) > 6:
         tiles.append(np.zeros_like(tiles[0]))
     rows = [np.hstack(tiles[i:i + 6]) for i in range(0, len(tiles), 6)]

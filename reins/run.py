@@ -137,9 +137,15 @@ def main(argv=None):
     def abort(why):
         print(f"    aborting: {why}", file=sys.stderr)
         probe(addr, "shutdown", f"why=operator abort: {why}", timeout=30)
-        time.sleep(10)
-        launcher.kill()
-        if not alpasim:
+        if alpasim:
+            launcher.terminate()   # lets alpasim_session run env.close() -> stack.stop()
+            try:
+                launcher.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                launcher.kill()
+        else:
+            time.sleep(10)
+            launcher.kill()
             subprocess.run(["bash", str(REPO / "scripts/clean_carla.sh"), str(a.carla_port)], capture_output=True)
         sys.exit(1)
 
@@ -148,7 +154,8 @@ def main(argv=None):
         reply = probe(addr, "status", wait=a.load_timeout, timeout=a.load_timeout + 60)
         access = json.loads(reply.stdout)["status"]["access"]
     except (subprocess.TimeoutExpired, ValueError, KeyError):
-        abort(f"the session did not come up; see {session}/evaluator.log and carla.log")
+        logs = "launcher.log, alpasim/wizard.log and alpasim/runner.log" if alpasim else "evaluator.log and carla.log"
+        abort(f"the session did not come up; see {session}/{logs}")
     if access != cfg["track"]:
         abort(f"session reports access={access}, expected {cfg['track']}")
 

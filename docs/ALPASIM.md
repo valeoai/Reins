@@ -11,14 +11,16 @@ AlpaSim scores are their own benchmark: never pool them with Bench2Drive or Fail
 ## What it needs
 
 - A GPU with compute capability 8.0 or more (NRE), and AlpaSim's own requirements.
-- A Drive_gym checkout with its AlpaSim install and scenes. Drive_gym wraps AlpaSim as a driving environment;
-  it is not public yet. `scripts/run_session_alpasim.sh` sources its `alpasim_env.sh` (or `ALPASIM_ENV_SH`).
+- An [Alpasim_garage](https://github.com/valeoai/Alpasim_garage) checkout with its AlpaSim install and scenes
+  (`alpasim_garage` step-wise env). `scripts/run_session_alpasim.sh` sources its `env.sh`. If your AlpaSim
+  install lives outside Alpasim_garage, set `ALPASIM_ENV_SH` (or `ALPASIM_SITE_ENV`) and `PROJECT` as documented
+  in `Alpasim_garage/env.sh`.
 - The perception services (`bash scripts/setup.sh`, then `scripts/run_perception_server.sh`) for the `depseg`
   and `bev` configurations.
 - For `bev`: FlexFuser in place of TransFuser (below).
 
 ```bash
-export DRIVE_GYM=<Drive_gym checkout>
+export ALPASIM_GARAGE=<Alpasim_garage checkout>
 .venv/bin/reins run clipgt-<uuid> --benchmark alpasim --agent none --config cam      # install check, no LLM
 .venv/bin/reins run clipgt-<uuid> --benchmark alpasim --agent claude --config bev
 .venv/bin/python tools/alpasim_cost.py sessions/<...>                                 # score, tokens, wall time
@@ -64,9 +66,9 @@ the agent decides. Its accuracy is in `reins/driver_lib_alpasim/scene.md`.
 Always the full one: NRE with its harmonizer, and the car's hood drawn on the front camera.
 
 The hood needs care. AlpaSim asks for it by default, but NRE leaves it out without a word when its overlay is not
-in the scene root's `ego-hoods/`, which is empty in some copies of the scenes. The overlays are in AlpaSim's
-checkout (`data/nre-artifacts/ego-hoods`). `run_session_alpasim.sh` builds its own scene root with them
-(`ALPASIM_PROBE_PAI`), and the session refuses to start without the hood.
+in the scene root's `ego-hoods/`, which is empty in some copies of the scenes. `Alpasim_garage`'s `Stack` builds a
+per-session `alpasim/scene_root` with the hood images (from `ALPASIM_PAI_ROOT` or `$ALPASIM_REPO/data/nre-artifacts/ego-hoods`),
+binds the scene root and a per-stack `/tmp` into NRE's container, and refuses to start if the hood is missing.
 
 Speed-ups that leave the images alone: no drive call during the 1.7 s replayed at the start, a scene cache of 2,
 and camera images decoded only on steps the agent looks at. All six cameras are rendered: the telephoto is the

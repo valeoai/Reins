@@ -46,7 +46,11 @@ def _post(frame_dir: str, score_min: float) -> Dict:
         with opener.open(req, timeout=120) as r:
             out = json.loads(r.read())
     except urllib.error.HTTPError as e:
-        out = json.loads(e.read())
+        raw = e.read()
+        try:
+            out = json.loads(raw)
+        except ValueError:
+            raise RuntimeError(f"scene service HTTP {e.code}: {raw.decode(errors='replace')[:200]}") from e
     if not out.get("ok"):
         raise RuntimeError(f"scene service: {out.get('error')}")
     return out
@@ -78,6 +82,10 @@ def centrelines(s: Dict, fwd_from: float = 5.0, fwd_to: float = 25.0) -> Dict:
     """Straight fits to the map's lane centrelines, and the one nearest you as your lane."""
     mask = (s["labels"] == s["classes"].index("centerline")).astype(np.uint8)
     r0, r1 = (int(v) for v in _cell(s, [fwd_from, fwd_to], [0, 0])[0])
+    r0, r1 = max(0, min(r0, mask.shape[0])), max(0, min(r1, mask.shape[0]))
+    if r1 <= r0:
+        return {"cam": "FlexFuser map", "lines": [], "n_lines": 0,
+                "centre_left": None, "width": None, "heading_deg": None}
     n, comp = cv2.connectedComponents(mask[r0:r1], connectivity=8)
     lines = []
     for i in range(1, n):

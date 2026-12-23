@@ -119,3 +119,49 @@ def test_a_finished_route_is_empty_and_nothing_sent_keeps_what_was_known():
     known = al.merge_route(a, np.zeros((0, 2)))
     assert len(known) == 3
     assert len(al.route_ahead(known, np.array([49.0, 0.0]))) == 0
+
+
+def test_speed_profile_edge_cases_and_short_plan_speed():
+    s = al.speed_profile(10.0, 10.0, a0=-2.0)
+    v = np.diff(np.concatenate([[0.0], s])) / al.STEP_S
+    assert abs(v[0] - 10.0) <= 2.0 * al.STEP_S + 1e-6       # respects jerk instead of snapping a=0
+    assert (al.speed_profile(0.0, -3.0) == 0.0).all()
+    assert al.plan_speed(np.array([[1.0, 0.0]]), None, 0.5) == 0.0
+
+
+def test_recorder_handles_missing_exact_timestamp():
+    class Msg:
+        def __init__(self, data):
+            self._data = data
+
+        def SerializeToString(self):
+            return self._data
+
+    rec = al.Recorder()
+    rec._start(Msg(b"start"))
+    rec._add(rec.images, 1_000_000, Msg(b"img0"))
+    rec._add(rec.images, 2_000_000, Msg(b"img1"))
+    rec._add(rec.ego, 2_000_500, Msg(b"ego0"))
+    # image_time_us slightly after the last FRONT frame (e.g. from another camera)
+    got = rec.scene_input(2_000_400, 2_000_500, 1.4)
+    assert len(got["images"]) == 2 and len(got["egomotion"]) == 1
+    with pytest.raises(RuntimeError, match="no front camera frame"):
+        al.Recorder().scene_input(1_000_000, 1_000_000, 1.4)
+
+
+def test_alpasim_helpers_handle_missing_data(tmp_path):
+    import json
+    import subprocess
+    from reins.driver_lib_alpasim import lights, scene
+    assert lights.sheet(str(tmp_path), [{"cam": "CAM_TELE", "bbox": [0, 0, 10, 10], "state": "red", "fwd": 5.0}]) is None
+    s = {"labels": np.zeros((10, 10), dtype=np.uint8), "classes": ["road", "centerline"],
+         "fwd_min": 0.0, "left_min": -5.0, "px_per_m": 1.0}
+    assert scene.centrelines(s, fwd_from=50.0, fwd_to=60.0)["n_lines"] == 0
+    bad = tmp_path / "s_bad"
+    bad.mkdir()
+    (bad / "result.json").write_text(json.dumps({"status": "failed: boom", "metrics": None, "timing": None}))
+    good = tmp_path / "s_ok"
+    good.mkdir()
+    (good / "result.json").write_text(json.dumps({"status": "completed", "metrics": {"alpasim_score": 1.0}, "timing": {}}))
+    p = subprocess.run(["python3", "tools/alpasim_cost.py", str(bad), str(good)], capture_output=True, text=True, check=True)
+    assert "summary: 1/2 completed, mean score 1.000 (1 scored)" in p.stdout
