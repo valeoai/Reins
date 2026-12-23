@@ -95,10 +95,10 @@ def test_routing_policy_keep_cautious_and_wake():
 
 def test_relative_cautious_cap_and_hard_route_spread():
     cfg = tfv6_guard.DECISION_GUARD_CFG
-    # Decision mode uses high-floor cautious moderation: trims reckless >9 m/s speed without dropping below 7.5 m/s.
+    # Decision mode uses high-floor cautious moderation: trims reckless >10 m/s speed without dropping below 8.5 m/s.
     assert cfg["cautious_speed_cap_enabled"] is True
-    assert tfv6_guard.apply_cautious_cap(15.0, cfg) == pytest.approx(12.0)
-    assert tfv6_guard.apply_cautious_cap(9.0, cfg) == pytest.approx(7.5)
+    assert tfv6_guard.apply_cautious_cap(15.0, cfg) == pytest.approx(12.75)
+    assert tfv6_guard.apply_cautious_cap(9.0, cfg) == pytest.approx(8.5)
     assert tfv6_guard.apply_cautious_cap(6.5, cfg) == pytest.approx(6.5)
     assert tfv6_guard.apply_cautious_cap(3.0, cfg) == pytest.approx(3.0)
 
@@ -162,14 +162,19 @@ def test_curvature_speed_limit_ttc_hazard_and_off_route():
     )
     assert no_hit_lead is None
 
-    # Off-route: curved-highway chord (route_lat=14 m, tp_curr straight ahead) -> NO false wake.
+    # Off-route: curved-highway & approaching-90deg-bend sparse GPS chords -> ZERO false wakes.
     assert tfv6_guard.check_off_route(14.0, [45.0, 4.0], cfg) is None
-    # Missed turn (route_lat=11.5 m, tp_curr behind ego) -> wakes immediately.
+    assert tfv6_guard.check_off_route(21.3, [52.6, -127.0], cfg) is None
+    assert tfv6_guard.check_off_route(-39.1, [15.6, 150.3], cfg, tp_dist_increasing=False) is None
+    assert tfv6_guard.check_off_route(-33.2, [103.9, 89.2], cfg, tp_dist_increasing=True) is None
+    # Missed turn (route_lat=-11.5 m, tp_curr behind ego) -> wakes immediately.
     off_det = tfv6_guard.check_off_route(-11.5, [-8.0, -10.0], cfg)
     assert off_det is not None and "-11.5m" in off_det
-    # Wrong highway fork (route_lat=19 m, tp_curr 40 deg off-axis) -> wakes.
-    fork_det = tfv6_guard.check_off_route(19.0, [20.0, -18.0], cfg)
-    assert fork_det is not None and "+19.0m" in fork_det
+    # Diverging wrong highway fork (route_23 step 432: route_lat=+12.8 m, tp_curr=[9.9,-109.4], dist increasing) -> wakes.
+    fork_det = tfv6_guard.check_off_route(12.8, [9.9, -109.4], cfg, tp_dist_increasing=True)
+    assert fork_det is not None and "+12.8m" in fork_det
+    # Same angle while still approaching corner (dist decreasing) -> NO false wake.
+    assert tfv6_guard.check_off_route(12.8, [9.9, -109.4], cfg, tp_dist_increasing=False) is None
 
 
 def test_decision_stall_patience_and_emergency_box_filter():

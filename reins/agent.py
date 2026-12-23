@@ -826,6 +826,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "ttc_detail": "",
                 "curvature_cap_ticks": 0,
                 "last_tp_curr": [20.0, 0.0],
+                "tp_dist_prev": None,
+                "tp_dist_min": None,
                 "max_speed_std": 0.0,
                 "max_route_spread": 0.0,
                 "last_target_speed": 0.0,
@@ -1036,6 +1038,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._plan_speed = max(0.0, ts)
         state["last_nav_cmd"] = cmd
         state["last_tp_curr"] = list(tp_curr)
+        tp_d = math.hypot(float(tp_curr[0]), float(tp_curr[1]))
+        prev_d = state.get("tp_dist_prev")
+        # Reset min-distance tracker whenever the route planner pops to a new target point (jump > 10 m).
+        if prev_d is None or abs(tp_d - float(prev_d)) > 10.0:
+            state["tp_dist_min"] = tp_d
+        else:
+            state["tp_dist_min"] = min(float(state.get("tp_dist_min", tp_d)), tp_d)
+        state["tp_dist_prev"] = tp_d
         state["replan_calls"] += 1
         state["last_target_speed"] = self._plan_speed
         state["last_brake_prob"] = float(resp.get("brake_prob", 0.0))
@@ -1080,7 +1090,16 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             nav_maneuver=nav_maneuver, cfg=gcfg,
         )
         # Geometric off-route / missed-fork detector (sensors-only sparse GPS route).
-        off_det = tfv6_guard.check_off_route(self._route_lat, st.get("last_tp_curr") or [20.0, 0.0], gcfg)
+        tp_d_now = st.get("tp_dist_prev")
+        tp_d_min = st.get("tp_dist_min")
+        tp_increasing = (
+            tp_d_now is not None
+            and tp_d_min is not None
+            and float(tp_d_now) > float(tp_d_min) + 2.0
+        )
+        off_det = tfv6_guard.check_off_route(
+            self._route_lat, st.get("last_tp_curr") or [20.0, 0.0], gcfg, tp_dist_increasing=tp_increasing,
+        )
         if off_det is not None:
             st["off_route_ticks"] = int(st.get("off_route_ticks", 0)) + 1
         else:

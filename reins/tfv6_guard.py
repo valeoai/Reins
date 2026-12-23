@@ -53,17 +53,18 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
     **EXCEPTION_GUARD_CFG,
     "hard_route_spread": 0.0,
     "stall_ticks": 240,
+    "stall_ticks_red": 900,
     "stall_red_dist_m": 45.0,
     "emergency_score_min": 0.50,
     "emergency_lat_m": 8.0,
     "decision_every_ticks": 20,
     "decision_min_ticks": 20,
     "vet_uncertainty": True,
-    # High-floor cautious moderation: trims >9 m/s speed in tight corridors without ever dropping below 7.5 m/s.
+    # High-floor cautious moderation: trims >10 m/s speed in tight corridors without tripping min-speed infractions.
     "cautious_speed_cap_enabled": True,
-    "cautious_speed_mps": 7.5,
-    "cautious_speed_factor": 0.80,
-    "cautious_min_speed_mps": 7.5,
+    "cautious_speed_mps": 8.5,
+    "cautious_speed_factor": 0.85,
+    "cautious_min_speed_mps": 8.5,
     "cautious_hold_ticks": 20,
     # Physics-based cornering speed limit (only active for sharp turns R <= 22 m).
     "curvature_max_lat_accel": 4.2,
@@ -74,11 +75,11 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
     "ttc_score_min": 0.55,
     "ttc_min_ego_speed_mps": 2.0,
     "ttc_vet_ticks": 8,
-    # Geometric missed-turn / wrong-fork off-route detector (immune to curved-highway chords).
+    # Geometric missed-turn / wrong-fork off-route detector (immune to sparse 200 m approaching-bend chords).
     "off_route_lat_m": 10.0,
-    "off_route_hard_lat_m": 18.0,
-    "off_route_angle_deg": 75.0,
-    "off_route_hard_angle_deg": 35.0,
+    "off_route_fork_lat_m": 12.0,
+    "off_route_fork_fwd_m": 12.0,
+    "off_route_fork_angle_deg": 82.0,
     "off_route_ticks": 10,
     "off_route_min_ticks": 40,
 }
@@ -268,12 +269,16 @@ def check_off_route(
     route_lat_m: float,
     tp_curr: Sequence[float],
     cfg: Dict[str, Any],
+    *,
+    tp_dist_increasing: bool = False,
 ) -> Optional[str]:
     """Detect a missed turn or wrong highway fork from sensors-only sparse GPS route geometry.
 
-    Immune to sweeping curved-highway chords (where ``route_lat`` can briefly be 12–16 m while
-    ``tp_curr`` remains straight ahead) by requiring ``tp_curr`` to swing behind or sharply
-    off-axis relative to ego heading.
+    Immune to sparse 200 m approaching-bend and sweeping-highway chords (where ``route_lat`` can
+    briefly be 15–50 m while ``tp_curr`` is far ahead and getting closer) by requiring either:
+    1. ``tp_curr[0] < 0`` (ego has literally driven past the target point) with ``|route_lat| >= 10 m``, or
+    2. ``|route_lat| >= 12 m``, ``tp_curr[0] <= 12 m``, ``angle >= 82 deg``, AND distance to ``tp_curr``
+       is actively increasing (diverging onto the wrong branch of a fork).
     """
     lat_thr = float(cfg.get("off_route_lat_m", 0.0))
     if lat_thr <= 0.0:
@@ -285,11 +290,13 @@ def check_off_route(
     if math.hypot(tx, ty) < 2.0:
         return None
     ang_deg = abs(math.degrees(math.atan2(ty, tx)))
-    ang_thr = float(cfg.get("off_route_angle_deg", 75.0))
-    hard_lat = float(cfg.get("off_route_hard_lat_m", 18.0))
-    hard_ang = float(cfg.get("off_route_hard_angle_deg", 35.0))
-    if (tx < 0.0 or ang_deg >= ang_thr) or (abs_lat >= hard_lat and ang_deg >= hard_ang):
-        return f"lateral_offset={route_lat_m:+.1f}m, tp_curr=[{tx:.1f},{ty:.1f}] (angle={ang_deg:.0f}deg)"
+    if tx < 0.0:
+        return f"lateral_offset={route_lat_m:+.1f}m, tp_curr=[{tx:.1f},{ty:.1f}] (passed, angle={ang_deg:.0f}deg)"
+    fork_lat = float(cfg.get("off_route_fork_lat_m", 12.0))
+    fork_fwd = float(cfg.get("off_route_fork_fwd_m", 12.0))
+    fork_ang = float(cfg.get("off_route_fork_angle_deg", 82.0))
+    if tp_dist_increasing and abs_lat >= fork_lat and tx <= fork_fwd and ang_deg >= fork_ang:
+        return f"lateral_offset={route_lat_m:+.1f}m, tp_curr=[{tx:.1f},{ty:.1f}] (diverging, angle={ang_deg:.0f}deg)"
     return None
 
 
