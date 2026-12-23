@@ -7,7 +7,7 @@
 Per session directory it reads:
   result.json     leaderboard scoring: DS (score_composed), RC (score_route), IS (score_penalty),
                   status and infractions. Written by the evaluator when the route ends.
-  session.json    launch metadata, including the benchmark (bench2drive | fail2drive) and the
+  session.json    launch metadata, including the benchmark (bench2drive | fail2drive | tail2drive) and the
                   access level (privileged | sensors).
   commands.jsonl  the daemon's command log: how many decisions the driver made and wall-clock time.
 
@@ -247,6 +247,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if any(b == "fail2drive" for b, _ in groups):
         print("\nFail2Drive is scored in Base/Generalization pairs: "
               "`python tools/f2d_score.py <sessions>` for the drop.")
+    if any(b == "tail2drive" for b, _ in groups):
+        print("\nTail2Drive is scored by scenario oracle (SR, DS, HM): "
+              "`python tools/t2d_score.py <sessions>`.")
     return 0
 
 

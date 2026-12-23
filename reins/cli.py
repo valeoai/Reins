@@ -49,6 +49,15 @@ def doctor(args):
         sl_dir = REPO / "third_party/fail2drive/scenario_runner/speed_limits"
         n_sl = sum(1 for p in sl_dir.glob("*_speed_limits.npy") if p.is_file() and p.stat().st_size > 0)
         ok(n_sl >= 12, f"  Fail2Drive speed-limit maps ({n_sl}/12)", "bash scripts/setup_fail2drive.sh")
+    t2d = Path(os.environ.get("TAIL2DRIVE_ROOT", REPO / "third_party/tail2drive"))
+    t2d_carla = Path(os.environ.get("T2D_CARLA_ROOT", Path.home() / "carla-1.0"))
+    t2d_bin = os.environ.get("T2D_CARLA_BIN", "")
+    t2d_packs = Path(os.environ.get("CORNER_PACKS", t2d / "content-packs"))
+    t2d_sim_ok = (Path(t2d_bin).is_file() if t2d_bin else (t2d_carla / "CarlaUnreal.sh").exists())
+    ok((t2d / "release/tail2drive-75/manifest.json").is_file() and t2d_sim_ok
+       and any(t2d_packs.glob("*/carla-pack.json")),
+       f"Tail2Drive (checkout {t2d}, CARLA 1.0 {t2d_bin or t2d_carla}, packs {t2d_packs}) (optional)",
+       "bash scripts/setup_tail2drive.sh")
     gpu = shutil.which("nvidia-smi") and subprocess.run(["nvidia-smi", "-L"], capture_output=True).returncode == 0
     good &= ok(bool(gpu), "NVIDIA GPU visible", "CARLA renders on the GPU")
     carla_port = int(os.environ.get("CARLA_PORT", 20000))

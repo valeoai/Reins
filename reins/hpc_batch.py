@@ -1,6 +1,6 @@
 """Routes or AlpaSim scenes driven side by side, their simulators in one job on an HPC cluster (docs/HPC.md).
 
-    reins batch routes.txt --hpc-lanes 4 --out sessions/b2d --agent claude --config bev [--benchmark fail2drive]
+    reins batch routes.txt --hpc-lanes 4 --out sessions/b2d --agent claude --config bev [--benchmark fail2drive|tail2drive]
 
 Each of the lanes first-lane .. first-lane + hpc-lanes - 1 of the job drives one route at a time, with
 `reins run --hpc-pool` (session OUT/<route>, its output in OUT/logs/). How many lanes share a GPU is set where
@@ -36,7 +36,21 @@ UNSCORED_CARLA_STATUSES = {
 
 
 def completed(session: Path) -> bool:
-    """The leaderboard recorded the route (a failed route is scored too), or the AlpaSim scene ran to its end."""
+    """The leaderboard recorded the route (a failed route is scored too), Tail2Drive wrote an unscored-free
+    scored.json, or the AlpaSim scene ran to its end."""
+    scored_path = session / "scored.json"
+    if scored_path.is_file():
+        try:
+            scored = json.loads(scored_path.read_text())
+            return bool(scored.get("score")) and not scored.get("issue")
+        except (OSError, json.JSONDecodeError, TypeError, AttributeError):
+            return False
+    try:
+        meta = json.loads((session / "session.json").read_text())
+        if meta.get("benchmark") == "tail2drive":
+            return False
+    except (FileNotFoundError, json.JSONDecodeError, TypeError, AttributeError):
+        pass
     try:
         result = json.loads((session / "result.json").read_text())
         if result.get("benchmark") == "alpasim":
@@ -213,7 +227,10 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
     print(f"BATCH_DONE {len(done)} of {len(routes)} routes scored", flush=True)
     existing_sessions = [str(out / r) for r in routes if (out / r).is_dir()]
     if existing_sessions:
-        summary = "tools/alpasim_cost.py" if option(rest, "--benchmark") == "alpasim" else "tools/summarize_results.py"
+        bench = option(rest, "--benchmark")
+        summary = ("tools/alpasim_cost.py" if bench == "alpasim"
+                   else "tools/t2d_score.py" if bench == "tail2drive"
+                   else "tools/summarize_results.py")
         subprocess.run([sys.executable, str(REPO / summary), *existing_sessions])
     if interrupted:
         return 130

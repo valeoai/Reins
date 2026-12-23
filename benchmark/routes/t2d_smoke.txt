@@ -1,0 +1,12 @@
+# Tail2Drive smoke set: 10 routes, one per category (busstop-0006 is the upstream README smoke route).
+# For plumbing and integration checks, not a Tail2Drive headline score.
+busstop-0006     # Anticipation and courtesy
+bollard-0001     # Local regional rules
+fall-0001        # Objects falling from the environment
+wheel-0001       # Objects falling from vehicles
+cutbend-0001     # Other road users' mistakes
+wideload-0001    # Oversize vehicles and loads
+flagger-0001     # Police, workers and emergency services
+xlights-0001     # Rail and runway crossings
+flood-0001       # Signals, closures and damaged roads
+animal-0001      # Unusual road users
