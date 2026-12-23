@@ -24,16 +24,21 @@ class Claude(Agent):
         self._allowed = []
 
     def logged_in(self):
-        if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        if (
+            os.environ.get("ANTHROPIC_API_KEY")
+            or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+        ):
             return True
-        claude_dir = Path.home() / ".claude"
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        claude_dir = Path(cfg_dir).expanduser() if cfg_dir else (Path.home() / ".claude")
         for cred in (claude_dir / ".credentials.json", claude_dir / "credentials.json"):
             try:
                 if cred.is_file() and cred.stat().st_size > 0:
                     return True
             except OSError:
                 pass
-        claude_json = Path.home() / ".claude.json"
+        claude_json = (claude_dir / ".claude.json") if cfg_dir else (Path.home() / ".claude.json")
         if claude_json.is_file():
             try:
                 data = json.loads(claude_json.read_text())
@@ -52,7 +57,15 @@ class Claude(Agent):
             "TMPDIR": str(home),
             "LANG": "C.UTF-8",
         }
-        for key in ("TERM", "USER", "LOGNAME", "ANTHROPIC_API_KEY"):
+        for key in (
+            "TERM", "USER", "LOGNAME",
+            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+            "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "no_proxy",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+        ):
             val = os.environ.get(key)
             if val:
                 env[key] = val

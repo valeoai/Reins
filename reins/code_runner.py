@@ -66,9 +66,22 @@ _PATH_WRITE_EVENTS = frozenset({
 })
 _BLOCKED_EVENTS = frozenset({
     "os.chdir", "os.fchdir", "os.chroot", "os.mkfifo", "os.mknod",
-    "sys._getframe", "gc.get_objects", "gc.get_referents", "gc.get_referrers",
+    "gc.get_objects", "gc.get_referents", "gc.get_referrers",
 })
 _SAFE_PROC_NAMES = ("auxv", "status", "stat", "cgroup", "limits")
+_LANDLOCK_SYSTEM_RO_PATHS = (
+    "/dev/urandom",
+    "/sys/devices/system/cpu",
+    "/etc/ld.so.cache",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/resolv.conf",
+    "/usr/lib",
+    "/usr/lib64",
+    "/lib",
+    "/lib64",
+    "/usr/local/lib",
+)
 
 # Linux Landlock UAPI constants (kernel >= 5.13, x86_64 and aarch64 syscall numbers).
 _PR_SET_NO_NEW_PRIVS = 38
@@ -102,6 +115,14 @@ def _safe_proc_paths() -> frozenset:
         except OSError:
             pass
     return frozenset(paths)
+
+
+def _landlock_ro_paths(read_roots: Iterable[str]) -> List[str]:
+    return [
+        *read_roots,
+        *_LANDLOCK_SYSTEM_RO_PATHS,
+        *(f"/proc/self/{n}" for n in _SAFE_PROC_NAMES),
+    ]
 
 
 def _apply_landlock(read_roots: Iterable[str], write_roots: Iterable[str]) -> bool:
@@ -187,14 +208,7 @@ def _apply_landlock(read_roots: Iterable[str], write_roots: Iterable[str]) -> bo
                 os.close(fd)
 
         try:
-            ro_paths = [
-                *read_roots,
-                "/dev/urandom",
-                "/sys/devices/system/cpu",
-                "/etc/ld.so.cache",
-                *(f"/proc/self/{n}" for n in _SAFE_PROC_NAMES),
-            ]
-            for p in ro_paths:
+            for p in _landlock_ro_paths(read_roots):
                 _add_path(p, writable=False)
             for p in [*write_roots, "/dev/null"]:
                 _add_path(p, writable=True)
@@ -227,7 +241,7 @@ def _apply_rlimits(timeout_s: int) -> None:
     except ImportError:
         return
     limits = [
-        (resource.RLIMIT_CPU, max(timeout_s + 5, 30)),
+        (resource.RLIMIT_CPU, max(timeout_s * 4, 300)),
         (resource.RLIMIT_FSIZE, 256 * 1024 * 1024),
         (resource.RLIMIT_NOFILE, 512),
     ]
@@ -292,6 +306,16 @@ def _make_confinement_closures(
     read_roots = tuple(conf.read_roots)
     write_roots = tuple(conf.write_roots)
     allowed_addr = (conf.allowed_addr[0], int(conf.allowed_addr[1])) if conf.allowed_addr is not None else None
+    if allowed_addr is not None:
+        _ahost, _aport = allowed_addr
+        if _ahost in ("127.0.0.1", "localhost", "::1"):
+            allowed_hosts = frozenset(("127.0.0.1", "localhost", "::1"))
+        else:
+            allowed_hosts = frozenset((_ahost,))
+        allowed_targets = frozenset((h, _aport) for h in allowed_hosts)
+    else:
+        allowed_hosts = frozenset()
+        allowed_targets = frozenset()
     safe_proc = _safe_proc_paths()
 
     _lstat = os.lstat
@@ -435,21 +459,28 @@ def _make_confinement_closures(
             if event == "socket.connect":
                 addr = args[1] if len(args) > 1 else None
                 ok = False
-                if allowed_addr is not None and _isinstance(addr, _tuple) and len(addr) >= 2:
+                if allowed_targets and _isinstance(addr, _tuple) and len(addr) >= 2:
                     try:
                         target = (addr[0], _int(addr[1]))
                     except (TypeError, ValueError):
                         target = None
-                    ok = target in {allowed_addr, ("localhost", allowed_addr[1])}
+                    ok = target in allowed_targets
                 if not ok:
                     raise _PermissionError(f"code tool: denied: network access to {addr!r}")
                 return
             if event == "socket.getaddrinfo":
                 host = args[0] if args else None
+                port_arg = args[1] if len(args) > 1 else None
                 if _isinstance(host, _bytes):
                     host = host.decode("ascii", "replace")
-                if allowed_addr is not None and host in (allowed_addr[0], "localhost"):
-                    return
+                if allowed_targets and host in allowed_hosts:
+                    if port_arg is None:
+                        return
+                    try:
+                        if (host, _int(port_arg)) in allowed_targets:
+                            return
+                    except (TypeError, ValueError):
+                        pass
                 raise _PermissionError(f"code tool: denied: {event}")
             raise _PermissionError(f"code tool: denied: {event}")
         elif event in ("sys.setprofile", "sys.settrace", "sys.addaudithook"):
@@ -582,6 +613,9 @@ def _guard_native_readers(
                 return guards[name](attr)
             return attr
 
+        def __getitem__(self, key):
+            return object.__getattribute__(self, "_obj")[key]
+
         def __enter__(self):
             inner = object.__getattribute__(self, "_obj")
             if hasattr(inner, "__enter__"):
@@ -653,11 +687,19 @@ def _guard_native_readers(
         wrapper.__doc__ = getattr(cls, "__doc__", None)
         return wrapper
 
+    def _filestorage_paths(a, k):
+        paths = []
+        if a:
+            paths.append(a[0])
+        for key in ("filename", "source"):
+            if key in k and k[key] is not None:
+                paths.append(k[key])
+        return paths
+
     def _guarded_filestorage_open(fn):
         def wrapper(*a, **k):
-            path = a[0] if a else k.get("filename")
             flags = a[1] if len(a) > 1 else k.get("flags", 0)
-            if path is not None:
+            for path in _filestorage_paths(a, k):
                 _check_filestorage(path, flags)
             return fn(*a, **k)
         wrapper.__doc__ = getattr(fn, "__doc__", None)
@@ -665,9 +707,8 @@ def _guard_native_readers(
 
     def _guarded_filestorage(cls):
         def wrapper(*a, **k):
-            path = a[0] if a else k.get("filename")
             flags = a[1] if len(a) > 1 else k.get("flags", 0)
-            if path is not None:
+            for path in _filestorage_paths(a, k):
                 _check_filestorage(path, flags)
             obj = cls(*a, **k)
             return _GuardedObj(obj, {"open": _guarded_filestorage_open})
@@ -766,6 +807,14 @@ def _guard_os_and_signal() -> None:
                 setattr(mod, name, _refuse(f"signal.{name}"))
 
 
+def _install_confinement(conf: Confinement) -> None:
+    """Install the audit hook and native/OS guards so closures never live on main()'s stack frame."""
+    hook, _, _ = _make_confinement_closures(conf)
+    _guard_native_readers(conf)
+    _guard_os_and_signal()
+    sys.addaudithook(hook)
+
+
 def _truncate(text: str) -> str:
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
@@ -785,8 +834,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     # Pre-import what scripts and runpy commonly need BEFORE Landlock and the audit hook,
-    # so import-time introspection (e.g. namedtuple -> sys._getframe, numpy/cv2 plugin scans)
-    # runs before confinement locks down.
+    # so import-time plugin scans run before confinement locks down.
     for mod in (
         "numpy", "cv2", "json", "math", "urllib.request", "urllib.parse", "base64",
         "pathlib", "collections", "pkgutil", "typing", "dataclasses", "re", "io",
@@ -805,8 +853,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.modules.pop(mod_name, None)
 
     _apply_rlimits(TIMEOUT_S)
-    hook, may_read_fn, may_write_fn = _make_confinement_closures(conf)
-    _guard_native_readers(may_read_fn, may_write_fn)
 
     os.chdir(os.environ["CARLA_PROBE_CODE_DIR"])
     sys.path[:0] = [os.environ["CARLA_PROBE_CODE_DIR"]]
@@ -823,8 +869,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     _orig_alarm = signal.alarm
     signal.signal(signal.SIGALRM, _timeout)
     _orig_alarm(TIMEOUT_S)
-    _guard_os_and_signal()
-    sys.addaudithook(hook)
+    _install_confinement(conf)
+    del conf
 
     rc = 0
     try:

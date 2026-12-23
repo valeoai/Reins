@@ -170,6 +170,12 @@ class Gemini(Agent):
         raw_args = info.get("parameters")
         args = raw_args if isinstance(raw_args, dict) else {}
         is_done = state == "DONE"
+        is_terminal = is_done or state in _ERROR_STATES
+        if not is_terminal:
+            if not name:
+                return
+            if name == "read_file" and "Path" not in args and "path" not in args:
+                return
         is_error = bool(info.get("is_error") or info.get("error") or state in _ERROR_STATES)
         ok = is_done and not is_error
 

@@ -287,9 +287,18 @@ class DriverTools:
 
 def code_env(frames, code, perception):
     """The whole environment a driver script runs in: no inherited variables."""
-    return {"PATH": os.defpath, "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1",
-            "HOME": str(code), "CARLA_PROBE_FRAMES": str(frames), "CARLA_PROBE_CODE_DIR": str(code),
-            "CARLA_PROBE_PERCEPTION_ADDR": perception}
+    return {
+        "PATH": os.defpath,
+        "PYTHONPATH": str(REPO),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HOME": str(code),
+        "OMP_NUM_THREADS": "4",
+        "OPENBLAS_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4",
+        "CARLA_PROBE_FRAMES": str(frames),
+        "CARLA_PROBE_CODE_DIR": str(code),
+        "CARLA_PROBE_PERCEPTION_ADDR": perception,
+    }
 
 
 def serve(driver, stdin=sys.stdin, stdout=sys.stdout):

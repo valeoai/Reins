@@ -33,12 +33,17 @@ class IsolationError(RuntimeError):
     pass
 
 
+_ALLOWED_INIT_META_TOOLS = frozenset({"ToolSearch"})
+
+
 def _check_init_tools(agent: Agent, row: dict, allowed) -> None:
     """If the CLI emits an init tool list (e.g. Claude system/init), verify no extra tools are exposed."""
     if row.get("type") == "system" and row.get("subtype") == "init":
         advertised = row.get("tools")
         if isinstance(advertised, list) and agent.tool_names:
             expected = {agent.tool_names[t] for t in allowed if t in agent.tool_names}
+            if agent.name == "claude":
+                expected |= _ALLOWED_INIT_META_TOOLS
             disallowed = [t for t in advertised if t not in expected]
             if disallowed:
                 raise IsolationError(

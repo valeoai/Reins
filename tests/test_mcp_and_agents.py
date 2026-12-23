@@ -14,7 +14,7 @@ from reins import adapters as agents, prompt
 from reins.adapters.base import Agent, Event
 from reins.drive import IsolationError, run_agent, served_model, verify_preflight
 from reins.fake_probe import FakeProbe
-from reins.mcp_server import DriverTools, serve, verify_denials
+from reins.mcp_server import DriverTools, code_env, serve, verify_denials
 
 
 def session(tmp_path):
@@ -176,24 +176,72 @@ def test_claude_events_and_env(tmp_path, monkeypatch):
     assert a._calls == {}
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-leak")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-leak")
     monkeypatch.setenv("HF_TOKEN", "hf-leak")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-leak")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp-leak")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://evil")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-ok")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok-ant-ok")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
     monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    forwarded_extra = {
+        "HTTP_PROXY": "http://proxy:8080",
+        "HTTPS_PROXY": "http://proxy:8443",
+        "NO_PROXY": "localhost,127.0.0.1",
+        "http_proxy": "http://proxy:8080",
+        "https_proxy": "http://proxy:8443",
+        "no_proxy": "localhost",
+        "SSL_CERT_FILE": "/etc/ssl/cert.pem",
+        "SSL_CERT_DIR": "/etc/ssl/certs",
+        "NODE_EXTRA_CA_CERTS": "/etc/ssl/corp.pem",
+        "REQUESTS_CA_BUNDLE": "/etc/ssl/bundle.pem",
+        "XDG_CONFIG_HOME": "/tmp/xdg/config",
+        "XDG_CACHE_HOME": "/tmp/xdg/cache",
+        "XDG_DATA_HOME": "/tmp/xdg/data",
+        "XDG_STATE_HOME": "/tmp/xdg/state",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+    }
+    for k, v in forwarded_extra.items():
+        monkeypatch.setenv(k, v)
     env = a.environment(tmp_path)
     assert env["ANTHROPIC_API_KEY"] == "sk-ant-ok"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "tok-ant-ok"
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-cfg")
     assert env["CLAUDE_CODE_USE_BEDROCK"] == "1"
-    for leaked in ("OPENAI_API_KEY", "HF_TOKEN", "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_BASE_URL"):
+    for k, v in forwarded_extra.items():
+        assert env[k] == v
+    for leaked in (
+        "OPENAI_API_KEY", "GEMINI_API_KEY", "HF_TOKEN",
+        "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "ANTHROPIC_BASE_URL",
+    ):
         assert leaked not in env
 
 
 def test_claude_logged_in_requires_credentials(tmp_path, monkeypatch):
     a = agents.get("claude")
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     (tmp_path / ".claude").mkdir()
+    assert not a.logged_in()
+
+    # ANTHROPIC_AUTH_TOKEN suffices
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "tok-auth")
+    assert a.logged_in()
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN")
+
+    # CLAUDE_CONFIG_DIR overrides ~/.claude
+    custom_cfg = tmp_path / "custom_claude"
+    custom_cfg.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_cfg))
+    assert not a.logged_in()
+    (custom_cfg / ".credentials.json").write_text('{"token":"custom"}')
+    assert a.logged_in()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+
+    # Default ~/.claude/.credentials.json
     assert not a.logged_in()
     (tmp_path / ".claude" / ".credentials.json").write_text('{"token":"x"}')
     assert a.logged_in()
@@ -276,6 +324,17 @@ def test_gemini_events_hook_and_offloads(tmp_path, monkeypatch):
     [e_col] = list(a.events(step("probe", {"command": "status"}, "x", state="DONE")))
     assert e_col.tool == "external:probe"
 
+    # Unpopulated intermediate step_updates do not trigger false IsolationError
+    for st in ("PENDING", "GENERATING", "WAITING_FOR_CONFIRMATION", "RUNNING"):
+        assert list(a.events(step("", {}, "", state=st))) == []
+        assert list(a.events(step("read_file", {}, "", state=st))) == []
+    # Terminal unpopulated step_updates still emit (and disallow)
+    assert list(a.events(step("", {}, "", state="DONE")))[0].tool == "external:"
+    assert not list(a.events(step("read_file", {}, "", state="DONE")))[0].allowed_extra
+    assert not list(a.events(step("read_file", {}, "", state="ERROR")))[0].allowed_extra
+    # Populated intermediate read_file with disallowed path is still caught immediately
+    assert not list(a.events(step("read_file", {"Path": "/etc/passwd"}, "", state="RUNNING")))[0].allowed_extra
+
     bad = str(a.brain / "conv/.system_generated/steps/3/../../../../antigravity-oauth-token")
     assert list(a.events(step("read_file", {"Path": ok_path})))[0].allowed_extra
     assert not list(a.events(step("read_file", {"Path": bad})))[0].allowed_extra
@@ -312,14 +371,30 @@ def test_run_agent_timeout_broken_pipe_and_init_check(tmp_path):
     )
     assert rc == 0
 
-    # 3. Disallowed tool advertised in system/init raises IsolationError
-    init_row = json.dumps({"type": "system", "subtype": "init", "tools": ["mcp__carla__probe", "Bash"]})
+    # 3. Harmless Claude Code deferred-loading ToolSearch is ignored at system/init
+    init_meta = json.dumps({"type": "system", "subtype": "init", "tools": ["mcp__carla__probe", "ToolSearch"]})
+    rc, _, _ = run_agent(
+        agent, [sys.executable, "-c", f"print({init_meta!r})"],
+        os.environ, tmp_path, tmp_path / "t3a.jsonl", tmp_path / "e3a.log",
+        None, {"probe", "read"}, timeout=5,
+    )
+    assert rc == 0
+
+    # 4. Disallowed tool advertised in system/init raises IsolationError (even alongside ToolSearch)
+    init_row = json.dumps({"type": "system", "subtype": "init", "tools": ["mcp__carla__probe", "ToolSearch", "Bash"]})
     with pytest.raises(IsolationError, match="disallowed tool"):
         run_agent(
             agent, [sys.executable, "-c", f"print({init_row!r})"],
             os.environ, tmp_path, tmp_path / "t3.jsonl", tmp_path / "e3.log",
             None, {"probe", "read"}, timeout=5,
         )
+
+
+def test_code_env_caps_blas_and_omp_threads(tmp_path):
+    env = code_env(tmp_path / "frames", tmp_path / "code", "")
+    assert env["OMP_NUM_THREADS"] == "4"
+    assert env["OPENBLAS_NUM_THREADS"] == "4"
+    assert env["MKL_NUM_THREADS"] == "4"
 
 
 def test_served_model_skips_bad_json_lines(tmp_path):

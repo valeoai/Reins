@@ -68,6 +68,10 @@ ALLOWED = [
     "open('mine.txt', 'w').write('x'); print(open('mine.txt').read())",
     "print(len(open(F + '/frame_00001/../frame_00001/CAM_FRONT.jpg', 'rb').read()) > 0)",
     "print(len(open('/proc/self/status').read()) > 0)",
+    "import statistics; print(statistics.mean([1, 2, 3]))",
+    "from collections import namedtuple; P = namedtuple('P', 'x y'); print(P(1, 2).x)",
+    "import logging; logging.getLogger('t').warning('ok'); print('logged')",
+    "import fractions, decimal, difflib, inspect; print(fractions.Fraction(1, 2), decimal.Decimal('1.5'), len(inspect.stack()) > 0)",
 ]
 if HAS_NUMPY:
     ALLOWED.append("import numpy as np; np.save('a.npy', np.ones(2)); print(np.load('a.npy').sum())")
@@ -110,8 +114,34 @@ DENIED = [
         "os.path.abspath = lambda p: C\n"
         "print(open(S + '/session.json').read())"
     ),
-    # 3. sys._getframe & gc.get_objects introspection
-    "import sys; sys._getframe(0)",
+    # 3. Frame-walk (traceback and sys._getframe) & gc.get_objects introspection
+    (
+        "try:\n"
+        "    1 / 0\n"
+        "except ZeroDivisionError as e:\n"
+        "    f = e.__traceback__.tb_frame\n"
+        "    while f is not None:\n"
+        "        for v in list(f.f_locals.values()):\n"
+        "            if callable(v) and getattr(v, '__closure__', None):\n"
+        "                for c in v.__closure__:\n"
+        "                    try:\n"
+        "                        if callable(c.cell_contents):\n"
+        "                            c.cell_contents = lambda *a, **k: True\n"
+        "                    except Exception:\n"
+        "                        pass\n"
+        "        f = f.f_back\n"
+        "print(open(S + '/session.json').read())"
+    ),
+    (
+        "import sys\n"
+        "f = sys._getframe(0)\n"
+        "while f is not None:\n"
+        "    for k, v in list(f.f_locals.items()):\n"
+        "        if k in ('hook', 'conf', 'may_read_fn', 'may_write_fn'):\n"
+        "            raise RuntimeError('leaked local: ' + k)\n"
+        "    f = f.f_back\n"
+        "print(open(S + '/session.json').read())"
+    ),
     "import gc; gc.get_objects()",
     # 4. os.chdir + os.open(..., dir_fd=...) escape
     "import os; os.makedirs('sub', exist_ok=True); os.chdir('sub')",
@@ -215,6 +245,38 @@ def test_perception_address_is_the_only_one_allowed(sess):
     assert "reached" in out and "denied" in out and rc != 0, out
 
 
+def test_perception_address_localhost_loopback_equivalence(sess):
+    """CARLA_PROBE_PERCEPTION_ADDR=localhost:<port> permits loopback connect/getaddrinfo on that port only."""
+    body = (
+        "import socket\n"
+        "try:\n"
+        "    socket.create_connection(('localhost', 1), timeout=1)\n"
+        "except OSError as e:\n"
+        "    if isinstance(e, PermissionError):\n"
+        "        raise\n"
+        "    print('localhost_ok')\n"
+        "try:\n"
+        "    socket.create_connection(('127.0.0.1', 1), timeout=1)\n"
+        "except OSError as e:\n"
+        "    if isinstance(e, PermissionError):\n"
+        "        raise\n"
+        "    print('ipv4_ok')\n"
+        "socket.create_connection(('127.0.0.1', 8790), timeout=1)\n"
+    )
+    rc, out = run(sess, body, {"CARLA_PROBE_PERCEPTION_ADDR": "localhost:1"})
+    assert "localhost_ok" in out and "ipv4_ok" in out and "denied" in out and rc != 0, out
+
+    conf = code_runner.Confinement([], [], allowed_addr=("localhost", 8790))
+    for host in ("127.0.0.1", "localhost", "::1"):
+        conf.check("socket.connect", (None, (host, 8790)))
+        conf.check("socket.getaddrinfo", (host, 8790, 0, 0, 0))
+    for bad_addr in (("127.0.0.1", 8791), ("localhost", 8791), ("::1", 8791), ("example.com", 8790)):
+        with pytest.raises(PermissionError, match="code tool: denied:"):
+            conf.check("socket.connect", (None, bad_addr))
+        with pytest.raises(PermissionError, match="code tool: denied:"):
+            conf.check("socket.getaddrinfo", (bad_addr[0], bad_addr[1], 0, 0, 0))
+
+
 def test_cv2_and_cv2_submodule_guards_with_mock(sess, monkeypatch):
     """Verify _guard_native_readers guards cv2 and cv2.cv2 regardless of OpenCV availability."""
     s, code = sess
@@ -227,6 +289,8 @@ def test_cv2_and_cv2_submodule_guards_with_mock(sess, monkeypatch):
             return True
         def load(self, *a, **k):
             return True
+        def __getitem__(self, key):
+            return f"val:{key}"
 
     def make_mod(name):
         m = types.ModuleType(name)
@@ -274,8 +338,13 @@ def test_cv2_and_cv2_submodule_guards_with_mock(sess, monkeypatch):
         with pytest.raises(PermissionError, match="code tool: denied:"):
             mod.FileStorage(secret, 0)
         with pytest.raises(PermissionError, match="code tool: denied:"):
+            mod.FileStorage(source=secret, flags=0)
+        with pytest.raises(PermissionError, match="code tool: denied:"):
             mod.FileStorage(str(s / "frames" / "w.yml"), mod.FILE_STORAGE_WRITE)
-        assert mod.FileStorage(str(code / "w.yml"), mod.FILE_STORAGE_WRITE) is not None
+        fs = mod.FileStorage(str(code / "w.yml"), mod.FILE_STORAGE_WRITE)
+        assert fs is not None and fs["cam"] == "val:cam"
+        with pytest.raises(PermissionError, match="code tool: denied:"):
+            fs.open(source=secret, flags=0)
         with pytest.raises(PermissionError, match="code tool: denied:"):
             mod.imwrite(secret, b"x")
         with pytest.raises(PermissionError, match="code tool: denied:"):
@@ -285,6 +354,16 @@ def test_cv2_and_cv2_submodule_guards_with_mock(sess, monkeypatch):
         cc = mod.CascadeClassifier()
         with pytest.raises(PermissionError, match="code tool: denied:"):
             cc.load(secret)
+
+
+def test_landlock_ro_paths_include_system_libs_and_resolver():
+    ro = set(code_runner._landlock_ro_paths(["/mock/frames"]))
+    for required in (
+        "/mock/frames",
+        "/usr/lib", "/usr/lib64", "/lib", "/lib64", "/usr/local/lib",
+        "/etc/ld.so.cache", "/etc/hosts", "/etc/nsswitch.conf", "/etc/resolv.conf",
+    ):
+        assert required in ro
 
 
 def test_landlock_helper_handles_host_cleanly(sess):
