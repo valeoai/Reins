@@ -158,6 +158,22 @@ def test_short_plan_at_speed_still_steers_and_preserves_endpoint():
     assert p[-1, 2] > 0.15
 
 
+@pytest.mark.parametrize("y_err", [0.05, 0.10])
+def test_motorway_stub_final_waypoint_does_not_swerve(y_err):
+    # At 22 m/s (min_step = 6.6 m), a final waypoint 0.4 m past the last thinned knot with 5-10 cm
+    # lateral rounding must NOT create a tiny stub segment causing 21-33 m/s^2 lateral jerk.
+    path = np.array([[0.0, 0.0], [7.0, 0.0], [14.0, 0.0], [21.0, 0.0], [28.0, 0.0], [28.4, y_err]])
+    s = al.speed_profile(22.0, 22.0)
+    p = al.poses_along(path, s, speed=22.0)
+    lateral_accel = np.abs(np.diff(np.unwrap(p[:, 2]))) / al.STEP_S * 22.0
+    assert lateral_accel.max() < 2.0
+    assert np.abs(np.degrees(p[:, 2])).max() < 2.0
+    assert abs(p[-1, 1]) < 1.5
+    # Endpoint is still preserved cleanly via replacement (at s ~ 28.4 m, y is near y_err).
+    at_end = al.poses_along(path, np.array([28.4]), speed=22.0)[0]
+    assert at_end[1] == pytest.approx(y_err, abs=0.02)
+
+
 def test_inside_curve_poses_along_does_not_clamp_tail_to_stop():
     # Tight left curve with ego offset to the inside (left) so rejoined curve arc length < fine.
     a = np.radians(np.arange(0, 91, 10))
@@ -344,13 +360,17 @@ def test_alpasim_cost_parses_claude_codex_gemini_and_guards_malformed(tmp_path):
         + json.dumps({"event": "advance_done", "t_wall": 14.5}) + "\n"
     )
 
-    # 2. Codex transcript (turn.completed)
+    # 2. Codex transcript (turn.completed, including cache_write_input_tokens / cache_creation_input_tokens)
     s_codex = tmp_path / "s_codex"
     s_codex.mkdir()
     (s_codex / "result.json").write_text(json.dumps({"status": "completed", "metrics": {"alpasim_score": 1.0}, "timing": {}}))
     (s_codex / "driver_transcript.jsonl").write_text(
-        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 50}}) + "\n"
-        + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 2000, "cached_input_tokens": 800, "output_tokens": 75}}) + "\n"
+        json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 1000, "cached_input_tokens": 400, "cache_write_input_tokens": 150, "output_tokens": 50,
+        }}) + "\n"
+        + json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 2000, "cached_input_tokens": 800, "cache_creation_input_tokens": 250, "output_tokens": 75,
+        }}) + "\n"
     )
 
     # 3. Gemini transcript (event == "result")
@@ -386,11 +406,21 @@ def test_alpasim_cost_parses_claude_codex_gemini_and_guards_malformed(tmp_path):
         capture_output=True, text=True, check=True,
     )
     assert "1,234 input" in p.stdout
+    assert "driver 0 s" not in p.stdout
     assert "(42)" in p.stdout
-    assert "3,000 input, 1,200 cache read" in p.stdout
+    assert "3,000 input, 1,200 cache read, 400 cache write" in p.stdout
     assert "900 input, 300 cache read" in p.stdout
     # Mean over 0.8, 1.0, 0.6 = 0.800 (3 scored; corrupt, failed 0.0, and bool excluded)
     assert "summary: 4/6 completed, mean score 0.800 (3 scored)" in p.stdout
+
+    # Verify --json exposes driver_s: None for Claude duration_ms: None and Codex cache_write: 400
+    pj = subprocess.run(
+        [sys.executable, "tools/alpasim_cost.py", "--json", str(s_claude), str(s_codex)],
+        capture_output=True, text=True, check=True,
+    )
+    rows = json.loads(pj.stdout)
+    assert rows[0]["driver_s"] is None and rows[0]["api_s"] is None
+    assert rows[1]["tokens"]["cache_write"] == 400
 
 
 def test_alpasim_helpers_handle_missing_data(tmp_path):

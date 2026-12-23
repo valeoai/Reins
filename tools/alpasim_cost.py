@@ -43,11 +43,13 @@ def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
     claude = next((r for r in reversed(transcript) if r.get("type") == "result"), None)
     if claude is not None:
         u = claude.get("usage") if isinstance(claude.get("usage"), dict) else {}
+        dur_ms = claude.get("duration_ms")
+        api_ms = claude.get("duration_api_ms")
         return {
             "cost_usd": claude.get("total_cost_usd"),
             "turns": claude.get("num_turns"),
-            "driver_s": round((claude.get("duration_ms") or 0) / 1000),
-            "api_s": round((claude.get("duration_api_ms") or 0) / 1000),
+            "driver_s": round(dur_ms / 1000) if _is_finite_number(dur_ms) else None,
+            "api_s": round(api_ms / 1000) if _is_finite_number(api_ms) else None,
             "tokens": {
                 "input": u.get("input_tokens"),
                 "cache_read": u.get("cache_read_input_tokens"),
@@ -59,7 +61,7 @@ def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
     # Codex CLI (`codex exec --json`): one or more rows with type == "turn.completed"
     codex_turns = [r for r in transcript if r.get("type") == "turn.completed"]
     if codex_turns:
-        inp = cache_read = out_tok = 0
+        inp = cache_read = cache_write = out_tok = 0
         has_usage = False
         for r in codex_turns:
             u = r.get("usage") if isinstance(r.get("usage"), dict) else {}
@@ -67,6 +69,7 @@ def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
                 has_usage = True
                 inp += int(u.get("input_tokens") or 0)
                 cache_read += int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0)
+                cache_write += int(u.get("cache_write_input_tokens") or u.get("cache_creation_input_tokens") or 0)
                 out_tok += int(u.get("output_tokens") or 0)
         return {
             "cost_usd": None,
@@ -76,7 +79,7 @@ def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
             "tokens": {
                 "input": inp if has_usage else None,
                 "cache_read": cache_read if has_usage else None,
-                "cache_write": 0 if has_usage else None,
+                "cache_write": cache_write if has_usage else None,
                 "output": out_tok if has_usage else None,
             },
         }

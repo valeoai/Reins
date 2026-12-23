@@ -190,3 +190,44 @@ def test_hue_bands_have_no_gap_between_amber_and_green(lights):
         for lo, hi in bands:
             covered.update(range(lo, hi + 1))
     assert set(range(33, 40)).issubset(covered)
+
+
+def test_off_image_bboxes_are_skipped_in_scan_and_sheet(lights, monkeypatch, tmp_path):
+    import json
+
+    frame = tmp_path / "frame_00000"
+    frame.mkdir()
+    cam = {"mount": {"x": 0.0, "y": 0.0, "z": 1.4, "roll": 0, "pitch": 0, "yaw": 0},
+           "intrinsics": {"full_jpg": {"width": 120, "height": 100, "fx": 240.0, "fy": 240.0, "cx": 60.0, "cy": 50.0}}}
+    (tmp_path / "cameras.json").write_text(json.dumps({"cameras": {c: cam for c in lights.CAMS}}))
+    img = np.full((100, 120, 3), 160, np.uint8)
+    for c in lights.CAMS:
+        cv2.imwrite(str(frame / f"{c}_full.jpg"), img)
+
+    # sheet() must skip completely off-image boxes instead of clamping them into 1x1 corner crops
+    off_image = [
+        {"cam": "CAM_TELE", "bbox": [-30, -20, -5, -2], "state": "red", "fwd": 20.0},
+        {"cam": "CAM_TELE", "bbox": [125, 105, 140, 120], "state": "green", "fwd": 25.0},
+        {"cam": "CAM_TELE", "bbox": [40, 40, 20, 50], "state": "amber", "fwd": 30.0},
+    ]
+    assert lights.sheet(str(frame), off_image, out=str(tmp_path / "empty.png")) is None
+
+    # scan() must also skip completely off-image boxes even when the mask has valid pixels
+    class Service:
+        def segment(self, path, prompts):
+            labels = np.zeros((100, 120), np.int32)
+            out = []
+            if "CAM_TELE" in path:
+                labels[10:20, 50:60] = 1
+                labels[10:20, 65:75] = 2
+                out = [
+                    {"id": 1, "label": "traffic light", "score": 0.9, "bbox": [-30, -20, -5, -2]},
+                    {"id": 2, "label": "traffic light", "score": 0.9, "bbox": [125, 105, 140, 120]},
+                ]
+            return labels, out
+
+        def depth(self, path, f_px):
+            return np.full((100, 120), 20.0, np.float32)
+
+    monkeypatch.setattr(lights._objects, "_client", lambda: Service())
+    assert lights.scan(str(frame)) == []

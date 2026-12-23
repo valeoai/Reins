@@ -41,8 +41,13 @@ BEV_NAMES = ["background", "road", "walkway", "centerline", "obstacle", "vehicle
 MAX_BODY_BYTES = 50 * 1024 * 1024
 
 
+def _hydra_quote(value: str) -> str:
+    """Wrap a path in a Hydra single-quoted literal, escaping backslashes and single quotes."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
 def _load_config(checkpoint: str):
-    """Load and finalize the FlexFuser evaluation config without interpolating raw paths into Hydra strings."""
+    """Load and finalize the FlexFuser evaluation config with safely escaped Hydra overrides."""
     ckpt = Path(checkpoint).resolve()
     rig = ckpt.parent / "sensor_rig_nurec.yaml"
     if not ckpt.is_file():
@@ -52,23 +57,18 @@ def _load_config(checkpoint: str):
     if "${" in str(ckpt) or "${" in str(rig):
         raise ValueError(f"FlexFuser path must not contain OmegaConf interpolation syntax: {ckpt}")
 
-    from contextlib import nullcontext
     from hydra import compose, initialize_config_dir
     from py123d_garage.common.config_help import CONFIG_PATH, finalize_evaluation, register_schema
     from py123d_garage.config.schema.evaluation.alpasim_config import AlpasimBenchmarkConfig
 
-    try:
-        from omegaconf import open_dict
-    except ImportError:
-        open_dict = nullcontext
-
+    overrides = [
+        f"policy_config.evaluation_checkpoint_files=[{_hydra_quote(str(ckpt))}]",
+        f"policy_config.evaluation_sensor_rig_file={_hydra_quote(str(rig))}",
+    ]
     register_schema("evaluate_alpasim", AlpasimBenchmarkConfig)
     with initialize_config_dir(config_dir=str(CONFIG_PATH), version_base=None):
-        cfg = compose(config_name="evaluate_alpasim", overrides=[])
-    with open_dict(cfg):
-        cfg.policy_config.evaluation_checkpoint_files = [str(ckpt)]
-        cfg.policy_config.evaluation_sensor_rig_file = str(rig)
-    config = finalize_evaluation(cfg, AlpasimBenchmarkConfig, [])
+        cfg = compose(config_name="evaluate_alpasim", overrides=list(overrides))
+    config = finalize_evaluation(cfg, AlpasimBenchmarkConfig, list(overrides))
     return ckpt, config
 
 
@@ -118,6 +118,10 @@ class FlexFuser:
         start = pb.DriveSessionRequest.FromString(base64.b64decode(body["session"]))
         start.session_uuid = sid
         with self.lock:
+            dev = getattr(self, "device", "")
+            if dev and dev.startswith("cuda:"):
+                import torch
+                torch.cuda.set_device(dev)
             self._predictions = None
             try:
                 self.driver.start_session(start, ctx)

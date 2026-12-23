@@ -103,6 +103,25 @@ def test_centrelines_quadratic_fit_on_gentle_curve_and_rejects_y_fork(scene):
     assert scene.centrelines(no_cl)["n_lines"] == 0
 
 
+def test_centrelines_far_field_uses_linear_fit_not_quadratic(scene):
+    # Far-field only (fwd 10..24 m, e.g. occluded by lead car) with 0.25 m quantization noise.
+    # Quadratic extrapolation back to fwd=0 would blow up left0; linear fallback must be used.
+    s = {"labels": np.zeros((256, 256), np.int8), "classes": CLASSES,
+         "fwd_min": -1.5, "left_min": -32.0, "px_per_m": 4.0, "objects": []}
+    rng = np.random.default_rng(7)
+    for r in range(256):
+        f = (r + 0.5) / 4.0 - 1.5
+        if 10.0 <= f <= 24.0:
+            left = 0.0 + float(rng.normal(0.0, 0.15))
+            c = int((left + 32.0) * 4.0)
+            s["labels"][r, c] = 3
+    lane = scene.centrelines(s)
+    assert lane["n_lines"] == 1
+    assert lane["lines"][0]["fwd_from"] >= 10.0
+    assert lane["lines"][0]["curvature"] == 0.0
+    assert abs(lane["lines"][0]["left0"]) < 0.35
+
+
 def test_scene_post_guards_missing_input_and_non_dict(scene, tmp_path, monkeypatch):
     assert scene.HTTP_TIMEOUT_S < 120
     monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "127.0.0.1:9")
@@ -125,12 +144,13 @@ def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, 
 
     from reins import flexfuser_server as ff
 
-    # 1. _load_config checks existence upfront, rejects ${...}, and passes empty overrides to Hydra
+    # 1. _load_config checks existence upfront, rejects ${...}, escapes Hydra overrides,
+    # and passes overrides to BOTH compose() and finalize_evaluation()
     missing = tmp_path / "missing.pth"
     with pytest.raises(FileNotFoundError):
         ff._load_config(str(missing))
 
-    weird_dir = tmp_path / "dir'with,brackets[1]"
+    weird_dir = tmp_path / "dir'with\\and,brackets[1]"
     weird_dir.mkdir()
     ckpt = weird_dir / "model.pth"
     ckpt.write_bytes(b"ckpt")
@@ -139,21 +159,20 @@ def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, 
     rig = weird_dir / "sensor_rig_nurec.yaml"
     rig.write_text("rig: test\n")
 
-    seen_overrides = []
-    try:
-        from omegaconf import OmegaConf
-        fake_cfg = OmegaConf.create({
-            "policy_config": {"evaluation_checkpoint_files": [], "evaluation_sensor_rig_file": ""},
-        })
-        OmegaConf.set_struct(fake_cfg, True)
-    except ImportError:
-        fake_cfg = types.SimpleNamespace(policy_config=types.SimpleNamespace(
-            evaluation_checkpoint_files=[], evaluation_sensor_rig_file="",
-        ))
+    seen_compose_overrides = []
+    seen_finalize_overrides = []
+    fake_cfg = types.SimpleNamespace(policy_config=types.SimpleNamespace(
+        evaluation_checkpoint_files=[], evaluation_sensor_rig_file="",
+    ))
 
     def fake_compose(config_name, overrides=None):
-        seen_overrides.append(list(overrides or []))
+        seen_compose_overrides.append(list(overrides or []))
         return fake_cfg
+
+    def fake_finalize(cfg, schema, ov):
+        seen_finalize_overrides.append(list(ov or []))
+        assert ov, "finalize_evaluation must receive non-empty overrides so config.yaml cannot clobber paths"
+        return cfg
 
     monkeypatch.setitem(sys.modules, "hydra", types.SimpleNamespace(
         compose=fake_compose,
@@ -164,7 +183,7 @@ def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, 
     monkeypatch.setitem(sys.modules, "py123d_garage.common.config_help", types.SimpleNamespace(
         CONFIG_PATH="/fake",
         register_schema=lambda name, schema: None,
-        finalize_evaluation=lambda cfg, schema, ov: cfg,
+        finalize_evaluation=fake_finalize,
     ))
     monkeypatch.setitem(sys.modules, "py123d_garage.config", types.ModuleType("py123d_garage.config"))
     monkeypatch.setitem(sys.modules, "py123d_garage.config.schema", types.ModuleType("py123d_garage.config.schema"))
@@ -175,9 +194,16 @@ def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, 
 
     got_ckpt, got_cfg = ff._load_config(str(ckpt))
     assert got_ckpt == ckpt.resolve()
-    assert seen_overrides == [[]]
-    assert list(got_cfg.policy_config.evaluation_checkpoint_files) == [str(ckpt.resolve())]
-    assert got_cfg.policy_config.evaluation_sensor_rig_file == str(rig.resolve())
+    assert got_cfg is fake_cfg
+    expected_ckpt_q = "'" + str(ckpt.resolve()).replace("\\", "\\\\").replace("'", "\\'") + "'"
+    expected_rig_q = "'" + str(rig.resolve()).replace("\\", "\\\\").replace("'", "\\'") + "'"
+    expected_overrides = [
+        f"policy_config.evaluation_checkpoint_files=[{expected_ckpt_q}]",
+        f"policy_config.evaluation_sensor_rig_file={expected_rig_q}",
+    ]
+    assert "\\'" in expected_ckpt_q and "\\\\" in expected_ckpt_q
+    assert seen_compose_overrides == [expected_overrides]
+    assert seen_finalize_overrides == [expected_overrides]
 
     interp_dir = tmp_path / "${oc.env:HOME}"
     interp_dir.mkdir()
@@ -255,6 +281,33 @@ def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, 
     assert out["boxes"][0]["fwd"] == pytest.approx(8.5)       # 40/4 + 0 - 1.5
     labels = np.load(io.BytesIO(base64.b64decode(out["bev"]["labels_npy_b64"])), allow_pickle=False)
     assert labels.shape == (8, 6) and labels[5, 2] == 3       # transposed to [fwd, left]
+
+    # 2b. FlexFuser.scene() sets thread-local CUDA device on worker threads when device == "cuda:N"
+    cuda_events = []
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(set_device=lambda dev: cuda_events.append((threading.get_ident(), "set_device", dev)))
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    orig_replan = srv.driver._replan
+
+    def recording_replan(*a, **kw):
+        cuda_events.append((threading.get_ident(), "replan", srv.device))
+        return orig_replan(*a, **kw)
+
+    srv.driver._replan = recording_replan
+    srv.device = "cuda:1"
+    worker_tid = []
+
+    def _run_in_worker():
+        worker_tid.append(threading.get_ident())
+        srv.scene({"session": b64, "egomotion": [b64], "images": [b64], "time_us": 100, "rig_to_centre_m": 1.5})
+
+    wt = threading.Thread(target=_run_in_worker)
+    wt.start()
+    wt.join()
+    assert cuda_events == [(worker_tid[0], "set_device", "cuda:1"), (worker_tid[0], "replan", "cuda:1")]
+    srv.device = ""
+    srv.driver._replan = orig_replan
 
     # 3. HTTP handler checks: /health, path validation, Content-Length bounds, empty {} KeyError compat
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), ff.make_handler(srv))

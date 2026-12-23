@@ -122,8 +122,12 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarr
     for p in path[1:]:
         if np.linalg.norm(p - pts[-1]) > min_step:      # a 5 cm kink over 3 m is a jerk at 80 km/h
             pts.append(p)
-    if np.linalg.norm(path[-1] - pts[-1]) > 0.3:
-        pts.append(path[-1])
+    if len(pts) >= 2:
+        rem = float(np.linalg.norm(path[-1] - pts[-1]))
+        if rem > 0.5 * min_step:
+            pts.append(path[-1])
+        elif rem > 0.3 and np.linalg.norm(path[-1] - pts[-2]) > min_step:
+            pts[-1] = path[-1]
     if len(pts) < 2:
         if np.linalg.norm(path[-1] - path[0]) > 1e-3:
             pts = [path[0], path[-1]]

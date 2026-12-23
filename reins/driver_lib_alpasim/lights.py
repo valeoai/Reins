@@ -141,10 +141,10 @@ def scan(frame_dir: str, min_score: float = 0.5) -> List[Dict]:
                 continue
             fwd, left, up = (float(x) for x in np.median(cam.point_at_depth(u[good], v[good], z[good]), axis=0))
             x0, y0, x1, y1 = (int(b) for b in s["bbox"])
+            if x1 < 0 or y1 < 0 or x0 >= iw or y0 >= ih or x1 < x0 or y1 < y0:
+                continue
             x0, x1 = max(0, min(x0, iw - 1)), max(0, min(x1, iw - 1))
             y0, y1 = max(0, min(y0, ih - 1)), max(0, min(y1, ih - 1))
-            if x1 < x0 or y1 < y0:
-                continue
             box = (slice(y0, y1 + 1), slice(x0, x1 + 1))
             # the lamp glows past its mask's edge and masks leave it out when it is bright: fill the mask
             filled = cv2.morphologyEx(m[box].astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool)
@@ -209,10 +209,10 @@ def sheet(frame_dir: str, found: List[Dict], out: Optional[str] = None, tile: in
             continue
         ih, iw = img.shape[:2]
         x0, y0, x1, y1 = (int(b) for b in o["bbox"])
+        if x1 < 0 or y1 < 0 or x0 >= iw or y0 >= ih or x1 < x0 or y1 < y0:
+            continue
         x0, x1 = max(0, min(x0, iw - 1)), max(0, min(x1, iw - 1))
         y0, y1 = max(0, min(y0, ih - 1)), max(0, min(y1, ih - 1))
-        if x1 < x0 or y1 < y0:
-            continue
         r = max(1, int(max(x1 - x0, y1 - y0) * 0.9) + 6)
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         c = cv2.copyMakeBorder(img, r, r, r, r, cv2.BORDER_CONSTANT)[cy:cy + 2 * r, cx:cx + 2 * r]

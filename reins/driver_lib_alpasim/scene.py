@@ -115,7 +115,7 @@ def centrelines(s: Dict, fwd_from: float = 2.0, fwd_to: float = 25.0) -> Dict:
         left = (cols + 0.5) / s["px_per_m"] + s["left_min"]
         if np.ptp(f) < 6.0:
             continue
-        deg = 2 if (np.ptp(f) > 8.0 and len(np.unique(rows)) >= 3) else 1
+        deg = 2 if (f.min() <= 6.0 and np.ptp(f) > 8.0 and len(np.unique(rows)) >= 3) else 1
         co = np.polyfit(f, left, deg)
         rmse = float(np.sqrt(np.mean((left - np.polyval(co, f)) ** 2)))
         if rmse > MAX_CENTRELINE_RMSE_M:
