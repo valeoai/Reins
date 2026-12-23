@@ -3,23 +3,33 @@
 
     python tools/alpasim_cost.py SESSION_DIR... [--json]
 
-The dollars are Claude Code's own total (API-equivalent; a subscription run is not invoiced). Wall
-time splits into the simulator advancing (commands.jsonl: an advancing command to its advance_done)
-and the driver: thinking, reading images, running scripts. Stdlib only.
+The dollars are the agent CLI's reported total when available (e.g. Claude Code API-equivalent; a
+subscription run is not invoiced). Wall time splits into the simulator advancing (commands.jsonl: an
+advancing command to its advance_done) and the driver: thinking, reading images, running scripts.
+Stdlib only.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def _rows(path: Path) -> List[Dict[str, Any]]:
     if not path.is_file():
         return []
     out = []
-    for line in path.read_text().splitlines():
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    for line in text.splitlines():
         try:
             out.append(json.loads(line))
         except json.JSONDecodeError:
@@ -27,28 +37,138 @@ def _rows(path: Path) -> List[Dict[str, Any]]:
     return [r for r in out if isinstance(r, dict)]
 
 
+def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Extract cost, turns, duration and token counts from Claude, Codex or Gemini JSONL transcripts."""
+    # Claude Code: final row with type == "result"
+    claude = next((r for r in reversed(transcript) if r.get("type") == "result"), None)
+    if claude is not None:
+        u = claude.get("usage") if isinstance(claude.get("usage"), dict) else {}
+        dur_ms = claude.get("duration_ms")
+        api_ms = claude.get("duration_api_ms")
+        return {
+            "cost_usd": claude.get("total_cost_usd"),
+            "turns": claude.get("num_turns"),
+            "driver_s": round(dur_ms / 1000) if _is_finite_number(dur_ms) else None,
+            "api_s": round(api_ms / 1000) if _is_finite_number(api_ms) else None,
+            "tokens": {
+                "input": u.get("input_tokens"),
+                "cache_read": u.get("cache_read_input_tokens"),
+                "cache_write": u.get("cache_creation_input_tokens"),
+                "output": u.get("output_tokens"),
+            },
+        }
+
+    # Codex CLI (`codex exec --json`): one or more rows with type == "turn.completed"
+    codex_turns = [r for r in transcript if r.get("type") == "turn.completed"]
+    if codex_turns:
+        inp = cache_read = cache_write = out_tok = 0
+        has_usage = False
+        for r in codex_turns:
+            u = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+            if u:
+                has_usage = True
+                inp += int(u.get("input_tokens") or 0)
+                cache_read += int(u.get("cached_input_tokens") or u.get("cache_read_input_tokens") or 0)
+                cache_write += int(u.get("cache_write_input_tokens") or u.get("cache_creation_input_tokens") or 0)
+                out_tok += int(u.get("output_tokens") or 0)
+        return {
+            "cost_usd": None,
+            "turns": len(codex_turns),
+            "driver_s": None,
+            "api_s": None,
+            "tokens": {
+                "input": inp if has_usage else None,
+                "cache_read": cache_read if has_usage else None,
+                "cache_write": cache_write if has_usage else None,
+                "output": out_tok if has_usage else None,
+            },
+        }
+
+    # Gemini / Antigravity CLI (`agy --output-format stream-json`): final row with event == "result"
+    gemini = next((r for r in reversed(transcript) if r.get("event") == "result"), None)
+    if gemini is not None:
+        res_obj = gemini.get("result") if isinstance(gemini.get("result"), dict) else {}
+        u = (res_obj.get("usage") if isinstance(res_obj.get("usage"), dict) else None) or (
+            gemini.get("usage") if isinstance(gemini.get("usage"), dict) else {}
+        )
+        stats = (res_obj.get("stats") if isinstance(res_obj.get("stats"), dict) else None) or (
+            gemini.get("stats") if isinstance(gemini.get("stats"), dict) else {}
+        )
+
+        def _first(*vals):
+            for v in vals:
+                if v is not None:
+                    return v
+            return None
+
+        dur_ms = _first(res_obj.get("duration_ms"), gemini.get("duration_ms"), stats.get("duration_ms"))
+        api_ms = _first(res_obj.get("duration_api_ms"), gemini.get("duration_api_ms"), stats.get("duration_api_ms"))
+        turns = _first(res_obj.get("num_turns"), gemini.get("num_turns"), stats.get("num_turns"))
+        if turns is None:
+            tool_done = sum(
+                1 for r in transcript
+                if r.get("event") == "step_update"
+                and isinstance(r.get("step_update"), dict)
+                and r["step_update"].get("step_type") == "tool"
+                and r["step_update"].get("state") == "DONE"
+            )
+            turns = tool_done or None
+        return {
+            "cost_usd": _first(res_obj.get("total_cost_usd"), gemini.get("total_cost_usd"), stats.get("total_cost_usd")),
+            "turns": turns,
+            "driver_s": round((dur_ms or 0) / 1000) if dur_ms is not None else None,
+            "api_s": round((api_ms or 0) / 1000) if api_ms is not None else None,
+            "tokens": {
+                "input": _first(u.get("input_tokens"), u.get("prompt_tokens"), u.get("promptTokenCount"), stats.get("input_tokens")),
+                "cache_read": _first(u.get("cache_read_input_tokens"), u.get("cached_tokens"), u.get("cached_input_tokens"),
+                                     u.get("cachedContentTokenCount"), stats.get("cached")),
+                "cache_write": _first(u.get("cache_creation_input_tokens"), 0 if u or stats else None),
+                "output": _first(u.get("output_tokens"), u.get("candidates_tokens"), u.get("candidatesTokenCount"), stats.get("output_tokens")),
+            },
+        }
+
+    return {}
+
+
 def collect(s: Path) -> Dict[str, Any]:
-    res = json.loads((s / "result.json").read_text()) if (s / "result.json").is_file() else {}
-    m, t = res.get("metrics") or {}, res.get("timing") or {}
+    res: Dict[str, Any] = {}
+    result_path = s / "result.json"
+    if result_path.is_file():
+        try:
+            loaded = json.loads(result_path.read_text())
+            if isinstance(loaded, dict):
+                res = loaded
+            else:
+                res = {"status": "corrupt result.json"}
+        except (json.JSONDecodeError, OSError):
+            res = {"status": "corrupt result.json"}
+    m = res.get("metrics") if isinstance(res.get("metrics"), dict) else {}
+    t = res.get("timing") if isinstance(res.get("timing"), dict) else {}
     out: Dict[str, Any] = {"session": s.name, "status": res.get("status"), "score": m.get("alpasim_score"),
                            "failure": m.get("alpasim_failure"), "timing": t}
     transcript = _rows(s / "driver_transcript.jsonl")
-    final = next((r for r in reversed(transcript) if r.get("type") == "result"), None)
-    if final:
-        u = final.get("usage") or {}
-        out.update(cost_usd=final.get("total_cost_usd"), turns=final.get("num_turns"),
-                   driver_s=round(final.get("duration_ms", 0) / 1000), api_s=round(final.get("duration_api_ms", 0) / 1000),
-                   tokens={"input": u.get("input_tokens"), "cache_read": u.get("cache_read_input_tokens"),
-                           "cache_write": u.get("cache_creation_input_tokens"), "output": u.get("output_tokens")})
+    out.update(_parse_transcript(transcript))
     advance, start = 0.0, None
     for r in _rows(s / "commands.jsonl"):
+        t_wall = r.get("t_wall")
+        if not _is_finite_number(t_wall):
+            continue
         if r.get("advancing"):
-            start = r["t_wall"]
+            start = float(t_wall)
         elif r.get("event") == "advance_done" and start is not None:
-            advance, start = advance + r["t_wall"] - start, None
+            if float(t_wall) >= start:
+                advance += float(t_wall) - start
+            start = None
     out["sim_advance_s"] = round(advance)
     out["decisions"] = sum(1 for r in _rows(s / "decisions.jsonl") if "why" in r)
     return out
+
+
+def _valid_completed_score(r: Dict[str, Any]) -> Optional[float]:
+    if r.get("status") != "completed":
+        return None
+    score = r.get("score")
+    return float(score) if _is_finite_number(score) else None
 
 
 def main() -> int:
@@ -61,18 +181,29 @@ def main() -> int:
         print(json.dumps(rows, indent=1))
         return 0
     for r in rows:
-        print(f"{r['session']}: {r['status']}, score {r['score']}{' (' + r['failure'] + ')' if r.get('failure') else ''}")
-        if r.get("cost_usd") is not None:
-            tok = r["tokens"]
-            print(f"  ${r['cost_usd']:.2f}, {r['decisions']} decisions (${r['cost_usd'] / max(r['decisions'], 1):.2f} each), {r['turns']} turns; "
-                  f"tokens: {tok['cache_read'] or 0:,} cache read, {tok['cache_write'] or 0:,} cache write, {tok['output'] or 0:,} output")
-            print(f"  driver {r['driver_s']} s, of which the simulator advancing {r['sim_advance_s']} s")
+        fail = f" ({r['failure']})" if r.get("failure") is not None and r.get("failure") != "" else ""
+        print(f"{r['session']}: {r['status']}, score {r['score']}{fail}")
+        tok = r.get("tokens")
+        if r.get("cost_usd") is not None and _is_finite_number(r.get("cost_usd")):
+            tok = tok or {}
+            print(f"  ${r['cost_usd']:.2f}, {r['decisions']} decisions (${r['cost_usd'] / max(r['decisions'], 1):.2f} each), {r.get('turns')} turns; "
+                  f"tokens: {tok.get('input') or 0:,} input, {tok.get('cache_read') or 0:,} cache read, "
+                  f"{tok.get('cache_write') or 0:,} cache write, {tok.get('output') or 0:,} output")
+            if r.get("driver_s") is not None:
+                print(f"  driver {r['driver_s']} s, of which the simulator advancing {r['sim_advance_s']} s")
+        elif tok is not None or r.get("turns") is not None:
+            tok = tok or {}
+            print(f"  {r['decisions']} decisions, {r.get('turns')} turns; "
+                  f"tokens: {tok.get('input') or 0:,} input, {tok.get('cache_read') or 0:,} cache read, "
+                  f"{tok.get('cache_write') or 0:,} cache write, {tok.get('output') or 0:,} output")
+            if r.get("driver_s") is not None:
+                print(f"  driver {r['driver_s']} s, of which the simulator advancing {r['sim_advance_s']} s")
         print(f"  simulator: {json.dumps(r['timing'])}")
     if len(rows) > 1:
-        scores = [r["score"] for r in rows if isinstance(r.get("score"), (int, float))]
+        scores = [s for r in rows if (s := _valid_completed_score(r)) is not None]
         done = sum(1 for r in rows if r.get("status") == "completed")
         mean = f"{sum(scores) / len(scores):.3f}" if scores else "n/a"
-        costs = [r["cost_usd"] for r in rows if isinstance(r.get("cost_usd"), (int, float))]
+        costs = [float(r["cost_usd"]) for r in rows if _is_finite_number(r.get("cost_usd"))]
         cost_str = f", mean ${sum(costs) / len(costs):.2f}" if costs else ""
         print(f"summary: {done}/{len(rows)} completed, mean score {mean} ({len(scores)} scored){cost_str}")
     return 0

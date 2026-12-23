@@ -41,7 +41,7 @@ MAX_GLOW_PX, MIN_GLOW_ELEV_DEG = 40, 2.0  # a "red / green light" bigger or lowe
 MIN_UP_M, MAX_UP_M = 1.6, 12.0          # below: tail lights and reflections. Above: not a traffic light, but
 FAR_M, MAX_ELEV_DEG = 40.0, 12.0         # far depths run long, at night above all: past FAR_M use the angle instead
 # OpenCV hue (0-180). "Green" lamps are blue-green, so the band runs well past pure green (60).
-HUES = {"red": ((0, 10), (165, 180)), "amber": ((11, 32),), "green": ((40, 105),)}
+HUES = {"red": ((0, 10), (165, 180)), "amber": ((11, 36),), "green": ((37, 105),)}
 
 
 def lamp_state(bgr: np.ndarray, mask: np.ndarray) -> Dict:
@@ -74,6 +74,9 @@ def lamp_state(bgr: np.ndarray, mask: np.ndarray) -> Dict:
             spot = comp == k
             ring = cv2.dilate(spot.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=max(2, int(0.4 * max(w, t))))
             ring = (ring > 0) & ~cv2.dilate(spot.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+            ring_in = ring & mask
+            if ring_in.sum() >= 4:
+                ring = ring_in
             if ring.sum() < 4:
                 continue
             level = float(np.median(v[spot]))
@@ -111,7 +114,11 @@ def scan(frame_dir: str, min_score: float = 0.5) -> List[Dict]:
     """Traffic lights ahead, nearest first."""
     pc, cams, out = _objects._client(), _camera.load(frame_dir), []
     sky = cv2.imread(os.path.join(frame_dir, "CAM_LIGHTS_full.jpg"), cv2.IMREAD_GRAYSCALE)
-    night = sky is not None and float(np.median(sky[: sky.shape[0] // 2])) < NIGHT_V
+    night = False
+    if sky is not None:
+        upper = sky[: sky.shape[0] // 2]
+        valid = upper[upper > 0]
+        night = bool(valid.size == 0 or float(np.median(valid)) < NIGHT_V)
     for name in CAMS:
         cam = cams.get(name)
         if cam is None or not os.path.exists(cam.image_path(frame_dir)):
@@ -134,10 +141,10 @@ def scan(frame_dir: str, min_score: float = 0.5) -> List[Dict]:
                 continue
             fwd, left, up = (float(x) for x in np.median(cam.point_at_depth(u[good], v[good], z[good]), axis=0))
             x0, y0, x1, y1 = (int(b) for b in s["bbox"])
+            if x1 < 0 or y1 < 0 or x0 >= iw or y0 >= ih or x1 < x0 or y1 < y0:
+                continue
             x0, x1 = max(0, min(x0, iw - 1)), max(0, min(x1, iw - 1))
             y0, y1 = max(0, min(y0, ih - 1)), max(0, min(y1, ih - 1))
-            if x1 < x0 or y1 < y0:
-                continue
             box = (slice(y0, y1 + 1), slice(x0, x1 + 1))
             # the lamp glows past its mask's edge and masks leave it out when it is bright: fill the mask
             filled = cv2.morphologyEx(m[box].astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool)
@@ -150,24 +157,28 @@ def scan(frame_dir: str, min_score: float = 0.5) -> List[Dict]:
                 lamp = glow_state(img[box])
             if s["label"] in ("red light", "green light") and (
                     max(x1 - x0, y1 - y0) > MAX_GLOW_PX or elevation < MIN_GLOW_ELEV_DEG
-                    or not 0.6 <= (x1 - x0 + 1) / (y1 - y0 + 1) <= 1.6 or m.sum() < 0.55 * m[box].size    # not round
+                    or not 0.6 <= (x1 - x0 + 1) / (y1 - y0 + 1) <= 1.6 or m[box].sum() < 0.55 * m[box].size    # not round
                     or not s["label"].startswith(lamp["state"])):
                 continue
             out.append({**lamp, "night": night, "fwd": round(fwd, 1), "left": round(left, 1), "up": round(up, 1),
                         "bearing_deg": round(math.degrees(math.atan2(ray[1], ray[0])), 1),
                         "elevation_deg": round(elevation, 1),
-                        "score": s["score"], "cam": name, "bbox": [int(b) for b in s["bbox"]]})
+                        "score": s["score"], "cam": name, "bbox": [x0, y0, x1, y1]})
     return _merge(out)
 
 
 def _merge(found: List[Dict]) -> List[Dict]:
-    """One entry per light seen in both views: the telephoto's, which has more pixels on it."""
-    tele = [o for o in found if o["cam"] == CAMS[0]]
-    kept = list(tele)
-    for o in found:
-        if o["cam"] != CAMS[0] and not any(abs(o["bearing_deg"] - t["bearing_deg"]) < 1.0
-                                           and abs(o["elevation_deg"] - t["elevation_deg"]) < 1.5 for t in tele):
-            kept.append(o)
+    """One entry per light: deduplicate overlapping detections within a view and across views,
+    preferring the telephoto camera (more pixels), then known lamp state and higher score."""
+    def _rank(o: Dict):
+        return (0 if o["cam"] == CAMS[0] else 1, 0 if o.get("state") != "unknown" else 1, -float(o.get("score", 0.0)))
+
+    kept: List[Dict] = []
+    for o in sorted(found, key=_rank):
+        if any(abs(o["bearing_deg"] - k["bearing_deg"]) < 1.0
+               and abs(o["elevation_deg"] - k["elevation_deg"]) < 1.5 for k in kept):
+            continue
+        kept.append(o)
     kept.sort(key=lambda o: math.hypot(o["fwd"], o["left"]))
     return kept
 
@@ -185,16 +196,24 @@ def describe(found: List[Dict]) -> str:
 
 
 def sheet(frame_dir: str, found: List[Dict], out: Optional[str] = None, tile: int = 180) -> Optional[str]:
-    """Every light enlarged side by side, numbered as in describe(). None when there are none."""
+    """Up to 12 nearest lights enlarged side by side, numbered as in describe(). None when there are none."""
     if not found:
         return None
     tiles, images = [], {}
     for i, o in enumerate(found[:12]):
-        img = images.setdefault(o["cam"], cv2.imread(os.path.join(frame_dir, f"{o['cam']}_full.jpg")))
+        cam = o["cam"]
+        if cam not in images:
+            images[cam] = cv2.imread(os.path.join(frame_dir, f"{cam}_full.jpg"))
+        img = images[cam]
         if img is None:
             continue
+        ih, iw = img.shape[:2]
         x0, y0, x1, y1 = (int(b) for b in o["bbox"])
-        r = int(max(x1 - x0, y1 - y0) * 0.9) + 6
+        if x1 < 0 or y1 < 0 or x0 >= iw or y0 >= ih or x1 < x0 or y1 < y0:
+            continue
+        x0, x1 = max(0, min(x0, iw - 1)), max(0, min(x1, iw - 1))
+        y0, y1 = max(0, min(y0, ih - 1)), max(0, min(y1, ih - 1))
+        r = max(1, int(max(x1 - x0, y1 - y0) * 0.9) + 6)
         cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
         c = cv2.copyMakeBorder(img, r, r, r, r, cv2.BORDER_CONSTANT)[cy:cy + 2 * r, cx:cx + 2 * r]
         c = cv2.resize(c, (tile, tile), interpolation=cv2.INTER_CUBIC)

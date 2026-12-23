@@ -60,8 +60,13 @@ def speed_profile(v0: float, v_target: float, a0: float = 0.0, accel: float = AC
     """Distance driven after 1..n steps, from v0 towards v_target, the acceleration building up from the
     car's own (a0) at JERK_MPS3. Full braking at once is a trajectory no car can follow: it runs past the
     poses and the controller turns the car to get back to them (2026-12-10: 6 deg at 14 m/s)."""
+    for name, val in (("v0", v0), ("v_target", v_target), ("a0", a0), ("accel", accel), ("brake", brake), ("dt", dt)):
+        if not math.isfinite(float(val)):
+            raise ValueError(f"speed_profile: {name} must be finite, got {val!r}")
+    if accel <= 0 or brake <= 0 or dt <= 0 or n < 0:
+        raise ValueError("speed_profile: accel, brake, dt must be > 0 and n >= 0")
     v_target = max(float(v_target), 0.0)
-    v, a, s, out = max(v0, 0.0), float(np.clip(a0, -brake, accel)), 0.0, []
+    v, a, s, out = max(float(v0), 0.0), float(np.clip(float(a0), -brake, accel)), 0.0, []
     for _ in range(n):
         gap = v_target - v
         # ease off in time: the speed still to change while the acceleration comes back to zero
@@ -80,9 +85,15 @@ def speed_profile(v0: float, v_target: float, a0: float = 0.0, accel: float = AC
 def plan_speed(plan_ego: np.ndarray, target_speed, interval_s: float) -> float:
     """The speed a plan asks for: target_speed, else its spacing (points interval_s apart)."""
     if target_speed is not None:
-        return max(float(target_speed), 0.0)
+        val = float(target_speed)
+        if not math.isfinite(val):
+            raise ValueError(f"plan_speed: target_speed must be finite, got {target_speed!r}")
+        return max(val, 0.0)
+    plan_ego = np.asarray(plan_ego, float)
     if len(plan_ego) < 2:
         return 0.0
+    if not np.isfinite(plan_ego).all() or not math.isfinite(float(interval_s)) or interval_s <= 0:
+        raise ValueError("plan_speed: waypoints and interval_s must be finite with interval_s > 0")
     return float(np.linalg.norm(np.diff(plan_ego, axis=0), axis=1).mean() / interval_s)
 
 
@@ -96,12 +107,32 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarr
     violent swerve at speed (2026-12-10: 50 m/s2 sideways at 22 m/s on a straight plan)."""
     from scipy.interpolate import CubicHermiteSpline
 
-    pts = [np.asarray(path[0], float)]
+    path = np.asarray(path, float)
+    s = np.asarray(s, float)
+    if path.ndim != 2 or path.shape[1] != 2 or len(path) == 0 or not np.isfinite(path).all():
+        raise ValueError("poses_along: path must be a finite (N, 2) array")
+    if s.ndim != 1 or len(s) == 0 or not np.isfinite(s).all():
+        raise ValueError("poses_along: s must be a finite 1-D array")
+    if not math.isfinite(float(speed)):
+        raise ValueError(f"poses_along: speed must be finite, got {speed!r}")
+    speed = max(float(speed), 0.0)
+
+    pts = [path[0]]
+    min_step = max(0.3, 0.3 * speed)
     for p in path[1:]:
-        if np.linalg.norm(p - pts[-1]) > max(0.3, 0.3 * speed):      # a 5 cm kink over 3 m is a jerk at 80 km/h
-            pts.append(np.asarray(p, float))
+        if np.linalg.norm(p - pts[-1]) > min_step:      # a 5 cm kink over 3 m is a jerk at 80 km/h
+            pts.append(p)
+    if len(pts) >= 2:
+        rem = float(np.linalg.norm(path[-1] - pts[-1]))
+        if rem > 0.5 * min_step:
+            pts.append(path[-1])
+        elif rem > 0.3 and np.linalg.norm(path[-1] - pts[-2]) > min_step:
+            pts[-1] = path[-1]
     if len(pts) < 2:
-        return np.stack([s, np.zeros_like(s), np.zeros_like(s)], axis=1)
+        if np.linalg.norm(path[-1] - path[0]) > 1e-3:
+            pts = [path[0], path[-1]]
+        else:
+            return np.stack([s, np.zeros_like(s), np.zeros_like(s)], axis=1)
     pts = np.asarray(pts)
     seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
     cum = np.concatenate([[0.0], np.cumsum(seg)])
@@ -124,7 +155,7 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarr
     off = float(-xy[k] @ np.array([-t0[1], t0[0]]))          # the ego's offset to the LEFT of it
     slope = math.tan(float(np.clip(-math.atan2(t0[1], t0[0]), -0.6, 0.6)))     # and how its heading differs
     rejoin = max(REJOIN_MIN_M, REJOIN_S * speed)
-    fine = np.arange(0.0, float(s[-1]) + 0.5, 0.1)
+    fine = np.arange(0.0, max(float(np.max(s)) * 1.25 + 5.0, 2.0), 0.1)
     xy, g = at(s0 + fine)
     q = np.minimum(fine / rejoin, 1.0)
     fade = off * (1 - 3 * q ** 2 + 2 * q ** 3) + slope * rejoin * (q - 2 * q ** 2 + q ** 3)
@@ -137,6 +168,13 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarr
 
 def raw_poses(v0: float, steer: float, throttle: float, brake: float) -> np.ndarray:
     """A kinematic-bicycle roll-out of set_control (steer + = right, as CARLA)."""
+    vals = (float(v0), float(steer), float(throttle), float(brake))
+    if not all(math.isfinite(val) for val in vals):
+        raise ValueError(f"raw_poses: inputs must be finite, got {vals}")
+    v0, steer, throttle, brake = vals
+    steer = float(np.clip(steer, -1.0, 1.0))
+    throttle = float(np.clip(throttle, 0.0, 1.0))
+    brake = float(np.clip(brake, 0.0, 1.0))
     x = y = yaw = 0.0
     v, out = max(v0, 0.0), []
     k = -math.tan(steer * MAX_STEER_RAD) / WHEELBASE_M
@@ -163,20 +201,65 @@ def merge_route(known: np.ndarray, sent: np.ndarray) -> np.ndarray:
     if len(known) == 0:
         return sent
     d = np.linalg.norm(known - sent[0], axis=1)
-    i = int(np.argmin(d))
-    return np.vstack([known[:i], sent]) if d[i] < 6.0 else sent
+    near = np.flatnonzero(d < 6.0)
+    if len(near) == 0:
+        return sent
+    # On U-turns or parallel legs, reject points whose local route direction opposes sent's direction.
+    sent_dir = None
+    if len(sent) >= 2:
+        v = sent[1] - sent[0]
+        vn = float(np.linalg.norm(v))
+        if vn > 1e-6:
+            sent_dir = v / vn
+    if sent_dir is not None and len(known) >= 2:
+        compat = []
+        for idx in near:
+            seg = known[idx + 1] - known[idx] if idx + 1 < len(known) else known[idx] - known[idx - 1]
+            sn = float(np.linalg.norm(seg))
+            if sn <= 1e-6 or float(np.dot(seg / sn, sent_dir)) >= 0.0:
+                compat.append(int(idx))
+        if not compat:
+            return sent
+        near = np.asarray(compat, dtype=int)
+    # Use the latest contiguous matching segment so loops/self-crossings attach near the tail of known.
+    cuts = np.flatnonzero(np.diff(near) > 1)
+    tail = near[cuts[-1] + 1:] if len(cuts) else near
+    i = int(tail[int(np.argmin(d[tail]))])
+    if i == len(known) - 1 and len(known) >= 2 and d[i] > 0.3:
+        seg = known[-1] - known[-2]
+        sn = float(np.linalg.norm(seg))
+        if sn > 1e-6 and float(np.dot(sent[0] - known[-1], seg / sn)) > 0.3:
+            return np.vstack([known, sent])
+    return np.vstack([known[:i], sent])
 
 
-def route_ahead(route: np.ndarray, ego_xy: np.ndarray, spacing_m: float = 8.0) -> np.ndarray:
-    """The known route points still ahead, thinned. Nothing is made up between the ego and the first one."""
+def _route_ahead_start(route: np.ndarray, ego_xy: np.ndarray, ego_yaw_deg: float | None = None) -> int | None:
     if len(route) == 0:
-        return route
+        return None
+    if len(route) == 1:
+        if ego_yaw_deg is not None:
+            r = math.radians(ego_yaw_deg)
+            fwd = np.array([math.cos(r), math.sin(r)])
+            if float(np.dot(route[0] - ego_xy, fwd)) <= 0.0:
+                return None
+        elif float(np.linalg.norm(route[0] - ego_xy)) < 1.0:
+            return None
+        return 0
     i = int(np.argmin(np.linalg.norm(route - ego_xy, axis=1)))
     if i + 1 < len(route):      # past the nearest point already?
         seg = route[i + 1] - route[i]
         i += int(np.dot(ego_xy - route[i], seg) > 0)
-    elif len(route) > 1 and np.dot(ego_xy - route[i], route[i] - route[i - 1]) > 0:
-        return route[:0]        # past the end of what the clip gives
+    elif np.dot(ego_xy - route[i], route[i] - route[i - 1]) > 0:
+        return None             # past the end of what the clip gives
+    return i
+
+
+def route_ahead(route: np.ndarray, ego_xy: np.ndarray, spacing_m: float = 8.0,
+                ego_yaw_deg: float | None = None) -> np.ndarray:
+    """The known route points still ahead, thinned. Nothing is made up between the ego and the first one."""
+    i = _route_ahead_start(route, ego_xy, ego_yaw_deg=ego_yaw_deg)
+    if i is None:
+        return route[:0]
     out = [route[i]]
     for p in route[i + 1:]:
         if np.linalg.norm(p - out[-1]) >= spacing_m:
@@ -198,6 +281,7 @@ class RigViews:
         self.pos = {c: available[c].rig_to_camera.vec for c in used}
         self.cams = cameras
         self.maps: Dict[str, list] = {}
+        self.shapes: Dict[str, Tuple[int, int]] = {}
         self.coverage: Dict[str, float] = {}
         self.d = d
 
@@ -217,6 +301,7 @@ class RigViews:
         """Maps for images of these sizes; sets each camera's x / y / z to its main source's mount."""
         for cam in self.cams:
             rays, shape = self._rays(cam), (cam["height"], cam["width"])
+            self.shapes[cam["id"]] = shape
             best, which, px = np.full(len(rays), np.inf), np.full(len(rays), -1), []
             ids = tuple(cam.get("sources", self.ids))
             for i, c in enumerate(ids):
@@ -231,13 +316,19 @@ class RigViews:
             m = self.pos[ids[int(np.argmax(share))]]
             cam.update(x=round(m.x - self.d, 3), y=round(-m.y, 3), z=round(m.z, 3))
 
-    def view(self, cam_id: str, images: Dict[str, np.ndarray]) -> np.ndarray:
+    def view(self, cam_id: str, images: Dict[str, np.ndarray | None]) -> np.ndarray:
         import cv2
 
-        out = None
-        for c, mx, my, mask in self.maps[cam_id]:
-            got = cv2.remap(images[c], mx, my, cv2.INTER_AREA if mx.shape[0] < 400 else cv2.INTER_LINEAR)
-            out = np.zeros_like(got) if out is None else out
+        shape = self.shapes.get(cam_id)
+        if shape is None:
+            cam = next((c for c in self.cams if c["id"] == cam_id), None)
+            shape = (cam["height"], cam["width"]) if cam is not None else (0, 0)
+        out = np.zeros((shape[0], shape[1], 3), dtype=np.uint8)
+        for c, mx, my, mask in self.maps.get(cam_id, ()):
+            src = images.get(c)
+            if src is None:
+                continue
+            got = cv2.remap(src, mx, my, cv2.INTER_AREA if mx.shape[0] < 400 else cv2.INTER_LINEAR)
             out[mask] = got[mask]
         return out
 
@@ -256,9 +347,11 @@ class LazyInput(dict):
         return self[cam_id]
 
 
-def decode_bgr(jpeg: bytes) -> np.ndarray:
+def decode_bgr(jpeg: bytes) -> np.ndarray | None:
     import cv2
 
+    if not jpeg:
+        return None
     return cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
 
 
@@ -270,7 +363,6 @@ LIGHT_CAMERAS = [
     {"id": "CAM_TELE", "yaw": 0.0, "pitch": 0.0, "width": 1600, "height": 900, "fov": 28, "sources": [TELE]},
     {"id": "CAM_LIGHTS", "yaw": 0.0, "pitch": 12.0, "width": 1600, "height": 900, "fov": 90, "sources": [FRONT]},
 ]
-HOOD_RIG = "hyperion_8_1"       # AlpaSim's runtime.simulation_config.ego_mask_rig_config_id
 
 
 class Recorder:
@@ -284,10 +376,15 @@ class Recorder:
         self.start = b""
         self.images: Dict[int, bytes] = {}
         self.ego: Dict[int, bytes] = {}
+        self._originals: Dict[Tuple[type, str], Any] = {}
 
     def install(self, driver_cls: type) -> None:
+        if getattr(driver_cls, "_reins_recorder_installed", False):
+            return
+
         def wrap(name: str, keep) -> None:
             original = getattr(driver_cls, name)
+            self._originals[(driver_cls, name)] = original
 
             def method(servicer, request, context):
                 keep(request)
@@ -296,6 +393,15 @@ class Recorder:
         wrap("start_session", self._start)
         wrap("submit_image_observation", self._image)
         wrap("submit_egomotion_observation", self._egomotion)
+        driver_cls._reins_recorder_installed = True
+
+    def uninstall(self, driver_cls: type) -> None:
+        for (cls, name), original in list(self._originals.items()):
+            if cls is driver_cls:
+                setattr(driver_cls, name, original)
+                del self._originals[(cls, name)]
+        if hasattr(driver_cls, "_reins_recorder_installed"):
+            delattr(driver_cls, "_reins_recorder_installed")
 
     def _start(self, request) -> None:
         data = request.SerializeToString()
@@ -334,14 +440,6 @@ class Recorder:
                 "time_us": now_us, "rig_to_centre_m": d}
 
 
-def check_hood() -> str:
-    """The front camera's hood overlay NRE will draw. Raises when it is missing: NRE would not say."""
-    f = Path(os.environ["ALPASIM_PAI_ROOT"]) / "nre-artifacts" / "ego-hoods" / HOOD_RIG / f"{FRONT}.png"
-    if not f.is_file():
-        raise RuntimeError(f"no ego hood at {f}: the front camera would be rendered without the car's hood")
-    return str(f)
-
-
 # ------------------------------------------------------------------ the daemon
 def install_stubs() -> None:
     """What reins.agent imports and the sensors track never uses."""
@@ -372,13 +470,23 @@ def make_agent_class():
     from reins import geometry as geo
 
     class AlpasimProbeAgent(agent_mod.ProbeAgent):
-        alpasim_pose: Dict[str, float] = {}
-        alpasim_route: np.ndarray = np.zeros((0, 2))
-        _alpasim_plan = None                             # the plan in flight, and where it was issued
-        _alpasim_start: np.ndarray = np.zeros((1, 2))
-        alpasim_known: np.ndarray = np.zeros((0, 2))     # world points, every section sent so far
-        alpasim_ahead: np.ndarray = np.zeros((0, 2))     # ... those still ahead
-        alpasim_scene_input = None       # () -> dict, what the scene service needs at this step
+        def __init__(self) -> None:
+            super().__init__()
+            self.alpasim_pose: Dict[str, float] = {}
+            self.alpasim_route: np.ndarray = np.zeros((0, 2))
+            self._alpasim_plan = None                    # the plan in flight, and where it was issued
+            self._alpasim_start: np.ndarray = np.zeros((1, 2))
+            self.alpasim_known: np.ndarray = np.zeros((0, 2))   # world points, every section sent so far
+            self.alpasim_ahead: np.ndarray = np.zeros((0, 2))   # ... those still ahead
+            self.alpasim_scene_input = None              # () -> dict, what the scene service needs at this step
+            self.alpasim_sub: int = 0
+
+        def _advance_reason(self):
+            # Only pause on fresh AlpaSim step boundaries (sub == 0): prevents ticks=1 on sub=0 from
+            # returning before env.step() runs, and keeps odd ticks aligned with real simulator steps.
+            if self.alpasim_sub != 0:
+                return None
+            return super()._advance_reason()
 
         def _percept(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
             out = super()._percept(cmd)
@@ -396,7 +504,15 @@ def make_agent_class():
             xy = (e["x"], e["y"])
             sent = geo.ego_to_world(xy, e["yaw"], self.alpasim_route) if len(self.alpasim_route) else np.zeros((0, 2))
             self.alpasim_known = merge_route(self.alpasim_known, sent)
-            self.alpasim_ahead = route_ahead(self.alpasim_known, np.asarray(xy))
+            start_idx = _route_ahead_start(self.alpasim_known, np.asarray(xy), ego_yaw_deg=e["yaw"])
+            if start_idx is None:
+                self.alpasim_known = self.alpasim_known[:0]
+                self.alpasim_ahead = self.alpasim_known
+            else:
+                # Prune passed points well behind ego so U-turns cannot snap back to old outbound points.
+                if start_idx > 1:
+                    self.alpasim_known = self.alpasim_known[start_idx - 1:]
+                self.alpasim_ahead = route_ahead(self.alpasim_known, np.asarray(xy), ego_yaw_deg=e["yaw"])
             # for render_bev: the known points, or no route at all
             known = len(self.alpasim_ahead) >= 2
             self._route = self.alpasim_ahead if known else None
@@ -428,16 +544,22 @@ def make_agent_class():
 
         def alpasim_plan(self, d: float) -> np.ndarray:
             """(HORIZON, 3) rig-frame poses for the mode the driver left the daemon in."""
-            e, a0 = self._ego, float(self._last_input["IMU"][1][0])
+            e = self._ego
+            a0 = float(self._last_input["IMU"][1][0])
+            if not math.isfinite(a0):
+                a0 = 0.0
+            spd = float(e["speed"])
+            if not math.isfinite(spd):
+                spd = 0.0
             if self._mode == "raw":
-                return to_rig(raw_poses(e["speed"], **self._raw), d)
+                return to_rig(raw_poses(spd, **self._raw), d)
             if self._mode == "plan" and self._plan_world is not None and not self._plan_done:
                 if self._plan_world is not self._alpasim_plan:       # a new plan starts where the ego is now
                     self._alpasim_plan, self._alpasim_start = self._plan_world, np.array([[e["x"], e["y"]]])
                 path = geo.world_to_ego((e["x"], e["y"]), e["yaw"], np.vstack([self._alpasim_start, self._plan_world]))
                 v = plan_speed(path[1:], self._plan_speed, self._plan_interval_s)
-                return to_rig(poses_along(path, speed_profile(e["speed"], v, a0), e["speed"]), d)
-            s = speed_profile(e["speed"], 0.0, a0)
+                return to_rig(poses_along(path, speed_profile(spd, v, a0), spd), d)
+            s = speed_profile(spd, 0.0, a0)
             return to_rig(np.column_stack([s, np.zeros_like(s), np.zeros_like(s)]), d)
 
     return AlpasimProbeAgent
@@ -454,22 +576,27 @@ def main(argv: List[str]) -> int:
     Agent = make_agent_class()
     t_start = time.time()
     flexfuser = os.environ.get("FLEXFUSER", "0") == "1"
-    recorder = Recorder()
-    recorder.install(EgoDriver)
-    env = AlpasimDriveEnv(EnvConfig(
-        track="pai", scenes=(scene_id,), rig="pai", render=False, ego_hood=True, skip_force_gt_drive=True,
-        renderer_cache_size=2, plan_poses=HORIZON, plan_timestep=STEP_S, log_dir=str(out / "alpasim"),
-        # the simulation waits inside a drive call while the driver thinks
-        drive_timeout_s=86400.0, gpu=int(os.environ.get("GPU_RANK", "0")),
-        wizard_overrides=("controller=default",)))           # AlpaSim's linear MPC; its preset's is the nonlinear one
+    recorder = Recorder() if flexfuser else None
+    if recorder is not None:
+        recorder.install(EgoDriver)
+
     def _on_signal(signum, _frame):
         raise SystemExit(128 + signum)
+
     prev_term = signal.signal(signal.SIGTERM, _on_signal)
     prev_int = signal.signal(signal.SIGINT, _on_signal)
-    timing: Dict[str, Any] = {"services_up_s": round(time.time() - t_start, 1), "step_s": []}
+    timing: Dict[str, Any] = {"step_s": []}
+    env = None
     agent = None
     result: Dict[str, Any] = {"benchmark": "alpasim", "scene": scene_id, "harmonizer": True, "ego_hood": True, "controller": "linear"}
     try:
+        env = AlpasimDriveEnv(EnvConfig(
+            track="pai", scenes=(scene_id,), rig="pai", render=False, ego_hood=True, skip_force_gt_drive=True,
+            renderer_cache_size=2, plan_poses=HORIZON, plan_timestep=STEP_S, log_dir=str(out / "alpasim"),
+            # the simulation waits inside a drive call while the driver thinks
+            drive_timeout_s=86400.0, gpu=int(os.environ.get("GPU_RANK", "0")),
+            wizard_overrides=("controller=default",)))           # AlpaSim's linear MPC; its preset's is the nonlinear one
+        timing["services_up_s"] = round(time.time() - t_start, 1)
         t0 = time.time()
         _, info = env.reset(options={"scenario": scene_id})
         timing["reset_s"] = round(time.time() - t0, 1)
@@ -503,15 +630,21 @@ def main(argv: List[str]) -> int:
             agent.alpasim_pose = {"x": x + d * math.cos(yaw), "y": -(y + d * math.sin(yaw)), "yaw": -math.degrees(yaw)}
             route = np.asarray(info["route_xy"], float).reshape(-1, 2)
             agent.alpasim_route = route[np.isfinite(route).all(axis=1)] - [d, 0.0]
-            a = info["acceleration"]
+            raw_a = info["acceleration"]
+            a0 = float(raw_a[0]) if math.isfinite(float(raw_a[0])) else 0.0
+            a1 = float(raw_a[1]) if math.isfinite(float(raw_a[1])) else 0.0
+            spd = float(info["speed"])
+            if not math.isfinite(spd):
+                spd = 0.0
             compass = math.radians(agent.alpasim_pose["yaw"] + 90.0) % (2 * math.pi)
-            base = {"SPEED": (step, {"speed": float(info["speed"])}), "GPS": (step, np.zeros(3)),
-                    "IMU": (step, np.array([a[0], -a[1], 9.81, 0.0, 0.0, 0.0, compass]))}
-            if flexfuser:
+            base = {"SPEED": (step, {"speed": spd}), "GPS": (step, np.zeros(3)),
+                    "IMU": (step, np.array([a0, -a1, 9.81, 0.0, 0.0, 0.0, compass]))}
+            if recorder is not None:
                 snap, now = env._ep.snapshot, int(info["timestamp_us"])
-                agent.alpasim_scene_input = lambda: recorder.scene_input(snap.image_time_us, now, d)
+                agent.alpasim_scene_input = lambda snap=snap, now=now: recorder.scene_input(snap.image_time_us, now, d)
             data = LazyInput(base, env._ep.snapshot.jpegs, views, step)
             for sub in range(TICKS_PER_STEP):
+                agent.alpasim_sub = sub
                 agent.run_step(data, step * STEP_S + sub * STEP_S / TICKS_PER_STEP)   # blocks while paused
             t0 = time.time()
             _, _, _, done, info = env.step(agent.alpasim_plan(d).astype(np.float64))
@@ -523,22 +656,47 @@ def main(argv: List[str]) -> int:
         else:
             result.update(status="completed", steps=step, metrics=metrics)
     except BaseException as e:
-        result.update(status=f"failed: {e!r}", metrics={"alpasim_score": 0.0})
-        print(f"[alpasim] {e!r}", flush=True)
+        if isinstance(e, RuntimeError) and "probe shutdown requested by client" in str(e):
+            status = f"failed: shutdown ({e})"
+        else:
+            status = f"failed: {e!r}"
+        result.update(status=status, metrics={})
+        print(f"[alpasim] {status}", flush=True)
     finally:
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
-        steps = timing.pop("step_s")
-        if len(steps) > 1:     # the last one includes the scene's evaluation
-            timing.update(step_mean_s=round(float(np.mean(steps[:-1])), 3), step_p95_s=round(float(np.percentile(steps[:-1], 95)), 3),
-                          sim_total_s=round(float(np.sum(steps)), 1), eval_s=steps[-1])
-        timing["session_total_s"] = round(time.time() - t_start, 1)
-        result["timing"] = timing
-        # before the reply that tells the driver the route has ended
-        (out / "result.json").write_text(json.dumps(result, indent=1, default=float))
-        if agent is not None:
-            agent.destroy()
-        env.close()
+        # Ignore SIGTERM/SIGINT during teardown so a follow-up launcher.terminate() cannot kill us mid-env.close()
+        # and orphan NRE/Singularity containers on the GPU.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            steps = timing.pop("step_s", [])
+            if len(steps) > 1:     # the last one includes the scene's evaluation
+                timing.update(step_mean_s=round(float(np.mean(steps[:-1])), 3), step_p95_s=round(float(np.percentile(steps[:-1], 95)), 3),
+                              sim_total_s=round(float(np.sum(steps)), 1), eval_s=steps[-1])
+            timing["session_total_s"] = round(time.time() - t_start, 1)
+            result["timing"] = timing
+            # before the reply that tells the driver the route has ended
+            try:
+                (out / "result.json").write_text(json.dumps(result, indent=1, default=float))
+            except Exception as e:
+                print(f"[alpasim] failed to write result.json: {e!r}", flush=True)
+            if agent is not None:
+                try:
+                    agent.destroy()
+                except Exception as e:
+                    print(f"[alpasim] agent.destroy() failed: {e!r}", flush=True)
+            if env is not None:
+                try:
+                    env.close()
+                except Exception as e:
+                    print(f"[alpasim] env.close() failed: {e!r}", flush=True)
+            if recorder is not None:
+                try:
+                    recorder.uninstall(EgoDriver)
+                except Exception:
+                    pass
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
     print(f"[alpasim] {result['status']}: {json.dumps(result['timing'])}", flush=True)
     return 0 if result["status"] == "completed" else 1
 

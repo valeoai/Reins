@@ -79,3 +79,60 @@ def test_the_session_hosts_the_daemon_of_this_repository():
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=REPO)
     assert p.returncode == 0, p.stderr
     assert int(p.stdout) >= 6
+
+
+def test_run_session_alpasim_script_env_preservation_and_session_json(tmp_path):
+    import json
+    import os
+
+    script = REPO / "scripts" / "run_session_alpasim.sh"
+    garage = tmp_path / "garage"
+    garage.mkdir()
+    session = tmp_path / "session"
+
+    # Missing env.sh must fail cleanly with a clear error
+    env = {**os.environ, "ALPASIM_GARAGE": str(garage)}
+    p = subprocess.run(["bash", str(script), "clipgt-1", str(session)], capture_output=True, text=True, env=env)
+    assert p.returncode != 0 and "env.sh" in p.stderr
+
+    # Fake env.sh that tries to clobber per-lane GPU/port vars and points `python` to a stub
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    probe_env = tmp_path / "captured_env.json"
+    stub_py = bin_dir / "python"
+    stub_py.write_text(
+        f"#!/usr/bin/env python3\n"
+        f"import json, os\n"
+        f"open({str(probe_env)!r}, 'w').write(json.dumps({{\n"
+        f"  'CUDA_VISIBLE_DEVICES': os.environ.get('CUDA_VISIBLE_DEVICES'),\n"
+        f"  'GPU_RANK': os.environ.get('GPU_RANK'),\n"
+        f"  'ALPASIM_GARAGE_PORTS': os.environ.get('ALPASIM_GARAGE_PORTS'),\n"
+        f"  'PYTHONUNBUFFERED': os.environ.get('PYTHONUNBUFFERED'),\n"
+        f"  'PROBE_TICK_BUDGET': os.environ.get('PROBE_TICK_BUDGET'),\n"
+        f"}}))\n"
+    )
+    stub_py.chmod(0o755)
+    (garage / "env.sh").write_text(
+        f'export PATH="{bin_dir}:$PATH"\n'
+        f'export CUDA_VISIBLE_DEVICES=99\n'
+        f'export GPU_RANK=99\n'
+        f'export ALPASIM_GARAGE_PORTS="clobbered"\n'
+    )
+    env.update(
+        CUDA_VISIBLE_DEVICES="3",
+        GPU_RANK="2",
+        ALPASIM_GARAGE_PORTS="9001:9002",
+        AGENT_MAX_TICKS="120",
+    )
+    p = subprocess.run(["bash", str(script), 'clipgt-"quoted"', str(session)], capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stderr
+    meta = json.loads((session / "session.json").read_text())
+    assert meta["route"] == 'clipgt-"quoted"' and meta["max_ticks"] == 120
+    got = json.loads(probe_env.read_text())
+    assert got == {
+        "CUDA_VISIBLE_DEVICES": "3",
+        "GPU_RANK": "2",
+        "ALPASIM_GARAGE_PORTS": "9001:9002",
+        "PYTHONUNBUFFERED": "1",
+        "PROBE_TICK_BUDGET": "120",
+    }

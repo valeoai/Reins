@@ -38,6 +38,38 @@ import numpy as np
 
 BOX_NAMES = {0: "vehicle", 1: "walker", 2: "biker", 3: "obstacle"}
 BEV_NAMES = ["background", "road", "walkway", "centerline", "obstacle", "vehicle", "walker"]
+MAX_BODY_BYTES = 50 * 1024 * 1024
+
+
+def _hydra_quote(value: str) -> str:
+    """Wrap a path in a Hydra single-quoted literal, escaping backslashes and single quotes."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _load_config(checkpoint: str):
+    """Load and finalize the FlexFuser evaluation config with safely escaped Hydra overrides."""
+    ckpt = Path(checkpoint).resolve()
+    rig = ckpt.parent / "sensor_rig_nurec.yaml"
+    if not ckpt.is_file():
+        raise FileNotFoundError(f"FlexFuser checkpoint not found: {ckpt}")
+    if not rig.is_file():
+        raise FileNotFoundError(f"FlexFuser sensor rig file not found: {rig}")
+    if "${" in str(ckpt) or "${" in str(rig):
+        raise ValueError(f"FlexFuser path must not contain OmegaConf interpolation syntax: {ckpt}")
+
+    from hydra import compose, initialize_config_dir
+    from py123d_garage.common.config_help import CONFIG_PATH, finalize_evaluation, register_schema
+    from py123d_garage.config.schema.evaluation.alpasim_config import AlpasimBenchmarkConfig
+
+    overrides = [
+        f"policy_config.evaluation_checkpoint_files=[{_hydra_quote(str(ckpt))}]",
+        f"policy_config.evaluation_sensor_rig_file={_hydra_quote(str(rig))}",
+    ]
+    register_schema("evaluate_alpasim", AlpasimBenchmarkConfig)
+    with initialize_config_dir(config_dir=str(CONFIG_PATH), version_base=None):
+        cfg = compose(config_name="evaluate_alpasim", overrides=list(overrides))
+    config = finalize_evaluation(cfg, AlpasimBenchmarkConfig, list(overrides))
+    return ckpt, config
 
 
 class _Context:
@@ -48,27 +80,26 @@ class _Context:
 
 
 class FlexFuser:
-    def __init__(self, checkpoint: str) -> None:
-        from hydra import compose, initialize_config_dir
-        from py123d_garage.common.config_help import CONFIG_PATH, finalize_evaluation, register_schema
-        from py123d_garage.config.schema.evaluation.alpasim_config import AlpasimBenchmarkConfig
+    def __init__(self, checkpoint: str, device: str = "") -> None:
         from py123d_garage.evaluation.alpasim.help.driver_service import GarageDriver
 
-        ckpt = Path(checkpoint).resolve()
-        overrides = [f"policy_config.evaluation_checkpoint_files=['{ckpt}']",
-                     f"policy_config.evaluation_sensor_rig_file='{ckpt.parent / 'sensor_rig_nurec.yaml'}'"]
-        register_schema("evaluate_alpasim", AlpasimBenchmarkConfig)
-        with initialize_config_dir(config_dir=str(CONFIG_PATH), version_base=None):
-            cfg = compose(config_name="evaluate_alpasim", overrides=overrides)
-        config = finalize_evaluation(cfg, AlpasimBenchmarkConfig, overrides)
+        if device:
+            import torch
+            if device.startswith("cuda:"):
+                torch.cuda.set_device(device)
+
+        ckpt, config = _load_config(checkpoint)
         names = list(config.policy_config.bevformer_config.bev_semantic_config.bev_semantic_class_ids)
         assert names == [1, 2, 3, 4, 5, 6], f"unexpected BEV classes {names}"
         self.driver = GarageDriver(config)
         self.driver._policy_thread.join()
         self.policy = self.driver._ready_policy(_Context())
+        if device and hasattr(self.policy, "to"):
+            self.policy.to(device)
         self.grid = config.policy_config.bevformer_config.lidar_config
         self.offsets = self.policy.policy_config.trajectory_offsets_us
         self.name = ckpt.name
+        self.device = device
         self.lock = threading.Lock()
         self._predictions = None
         forward = self.policy.forward
@@ -82,33 +113,43 @@ class FlexFuser:
         from alpasim_grpc.v0 import egodriver_pb2 as pb
 
         ctx, sid, d = _Context(), str(uuid.uuid4()), float(body["rig_to_centre_m"])
+        raw_score_min = body.get("score_min")
+        score_min = 0.3 if raw_score_min is None else float(raw_score_min)
         start = pb.DriveSessionRequest.FromString(base64.b64decode(body["session"]))
         start.session_uuid = sid
         with self.lock:
+            dev = getattr(self, "device", "")
+            if dev and dev.startswith("cuda:"):
+                import torch
+                torch.cuda.set_device(dev)
             self._predictions = None
-            self.driver.start_session(start, ctx)
             try:
-                for raw in body["egomotion"]:
-                    m = pb.RolloutEgoTrajectory.FromString(base64.b64decode(raw)); m.session_uuid = sid
-                    self.driver.submit_egomotion_observation(m, ctx)
-                for raw in body["images"]:
-                    m = pb.RolloutCameraImage.FromString(base64.b64decode(raw)); m.session_uuid = sid
-                    self.driver.submit_image_observation(m, ctx)
-                session = self.driver._get_session(sid, ctx)
-                self.driver._replan(self.policy, session, sid, session.ego_pose_local, int(body["time_us"]), self.offsets)
+                self.driver.start_session(start, ctx)
+                try:
+                    for raw in body["egomotion"]:
+                        m = pb.RolloutEgoTrajectory.FromString(base64.b64decode(raw)); m.session_uuid = sid
+                        self.driver.submit_egomotion_observation(m, ctx)
+                    for raw in body["images"]:
+                        m = pb.RolloutCameraImage.FromString(base64.b64decode(raw)); m.session_uuid = sid
+                        self.driver.submit_image_observation(m, ctx)
+                    session = self.driver._get_session(sid, ctx)
+                    self.driver._replan(self.policy, session, sid, session.ego_pose_local, int(body["time_us"]), self.offsets)
+                finally:
+                    self.driver.close_session(pb.DriveSessionCloseRequest(session_uuid=sid), ctx)
+                if self._predictions is None:
+                    raise RuntimeError("FlexFuser did not run: no front image or ego pose reached it")
+                pred = self._predictions.current_frame()
+                rows = pred.boxes.pred_bounding_box_image_system[0].copy()
+                labels = pred.bev_semantic[0].argmax(0).to("cpu").numpy().astype(np.int8)
             finally:
-                self.driver.close_session(pb.DriveSessionCloseRequest(session_uuid=sid), ctx)
-            if self._predictions is None:
-                raise RuntimeError("FlexFuser did not run: no front image or ego pose reached it")
-            pred = self._predictions.current_frame()
-            rows = pred.boxes.pred_bounding_box_image_system[0].copy()
-            labels = pred.bev_semantic[0].argmax(0).to("cpu").numpy().astype(np.int8)
+                self._predictions = None
         g, ppm = self.grid, self.grid.bev_pixels_per_meter
         boxes = []
         for x, y, length, width, yaw, speed, cls, score in rows.tolist():
-            if score < float(body.get("score_min", 0.3)):
+            if score < score_min:
                 continue
-            boxes.append({"class": BOX_NAMES[int(cls)], "fwd": round(x / ppm + g.bev_min_x_m - d, 2),
+            cls_id = int(cls)
+            boxes.append({"class": BOX_NAMES.get(cls_id, str(cls_id)), "fwd": round(x / ppm + g.bev_min_x_m - d, 2),
                           "left": round(y / ppm + g.bev_min_y_m, 2), "yaw_rel_deg": round(math.degrees(yaw), 1),
                           "length_m": round(length / ppm, 2), "width_m": round(width / ppm, 2),
                           "speed_mps": round(speed, 2), "score": round(score, 3)})
@@ -138,10 +179,24 @@ def make_handler(m: FlexFuser):
 
         def do_POST(self):
             t0 = time.time()
+            if self.path != "/scene":
+                return self._send(404, {"ok": False, "error": "unknown path"})
+            raw_len = self.headers.get("Content-Length")
             try:
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if self.path != "/scene":
-                    return self._send(404, {"ok": False, "error": "unknown path"})
+                length = int(raw_len) if raw_len is not None else -1
+            except ValueError:
+                length = -1
+            if length < 0:
+                return self._send(400, {"ok": False, "error": "missing or invalid Content-Length"})
+            if length > MAX_BODY_BYTES:
+                return self._send(413, {"ok": False, "error": f"request body too large ({length} > {MAX_BODY_BYTES})"})
+            try:
+                body = json.loads(self.rfile.read(length))
+            except (ValueError, UnicodeDecodeError) as e:
+                return self._send(400, {"ok": False, "error": f"invalid JSON: {e}"})
+            if not isinstance(body, dict):
+                return self._send(400, {"ok": False, "error": "request body must be a JSON object"})
+            try:
                 self._send(200, {**m.scene(body), "ok": True, "ms": round((time.time() - t0) * 1000, 1)})
             except Exception as e:
                 self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc(limit=4)})
@@ -153,8 +208,9 @@ def main() -> None:
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8785)
+    ap.add_argument("--device", default="", help="torch device, e.g. cuda:0 (optional)")
     a = ap.parse_args()
-    m = FlexFuser(a.checkpoint)
+    m = FlexFuser(a.checkpoint, device=a.device)
     print(f"[flexfuser] serving {a.checkpoint} on {a.host}:{a.port}", flush=True)
     ThreadingHTTPServer((a.host, a.port), make_handler(m)).serve_forever()
 

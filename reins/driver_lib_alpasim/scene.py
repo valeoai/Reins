@@ -32,18 +32,30 @@ import cv2
 import numpy as np
 
 
+HTTP_TIMEOUT_S = 90
+MAX_CENTRELINE_RMSE_M = 0.6
+
+
 def _post(frame_dir: str, score_min: float) -> Dict:
     addr = os.environ.get("CARLA_PROBE_PERCEPTION_ADDR", "")
     if not addr:
         raise RuntimeError("no perception service in this session")
-    with open(os.path.join(frame_dir, "scene_input.json")) as f:
-        body = json.load(f)
+    input_path = os.path.join(frame_dir, "scene_input.json")
+    if not os.path.isfile(input_path):
+        raise RuntimeError(f"no scene_input.json in {frame_dir}: scene.read needs an AlpaSim bev session")
+    try:
+        with open(input_path) as f:
+            body = json.load(f)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"could not read {input_path}: {e}") from e
+    if not isinstance(body, dict):
+        raise RuntimeError(f"invalid scene_input.json in {frame_dir}: expected JSON object")
     body["score_min"] = score_min
     req = urllib.request.Request(f"http://{addr}/scene", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=120) as r:
+        with opener.open(req, timeout=HTTP_TIMEOUT_S) as r:
             out = json.loads(r.read())
     except urllib.error.HTTPError as e:
         raw = e.read()
@@ -51,6 +63,10 @@ def _post(frame_dir: str, score_min: float) -> Dict:
             out = json.loads(raw)
         except ValueError:
             raise RuntimeError(f"scene service HTTP {e.code}: {raw.decode(errors='replace')[:200]}") from e
+    except ValueError as e:
+        raise RuntimeError(f"scene service returned invalid JSON: {e}") from e
+    if not isinstance(out, dict):
+        raise RuntimeError(f"scene service returned non-object JSON: {type(out).__name__}")
     if not out.get("ok"):
         raise RuntimeError(f"scene service: {out.get('error')}")
     return out
@@ -78,14 +94,19 @@ def _cell(s: Dict, fwd, left):
             np.floor((np.asarray(left, float) - s["left_min"]) * s["px_per_m"]).astype(int))
 
 
-def centrelines(s: Dict, fwd_from: float = 5.0, fwd_to: float = 25.0) -> Dict:
-    """Straight fits to the map's lane centrelines, and the one nearest you as your lane."""
-    mask = (s["labels"] == s["classes"].index("centerline")).astype(np.uint8)
+def centrelines(s: Dict, fwd_from: float = 2.0, fwd_to: float = 25.0) -> Dict:
+    """Quadratic fits to the map's lane centrelines, and the one nearest you as your lane.
+    High-residual components (such as branching forks at junctions) are rejected."""
+    empty = {"cam": "FlexFuser map", "lines": [], "n_lines": 0,
+             "centre_left": None, "width": None, "heading_deg": None}
+    classes = s.get("classes") or ()
+    if "centerline" not in classes:
+        return empty
+    mask = (s["labels"] == classes.index("centerline")).astype(np.uint8)
     r0, r1 = (int(v) for v in _cell(s, [fwd_from, fwd_to], [0, 0])[0])
     r0, r1 = max(0, min(r0, mask.shape[0])), max(0, min(r1, mask.shape[0]))
     if r1 <= r0:
-        return {"cam": "FlexFuser map", "lines": [], "n_lines": 0,
-                "centre_left": None, "width": None, "heading_deg": None}
+        return empty
     n, comp = cv2.connectedComponents(mask[r0:r1], connectivity=8)
     lines = []
     for i in range(1, n):
@@ -94,13 +115,19 @@ def centrelines(s: Dict, fwd_from: float = 5.0, fwd_to: float = 25.0) -> Dict:
         left = (cols + 0.5) / s["px_per_m"] + s["left_min"]
         if np.ptp(f) < 6.0:
             continue
-        b, a = np.polyfit(f, left, 1)
-        lines.append({"left0": round(float(a), 2), "left_at_10": round(float(a + 10 * b), 2), "slope": round(float(b), 4),
+        deg = 2 if (f.min() <= 6.0 and np.ptp(f) > 8.0 and len(np.unique(rows)) >= 3) else 1
+        co = np.polyfit(f, left, deg)
+        rmse = float(np.sqrt(np.mean((left - np.polyval(co, f)) ** 2)))
+        if rmse > MAX_CENTRELINE_RMSE_M:
+            continue
+        c2 = float(co[0]) if deg == 2 else 0.0
+        b, a = float(co[-2]), float(co[-1])
+        lines.append({"left0": round(a, 2), "left_at_10": round(a + 10.0 * b + 100.0 * c2, 2),
+                      "slope": round(b, 4), "curvature": round(2.0 * c2, 4), "rmse": round(rmse, 3),
                       "fwd_from": round(float(f.min()), 1), "fwd_to": round(float(f.max()), 1)})
-    lines.sort(key=lambda d: abs(d["left_at_10"]))
-    out = {"cam": "FlexFuser map", "lines": lines, "n_lines": len(lines),
-           "centre_left": None, "width": None, "heading_deg": None}
-    if lines and abs(lines[0]["left_at_10"]) < 1.8 and abs(lines[0]["slope"]) < 0.35:
+    lines.sort(key=lambda d: (d["fwd_from"] > 12.0, abs(d["left0"])))
+    out = {**empty, "lines": lines, "n_lines": len(lines)}
+    if lines and lines[0]["fwd_from"] <= 12.0 and abs(lines[0]["left0"]) < 1.8 and abs(lines[0]["slope"]) < 0.35:
         out["centre_left"] = lines[0]["left0"]
         out["heading_deg"] = round(math.degrees(math.atan(lines[0]["slope"])), 2)
     return out
@@ -108,11 +135,14 @@ def centrelines(s: Dict, fwd_from: float = 5.0, fwd_to: float = 25.0) -> Dict:
 
 def read(frame_dir: str, score_min: float = 0.3) -> Dict:
     out = _post(frame_dir, score_min)
-    objs = [o for o in out["boxes"] if o["length_m"] >= 0.2 and o["width_m"] >= 0.2]
+    raw_boxes = out.get("boxes")
+    bev = out.get("bev")
+    if not isinstance(raw_boxes, list) or not isinstance(bev, dict):
+        raise RuntimeError("scene service returned incomplete payload (missing boxes or bev)")
+    objs = [o for o in raw_boxes if o["length_m"] >= 0.2 and o["width_m"] >= 0.2]
     for o in objs:
         o["near_fwd"], o["near_left"] = _nearest_point(o)
     objs.sort(key=lambda o: math.hypot(o["near_fwd"], o["near_left"]))
-    bev = out["bev"]
     labels = np.load(io.BytesIO(base64.b64decode(bev["labels_npy_b64"])), allow_pickle=False)
     s = {"objects": objs, "labels": labels, "classes": bev["classes"],
          "fwd_min": bev["fwd_min"], "left_min": bev["left_min"], "px_per_m": bev["px_per_m"]}
