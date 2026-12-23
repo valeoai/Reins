@@ -255,10 +255,14 @@ def test_rig_views_zero_coverage_and_corrupt_jpeg_return_black():
 
 
 def test_alpasim_sub_tick_prevents_finishing_before_env_step():
+    import threading
+
     al.install_stubs()
     Agent = al.make_agent_class()
     a = Agent()
     a._collisions = []
+    if not hasattr(a, "_collisions_lock"):
+        a._collisions_lock = threading.Lock()
     a._advance = {"kind": "ticks", "ticks": 1, "n": 1, "stop_on_collision": False}
     a.alpasim_sub = 1
     assert a._advance_reason() is None

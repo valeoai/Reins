@@ -140,9 +140,16 @@ def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, 
     rig.write_text("rig: test\n")
 
     seen_overrides = []
-    fake_cfg = types.SimpleNamespace(policy_config=types.SimpleNamespace(
-        evaluation_checkpoint_files=[], evaluation_sensor_rig_file="",
-    ))
+    try:
+        from omegaconf import OmegaConf
+        fake_cfg = OmegaConf.create({
+            "policy_config": {"evaluation_checkpoint_files": [], "evaluation_sensor_rig_file": ""},
+        })
+        OmegaConf.set_struct(fake_cfg, True)
+    except ImportError:
+        fake_cfg = types.SimpleNamespace(policy_config=types.SimpleNamespace(
+            evaluation_checkpoint_files=[], evaluation_sensor_rig_file="",
+        ))
 
     def fake_compose(config_name, overrides=None):
         seen_overrides.append(list(overrides or []))
@@ -169,7 +176,7 @@ def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, 
     got_ckpt, got_cfg = ff._load_config(str(ckpt))
     assert got_ckpt == ckpt.resolve()
     assert seen_overrides == [[]]
-    assert got_cfg.policy_config.evaluation_checkpoint_files == [str(ckpt.resolve())]
+    assert list(got_cfg.policy_config.evaluation_checkpoint_files) == [str(ckpt.resolve())]
     assert got_cfg.policy_config.evaluation_sensor_rig_file == str(rig.resolve())
 
     interp_dir = tmp_path / "${oc.env:HOME}"
