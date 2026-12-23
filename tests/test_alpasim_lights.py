@@ -117,3 +117,76 @@ def test_at_night_a_far_light_survives_a_height_that_depth_got_wrong(lights, mon
 
 def test_nothing_found_is_not_reported_as_no_lights(lights):
     assert "not proof" in lights.describe([])
+
+
+def test_black_ftheta_border_in_cam_lights_does_not_trigger_night_mode(lights, monkeypatch, tmp_path):
+    import json
+    cam = {"mount": {"x": 0.0, "y": 0.0, "z": 1.4, "roll": 0, "pitch": 0, "yaw": 0},
+           "intrinsics": {"full_jpg": {"width": 1600, "height": 900, "fx": 3200.0, "fy": 3200.0, "cx": 800.0, "cy": 450.0}}}
+    frame = tmp_path / "frame_00000"
+    frame.mkdir()
+    (tmp_path / "cameras.json").write_text(json.dumps({"cameras": {c: cam for c in lights.CAMS}}))
+    # 70% of upper half is black f-theta resampling padding (0), rest is daytime sky (160).
+    img = np.full((900, 1600, 3), 160, np.uint8)
+    img[:315, :] = 0
+    for c in lights.CAMS:
+        cv2.imwrite(str(frame / f"{c}_full.jpg"), img, [cv2.IMWRITE_JPEG_QUALITY, 100])
+
+    seen_prompts = []
+
+    class Service:
+        def segment(self, path, prompts):
+            seen_prompts.append(list(prompts))
+            return np.zeros((900, 1600), np.int32), []
+
+        def depth(self, path, f_px):
+            return np.full((900, 1600), 50.0, np.float32)
+
+    monkeypatch.setattr(lights._objects, "_client", lambda: Service())
+    lights.scan(str(frame))
+    assert seen_prompts and all(p == ["traffic light"] for p in seen_prompts)
+
+
+def test_sheet_clamps_out_of_bounds_bbox_and_caches_imread(lights, monkeypatch, tmp_path):
+    frame = tmp_path / "frame_00000"
+    frame.mkdir()
+    cv2.imwrite(str(frame / "CAM_TELE_full.jpg"), np.full((100, 120, 3), 80, np.uint8))
+
+    reads = []
+    real_imread = lights.cv2.imread
+
+    def counting_imread(path, *a, **kw):
+        reads.append(path)
+        return real_imread(path, *a, **kw)
+
+    monkeypatch.setattr(lights.cv2, "imread", counting_imread)
+    found = [
+        {"cam": "CAM_TELE", "bbox": [-20, -10, 15, 20], "state": "red", "fwd": 25.0},
+        {"cam": "CAM_TELE", "bbox": [100, 80, 160, 140], "state": "green", "fwd": 30.0},
+    ]
+    out_png = str(tmp_path / "sheet.png")
+    got = lights.sheet(str(frame), found, out=out_png)
+    assert got == out_png and Path(out_png).is_file()
+    assert len(reads) == 1                                   # cached, not eagerly re-read per light
+
+
+def test_merge_deduplicates_same_camera_and_cross_camera(lights):
+    found = [
+        {"cam": "CAM_TELE", "bearing_deg": 2.0, "elevation_deg": 5.0, "state": "unknown", "score": 0.9, "fwd": 30.0, "left": 1.0},
+        {"cam": "CAM_TELE", "bearing_deg": 2.2, "elevation_deg": 5.1, "state": "red", "score": 0.8, "fwd": 30.0, "left": 1.1},
+        {"cam": "CAM_LIGHTS", "bearing_deg": 2.1, "elevation_deg": 5.2, "state": "red", "score": 0.95, "fwd": 31.0, "left": 1.1},
+        {"cam": "CAM_LIGHTS", "bearing_deg": -8.0, "elevation_deg": 4.0, "state": "green", "score": 0.85, "fwd": 20.0, "left": -3.0},
+    ]
+    merged = lights._merge(found)
+    assert len(merged) == 2
+    by_cam = {o["cam"]: o for o in merged}
+    assert by_cam["CAM_TELE"]["state"] == "red"
+    assert by_cam["CAM_LIGHTS"]["state"] == "green"
+
+
+def test_hue_bands_have_no_gap_between_amber_and_green(lights):
+    covered = set()
+    for bands in lights.HUES.values():
+        for lo, hi in bands:
+            covered.update(range(lo, hi + 1))
+    assert set(range(33, 40)).issubset(covered)

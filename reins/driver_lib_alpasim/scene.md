@@ -1,6 +1,7 @@
 ## scene: FlexFuser perception (road ahead)
 
 ```python
+from lib import scene
 s = scene.read(frame_dir)                      # ~1 s
 print(scene.describe(s))
 s["objects"]      # nearest first: class, fwd/left (centre), near_fwd/near_left (nearest point),
@@ -15,14 +16,17 @@ perception is used: boxes for vehicles, walkers, bikers and obstacles (signs, co
 bird's-eye map of road, walkways and lane centrelines, at 0.25 m. It looks AHEAD only (0 to 62 m, 32 m
 each side): for what is beside or behind you, use `objects.scan` and the side and back cameras. It
 reports no traffic lights and no lane markings: use `lights.scan()` (below) and
-`lanes.markings()`. `lanes.LaneTracker` works on `s["lanes"]` as it does on `lanes.markings()`.
+`lanes.markings()`. `lanes.LaneTracker` works on `s["lanes"]` using its `centre_left` and
+`heading_deg` (`width` is always `None` here; do not pass `s["lanes"]` to `lanes.describe()`, use
+`scene.describe(s)` instead).
 
 ## lights: traffic lights ahead
 
 ```python
+from lib import lights
 found = lights.scan(frame_dir)                 # ~2 s
 print(lights.describe(found))                  # state, distance, side and height of each
-png = lights.sheet(frame_dir, found)           # every light enlarged, numbered the same: read it
+png = lights.sheet(frame_dir, found)           # up to 12 nearest lights enlarged, numbered the same: read it
 ```
 
 SAM 3 finds the lights in two sharp front views (a 28 degree telephoto and a 90 degree view tilted up),

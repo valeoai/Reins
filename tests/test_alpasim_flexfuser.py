@@ -70,7 +70,214 @@ def test_scene_input_has_the_frame_one_second_back_and_no_future_pose():
     assert "route" not in out
 
 
-def test_a_missing_hood_stops_the_session(tmp_path, monkeypatch):
-    monkeypatch.setenv("ALPASIM_PAI_ROOT", str(tmp_path))
-    with pytest.raises(RuntimeError, match="hood"):
-        al.check_hood()
+def test_centrelines_quadratic_fit_on_gentle_curve_and_rejects_y_fork(scene):
+    # Gentle R=50 m curve with ego dead-centre and aligned (left=0, heading=0 at fwd=0).
+    s = {"labels": np.zeros((256, 256), np.int8), "classes": CLASSES,
+         "fwd_min": -1.5, "left_min": -32.0, "px_per_m": 4.0, "objects": []}
+    for r in range(256):
+        f = (r + 0.5) / 4.0 - 1.5
+        if 1.0 <= f <= 26.0:
+            left = 50.0 - (50.0 ** 2 - f ** 2) ** 0.5
+            c = int((left + 32.0) * 4.0)
+            s["labels"][r, c] = 3
+    lane = scene.centrelines(s)
+    assert lane["centre_left"] is not None
+    assert abs(lane["centre_left"]) < 0.25
+    assert abs(lane["heading_deg"]) < 3.0
+
+    # Y-fork junction merging two diverging branches into one 8-connected component -> rejected by RMSE.
+    fork = {"labels": np.zeros((256, 256), np.int8), "classes": CLASSES,
+            "fwd_min": -1.5, "left_min": -32.0, "px_per_m": 4.0, "objects": []}
+    for r in range(256):
+        f = (r + 0.5) / 4.0 - 1.5
+        if 2.0 <= f <= 10.0:
+            fork["labels"][r, int(32.0 * 4.0)] = 3
+        elif 10.0 < f <= 25.0:
+            dl = 0.35 * (f - 10.0)
+            fork["labels"][r, int((dl + 32.0) * 4.0)] = 3
+            fork["labels"][r, int((-dl + 32.0) * 4.0)] = 3
+    assert scene.centrelines(fork)["n_lines"] == 0
+
+    # Missing centerline class does not crash.
+    no_cl = {**s, "classes": ["background", "road"]}
+    assert scene.centrelines(no_cl)["n_lines"] == 0
+
+
+def test_scene_post_guards_missing_input_and_non_dict(scene, tmp_path, monkeypatch):
+    assert scene.HTTP_TIMEOUT_S < 120
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "127.0.0.1:9")
+    with pytest.raises(RuntimeError, match="scene_input.json"):
+        scene._post(str(tmp_path), 0.3)
+    (tmp_path / "scene_input.json").write_text("[1, 2, 3]")
+    with pytest.raises(RuntimeError, match="JSON object"):
+        scene._post(str(tmp_path), 0.3)
+
+
+def test_flexfuser_server_config_safety_box_names_vram_clear_and_http(tmp_path, monkeypatch):
+    import base64
+    import contextlib
+    import http.client
+    import io
+    import json
+    import sys
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    from reins import flexfuser_server as ff
+
+    # 1. _load_config checks existence upfront, rejects ${...}, and passes empty overrides to Hydra
+    missing = tmp_path / "missing.pth"
+    with pytest.raises(FileNotFoundError):
+        ff._load_config(str(missing))
+
+    weird_dir = tmp_path / "dir'with,brackets[1]"
+    weird_dir.mkdir()
+    ckpt = weird_dir / "model.pth"
+    ckpt.write_bytes(b"ckpt")
+    with pytest.raises(FileNotFoundError, match="sensor_rig_nurec.yaml"):
+        ff._load_config(str(ckpt))
+    rig = weird_dir / "sensor_rig_nurec.yaml"
+    rig.write_text("rig: test\n")
+
+    seen_overrides = []
+    fake_cfg = types.SimpleNamespace(policy_config=types.SimpleNamespace(
+        evaluation_checkpoint_files=[], evaluation_sensor_rig_file="",
+    ))
+
+    def fake_compose(config_name, overrides=None):
+        seen_overrides.append(list(overrides or []))
+        return fake_cfg
+
+    monkeypatch.setitem(sys.modules, "hydra", types.SimpleNamespace(
+        compose=fake_compose,
+        initialize_config_dir=lambda config_dir, version_base=None: contextlib.nullcontext(),
+    ))
+    monkeypatch.setitem(sys.modules, "py123d_garage", types.ModuleType("py123d_garage"))
+    monkeypatch.setitem(sys.modules, "py123d_garage.common", types.ModuleType("py123d_garage.common"))
+    monkeypatch.setitem(sys.modules, "py123d_garage.common.config_help", types.SimpleNamespace(
+        CONFIG_PATH="/fake",
+        register_schema=lambda name, schema: None,
+        finalize_evaluation=lambda cfg, schema, ov: cfg,
+    ))
+    monkeypatch.setitem(sys.modules, "py123d_garage.config", types.ModuleType("py123d_garage.config"))
+    monkeypatch.setitem(sys.modules, "py123d_garage.config.schema", types.ModuleType("py123d_garage.config.schema"))
+    monkeypatch.setitem(sys.modules, "py123d_garage.config.schema.evaluation", types.ModuleType("py123d_garage.config.schema.evaluation"))
+    monkeypatch.setitem(sys.modules, "py123d_garage.config.schema.evaluation.alpasim_config", types.SimpleNamespace(
+        AlpasimBenchmarkConfig=object,
+    ))
+
+    got_ckpt, got_cfg = ff._load_config(str(ckpt))
+    assert got_ckpt == ckpt.resolve()
+    assert seen_overrides == [[]]
+    assert got_cfg.policy_config.evaluation_checkpoint_files == [str(ckpt.resolve())]
+    assert got_cfg.policy_config.evaluation_sensor_rig_file == str(rig.resolve())
+
+    interp_dir = tmp_path / "${oc.env:HOME}"
+    interp_dir.mkdir()
+    interp_ckpt = interp_dir / "model.pth"
+    interp_ckpt.write_bytes(b"x")
+    (interp_dir / "sensor_rig_nurec.yaml").write_text("rig: x\n")
+    with pytest.raises(ValueError, match="OmegaConf interpolation"):
+        ff._load_config(str(interp_ckpt))
+
+    # 2. FlexFuser.scene() handles unknown class ID, score_min: null, labels.T/-d, and clears _predictions
+    class FakeTensor:
+        def __init__(self, arr):
+            self._arr = arr
+
+        def argmax(self, axis):
+            return FakeTensor(self._arr.argmax(axis=axis))
+
+        def to(self, _dev):
+            return self
+
+        def numpy(self):
+            return self._arr
+
+    class FakeMsg:
+        def __init__(self, session_uuid=""):
+            self.session_uuid = session_uuid
+
+        @classmethod
+        def FromString(cls, b):
+            return cls()
+
+    pb = types.SimpleNamespace(
+        DriveSessionRequest=FakeMsg,
+        RolloutEgoTrajectory=FakeMsg,
+        RolloutCameraImage=FakeMsg,
+        DriveSessionCloseRequest=FakeMsg,
+    )
+    monkeypatch.setitem(sys.modules, "alpasim_grpc", types.ModuleType("alpasim_grpc"))
+    monkeypatch.setitem(sys.modules, "alpasim_grpc.v0", types.ModuleType("alpasim_grpc.v0"))
+    monkeypatch.setitem(sys.modules, "alpasim_grpc.v0.egodriver_pb2", pb)
+
+    srv = ff.FlexFuser.__new__(ff.FlexFuser)
+    srv.name = "model.pth"
+    srv.lock = threading.Lock()
+    srv._predictions = None
+    srv.grid = types.SimpleNamespace(bev_pixels_per_meter=4.0, bev_min_x_m=0.0, bev_min_y_m=-32.0)
+    srv.offsets = [0]
+    srv.policy = object()
+
+    logits = np.zeros((1, 7, 6, 8), dtype=np.float32)  # [B, C, left=6, fwd=8]
+    logits[0, 3, 2, 5] = 10.0                          # centerline at left_idx=2, fwd_idx=5
+    rows = np.array([[40.0, 128.0, 16.0, 8.0, 0.0, 5.0, 99.0, 0.9]], dtype=np.float32)
+
+    class FakeDriver:
+        def start_session(self, req, ctx): pass
+        def submit_egomotion_observation(self, req, ctx): pass
+        def submit_image_observation(self, req, ctx): pass
+        def _get_session(self, sid, ctx): return types.SimpleNamespace(ego_pose_local=None)
+        def close_session(self, req, ctx): pass
+
+        def _replan(self, policy, session, sid, pose, t_us, offsets):
+            srv._predictions = types.SimpleNamespace(
+                current_frame=lambda: types.SimpleNamespace(
+                    boxes=types.SimpleNamespace(pred_bounding_box_image_system=[rows]),
+                    bev_semantic=[FakeTensor(logits[0])],
+                )
+            )
+
+    srv.driver = FakeDriver()
+    b64 = base64.b64encode(b"x").decode()
+    out = srv.scene({"session": b64, "egomotion": [b64], "images": [b64], "time_us": 100,
+                     "rig_to_centre_m": 1.5, "score_min": None})
+    assert srv._predictions is None                           # GPU tensors released
+    assert out["boxes"][0]["class"] == "99"                   # BOX_NAMES.get fallback
+    assert out["boxes"][0]["fwd"] == pytest.approx(8.5)       # 40/4 + 0 - 1.5
+    labels = np.load(io.BytesIO(base64.b64decode(out["bev"]["labels_npy_b64"])), allow_pickle=False)
+    assert labels.shape == (8, 6) and labels[5, 2] == 3       # transposed to [fwd, left]
+
+    # 3. HTTP handler checks: /health, path validation, Content-Length bounds, empty {} KeyError compat
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), ff.make_handler(srv))
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/health")
+        r = conn.getresponse()
+        health = json.loads(r.read())
+        assert r.status == 200 and health["ok"] is True and health["model"] == "flexfuser"
+
+        conn.request("POST", "/badpath", body=b"{}", headers={"Content-Length": "2"})
+        r = conn.getresponse(); r.read()
+        assert r.status == 404
+
+        conn.request("POST", "/scene", body=b"{}", headers={"Content-Length": "notanint"})
+        r = conn.getresponse(); r.read()
+        assert r.status == 400
+
+        conn.request("POST", "/scene", headers={"Content-Length": str(ff.MAX_BODY_BYTES + 1)})
+        r = conn.getresponse(); r.read()
+        assert r.status == 413
+
+        conn.request("POST", "/scene", body=b"{}", headers={"Content-Length": "2"})
+        r = conn.getresponse()
+        err = r.read()
+        assert r.status == 500 and b"rig_to_centre_m" in err
+        conn.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

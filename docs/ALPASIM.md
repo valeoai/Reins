@@ -15,7 +15,7 @@ AlpaSim scores are their own benchmark: never pool them with Bench2Drive or Fail
   (`alpasim_garage` step-wise env). `scripts/run_session_alpasim.sh` sources its `env.sh`. If your AlpaSim
   install lives outside Alpasim_garage, set `ALPASIM_ENV_SH` (or `ALPASIM_SITE_ENV`) and `PROJECT` as documented
   in `Alpasim_garage/env.sh`.
-- The perception services (`bash scripts/setup.sh`, then `scripts/run_perception_server.sh`) for the `depseg`
+- The perception services (`bash scripts/setup.sh --perception`, then `scripts/run_perception_server.sh`) for the `depseg`
   and `bev` configurations.
 - For `bev`: FlexFuser in place of TransFuser (below).
 

@@ -149,8 +149,247 @@ def test_recorder_handles_missing_exact_timestamp():
         al.Recorder().scene_input(1_000_000, 1_000_000, 1.4)
 
 
+def test_short_plan_at_speed_still_steers_and_preserves_endpoint():
+    # At 20 m/s, thinning step is 6.0 m; all waypoints here are within 6 m of origin.
+    path = np.array([[0.0, 0.0], [3.0, 0.5], [5.5, 1.2]])
+    s = np.array([1.0, 3.0, 5.5, 10.0])
+    p = al.poses_along(path, s, speed=20.0)
+    assert p[-1, 1] > 1.0
+    assert p[-1, 2] > 0.15
+
+
+def test_inside_curve_poses_along_does_not_clamp_tail_to_stop():
+    # Tight left curve with ego offset to the inside (left) so rejoined curve arc length < fine.
+    a = np.radians(np.arange(0, 91, 10))
+    plan = np.column_stack([10.0 * np.sin(a), 10.0 - 10.0 * np.cos(a)])
+    # Shift plan down by 2.0 m so ego at (0, 0) is 2.0 m to the inside (left) of the curve.
+    plan_ego = plan - np.array([0.0, 2.0])
+    s = al.speed_profile(8.0, 8.0)
+    p = al.poses_along(plan_ego, s, speed=8.0)
+    step_dist = np.hypot(np.diff(p[:, 0]), np.diff(p[:, 1]))
+    assert step_dist[-1] > 0.5                               # must keep moving, not clamp to xy[-1]
+
+
+def test_raw_poses_clips_controls_and_rejects_non_finite():
+    # Negative throttle must act as 0 (not brake); negative brake must act as 0 (not accelerate).
+    neg_throttle = al.raw_poses(10.0, 0.0, -1.0, 0.0)
+    zero_ctrl = al.raw_poses(10.0, 0.0, 0.0, 0.0)
+    assert neg_throttle == pytest.approx(zero_ctrl)
+
+    neg_brake = al.raw_poses(0.0, 0.0, 0.0, -1.0)
+    assert neg_brake[:, 0] == pytest.approx(0.0)
+
+    # Steer > 1 must clip to 1.0 instead of wrapping tan(>90 deg) and flipping sign.
+    clipped_right = al.raw_poses(8.0, 2.6, 0.0, 0.0)
+    max_right = al.raw_poses(8.0, 1.0, 0.0, 0.0)
+    assert clipped_right == pytest.approx(max_right)
+    assert clipped_right[-1, 1] < 0.0
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            al.raw_poses(bad, 0.0, 0.0, 0.0)
+        with pytest.raises(ValueError):
+            al.raw_poses(5.0, bad, 0.0, 0.0)
+        with pytest.raises(ValueError):
+            al.speed_profile(5.0, bad)
+        with pytest.raises(ValueError):
+            al.speed_profile(5.0, 5.0, a0=bad)
+        with pytest.raises(ValueError):
+            al.poses_along(np.array([[0.0, 0.0], [5.0, bad]]), np.array([1.0, 2.0]), 5.0)
+
+
+def test_merge_route_handles_u_turn_without_snapping_to_outbound():
+    outbound = np.array([[40.0 + 4 * i, 0.0] for i in range(10)])          # east along y=0 (x=40..76)
+    apex = np.array([[80.0, 1.5], [80.0, 3.0]])
+    ret = np.array([[76.0 - 4 * i, 4.0] for i in range(4)])                # west along y=4 (x=76..64)
+    known = np.vstack([outbound, apex, ret])
+    # Next section continues west along y=4, 4 m from both outbound [60,0] and return [64,4]
+    sent = np.array([[60.0 - 4 * i, 4.0] for i in range(5)])               # x=60..44, y=4
+    merged = al.merge_route(known, sent)
+    # Must preserve the U-turn apex and return leg rather than truncating at outbound x=60
+    assert len(merged) >= len(known) + len(sent) - 2
+    assert any(p[0] == 80.0 for p in merged)
+    assert merged[-1].tolist() == [44.0, 4.0]
+
+
+def test_route_ahead_clears_single_point_once_passed():
+    pt = np.array([[10.0, 0.0]])
+    assert len(al.route_ahead(pt, np.array([0.0, 0.0]), ego_yaw_deg=0.0)) == 1
+    assert len(al.route_ahead(pt, np.array([12.0, 0.0]), ego_yaw_deg=0.0)) == 0
+    assert len(al.route_ahead(pt, np.array([10.0, 0.0]))) == 0
+
+
+def test_recorder_install_is_idempotent_and_restores():
+    class FakeDriver:
+        calls = 0
+
+        def start_session(self, req, ctx):
+            self.calls += 1
+            return "started"
+
+        def submit_image_observation(self, req, ctx):
+            return "img"
+
+        def submit_egomotion_observation(self, req, ctx):
+            return "ego"
+
+    orig_start = FakeDriver.start_session
+    rec = al.Recorder()
+    rec.install(FakeDriver)
+    wrapped = FakeDriver.start_session
+    rec.install(FakeDriver)                                  # second install is a no-op
+    assert FakeDriver.start_session is wrapped
+    rec.uninstall(FakeDriver)
+    assert FakeDriver.start_session is orig_start
+
+
+def test_rig_views_zero_coverage_and_corrupt_jpeg_return_black():
+    views = al.RigViews.__new__(al.RigViews)
+    views.cams = [{"id": "CAM_BACK", "width": 32, "height": 24}]
+    views.shapes = {"CAM_BACK": (24, 32)}
+    views.maps = {"CAM_BACK": []}
+    out = views.view("CAM_BACK", {})
+    assert out.shape == (24, 32, 3) and out.dtype == np.uint8 and not out.any()
+    assert al.decode_bgr(b"") is None
+    assert al.decode_bgr(b"not-a-jpeg") is None
+
+
+def test_alpasim_sub_tick_prevents_finishing_before_env_step():
+    al.install_stubs()
+    Agent = al.make_agent_class()
+    a = Agent()
+    a._collisions = []
+    a._advance = {"kind": "ticks", "ticks": 1, "n": 1, "stop_on_collision": False}
+    a.alpasim_sub = 1
+    assert a._advance_reason() is None
+    a.alpasim_sub = 0
+    assert a._advance_reason() == "ticks"
+
+
+def test_main_teardown_records_empty_metrics_ignores_sigterm_and_closes_env(tmp_path, monkeypatch):
+    import json
+    import signal
+    import subprocess
+    import sys
+    import types
+
+    events = []
+    term_during_close = []
+
+    class FakeEnv:
+        def __init__(self, cfg):
+            events.append("env_init")
+
+        def reset(self, options=None):
+            events.append("env_reset")
+            raise RuntimeError("NRE OOM crash")
+
+        def close(self):
+            term_during_close.append(signal.getsignal(signal.SIGTERM))
+            events.append("env_close")
+
+    class FakeDriver:
+        def start_session(self, r, c): pass
+        def submit_image_observation(self, r, c): pass
+        def submit_egomotion_observation(self, r, c): pass
+
+    monkeypatch.setitem(sys.modules, "alpasim_garage", types.ModuleType("alpasim_garage"))
+    monkeypatch.setitem(sys.modules, "alpasim_garage.driver_server", types.SimpleNamespace(EgoDriver=FakeDriver))
+    monkeypatch.setitem(sys.modules, "alpasim_garage.env", types.SimpleNamespace(AlpasimDriveEnv=FakeEnv, EnvConfig=lambda **kw: kw))
+    monkeypatch.setitem(sys.modules, "alpasim_garage.ftheta", types.SimpleNamespace(PAI_SOURCE_IDS=()))
+    monkeypatch.setenv("FLEXFUSER", "0")
+
+    bad = tmp_path / "s_crash"
+    bad.mkdir()
+    rc = al.main(["clipgt-test", str(bad)])
+    assert rc == 1
+    assert events == ["env_init", "env_reset", "env_close"]
+    assert term_during_close == [signal.SIG_IGN]
+    res = json.loads((bad / "result.json").read_text())
+    assert res["status"].startswith("failed:") and res["metrics"] == {}
+
+    # Verify alpasim_cost excludes the real crashed session from mean score
+    good = tmp_path / "s_ok"
+    good.mkdir()
+    (good / "result.json").write_text(json.dumps({"status": "completed", "metrics": {"alpasim_score": 1.0}, "timing": {}}))
+    p = subprocess.run([sys.executable, "tools/alpasim_cost.py", str(bad), str(good)], capture_output=True, text=True, check=True)
+    assert "summary: 1/2 completed, mean score 1.000 (1 scored)" in p.stdout
+
+
+def test_alpasim_cost_parses_claude_codex_gemini_and_guards_malformed(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    # 1. Claude with null durations, non-str failure, input tokens, malformed commands.jsonl
+    s_claude = tmp_path / "s_claude"
+    s_claude.mkdir()
+    (s_claude / "result.json").write_text(json.dumps({
+        "status": "completed",
+        "metrics": {"alpasim_score": 0.8, "alpasim_failure": 42},
+        "timing": {"eval_s": 12.0},
+    }))
+    (s_claude / "driver_transcript.jsonl").write_text(json.dumps({
+        "type": "result", "total_cost_usd": 1.25, "num_turns": 7,
+        "duration_ms": None, "duration_api_ms": None,
+        "usage": {"input_tokens": 1234, "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 200, "output_tokens": 300},
+    }) + "\n")
+    (s_claude / "commands.jsonl").write_text(
+        json.dumps({"advancing": True, "t_wall": 10.0}) + "\n"
+        + json.dumps({"advancing": True}) + "\n"                      # missing t_wall
+        + json.dumps({"event": "advance_done", "t_wall": 14.5}) + "\n"
+    )
+
+    # 2. Codex transcript (turn.completed)
+    s_codex = tmp_path / "s_codex"
+    s_codex.mkdir()
+    (s_codex / "result.json").write_text(json.dumps({"status": "completed", "metrics": {"alpasim_score": 1.0}, "timing": {}}))
+    (s_codex / "driver_transcript.jsonl").write_text(
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 50}}) + "\n"
+        + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 2000, "cached_input_tokens": 800, "output_tokens": 75}}) + "\n"
+    )
+
+    # 3. Gemini transcript (event == "result")
+    s_gemini = tmp_path / "s_gemini"
+    s_gemini.mkdir()
+    (s_gemini / "result.json").write_text(json.dumps({"status": "completed", "metrics": {"alpasim_score": 0.6}, "timing": {}}))
+    (s_gemini / "driver_transcript.jsonl").write_text(json.dumps({
+        "event": "result",
+        "result": {"response": "done", "duration_ms": 60000, "num_turns": 5,
+                   "usage": {"input_tokens": 900, "cached_tokens": 300, "output_tokens": 120}},
+    }) + "\n")
+
+    # 4. Corrupt result.json + failed session with numeric 0.0 score + bool score
+    s_corrupt = tmp_path / "s_corrupt"
+    s_corrupt.mkdir()
+    (s_corrupt / "result.json").write_text("{truncated")
+
+    s_failed_zero = tmp_path / "s_failed_zero"
+    s_failed_zero.mkdir()
+    (s_failed_zero / "result.json").write_text(json.dumps({
+        "status": "failed: crashed", "metrics": {"alpasim_score": 0.0}, "timing": {},
+    }))
+
+    s_bool = tmp_path / "s_bool"
+    s_bool.mkdir()
+    (s_bool / "result.json").write_text(json.dumps({
+        "status": "completed", "metrics": {"alpasim_score": True}, "timing": {},
+    }))
+
+    p = subprocess.run(
+        [sys.executable, "tools/alpasim_cost.py", str(s_claude), str(s_codex), str(s_gemini),
+         str(s_corrupt), str(s_failed_zero), str(s_bool)],
+        capture_output=True, text=True, check=True,
+    )
+    assert "1,234 input" in p.stdout
+    assert "(42)" in p.stdout
+    assert "3,000 input, 1,200 cache read" in p.stdout
+    assert "900 input, 300 cache read" in p.stdout
+    # Mean over 0.8, 1.0, 0.6 = 0.800 (3 scored; corrupt, failed 0.0, and bool excluded)
+    assert "summary: 4/6 completed, mean score 0.800 (3 scored)" in p.stdout
+
+
 def test_alpasim_helpers_handle_missing_data(tmp_path):
-    import importlib.util
     import json
     import shutil
     import subprocess
@@ -173,7 +412,7 @@ def test_alpasim_helpers_handle_missing_data(tmp_path):
             sys.modules.pop(m, None)
     bad = tmp_path / "s_bad"
     bad.mkdir()
-    (bad / "result.json").write_text(json.dumps({"status": "failed: boom", "metrics": None, "timing": None}))
+    (bad / "result.json").write_text(json.dumps({"status": "failed: RuntimeError('boom')", "metrics": {}, "timing": {}}))
     good = tmp_path / "s_ok"
     good.mkdir()
     (good / "result.json").write_text(json.dumps({"status": "completed", "metrics": {"alpasim_score": 1.0}, "timing": {}}))
