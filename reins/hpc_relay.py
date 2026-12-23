@@ -10,7 +10,7 @@ the session has ended and its result.json is here, with the session's exit code.
 Env: HPC_HOST (ssh alias, e.g. jz3)  HPC_POOL (the job's pool directory on the cluster)
      HPC_CODE (this repo on the cluster)  HPC_LANE (0)  PROBE_PORT (8790)
      HPC_NAME (SESSION_DIR's name): the session's on the cluster, new for each attempt
-     BENCHMARK (bench2drive): bench2drive, fail2drive or alpasim
+     BENCHMARK (bench2drive): bench2drive, fail2drive, tail2drive or alpasim
      hpc_mailbox.PASSED_ON (ACCESS, TFV6_CAMERAS, PID_PRESET...): passed on to the session
 """
 

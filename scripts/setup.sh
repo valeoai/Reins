@@ -5,6 +5,7 @@
 #   bash scripts/setup.sh --perception # + Depth Pro 2 and SAM 3                            (config depseg)
 #   bash scripts/setup.sh --bev        # + the BEV segmentation service (TransFuser v6)       (config bev)
 #   bash scripts/setup.sh --fail2drive # + the Fail2Drive CARLA build and its assets
+#   bash scripts/setup.sh --tail2drive # + Tail2Drive (requires CARLA 1.0 + AdditionalMaps 1.0)
 #
 # Env: CARLA_ROOT ($HOME/carla), F2D_CARLA_ROOT ($HOME/f2d_carla). Needs uv (https://docs.astral.sh/uv/),
 # git, wget, ~40 GB of disk. Then: `reins doctor`.
@@ -38,6 +39,7 @@ for arg in "$@"; do
         --perception) bash "$REPO_ROOT/scripts/setup_perception.sh" ;;
         --bev) bash "$REPO_ROOT/scripts/setup_perception.sh"; bash "$REPO_ROOT/scripts/setup_bev.sh" ;;
         --fail2drive) bash "$REPO_ROOT/scripts/setup_fail2drive.sh" ;;
+        --tail2drive) bash "$REPO_ROOT/scripts/setup_tail2drive.sh" ;;
         *) echo "unknown option $arg" >&2; exit 1 ;;
     esac
 done

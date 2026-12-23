@@ -2,6 +2,7 @@
 
     python -m reins.run --agent codex --model gpt-6.2-sol --config bev 2091
     python -m reins.run --agent claude --model claude-opus-5-5 --config cam --benchmark fail2drive Base_Animals_0075
+    python -m reins.run --agent codex --model gpt-6.2-sol --config cam --benchmark tail2drive busstop-0006
     python -m reins.run --agent none --config cam 2091          # route follower, no LLM: an install check
     python -m reins.run --agent claude --config bev --benchmark alpasim clipgt-<uuid>   # an AlpaSim scene (docs/ALPASIM.md)
     python -m reins.run --agent claude --config bev --hpc-pool POOL 2091   # CARLA in a job on an HPC cluster (docs/HPC.md)
@@ -54,7 +55,7 @@ CONFIGS = {
     "bev":    dict(track="sensors", perception=True, bev=True, library=True),
     "gt":     dict(track="privileged", perception=False, bev=False, library=False),
 }
-LEADERBOARD = {"bench2drive": "Bench2Drive", "fail2drive": "Fail2Drive", "alpasim": "AlpaSim"}
+LEADERBOARD = {"bench2drive": "Bench2Drive", "fail2drive": "Fail2Drive", "tail2drive": "Tail2Drive", "alpasim": "AlpaSim"}
 
 
 def _no_proxy_opener():
@@ -154,7 +155,7 @@ def probe(addr, *args, wait=None, timeout=None):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("route", help="Bench2Drive route id, Fail2Drive route name or id, or AlpaSim scene (clipgt-<uuid>)")
+    p.add_argument("route", help="Bench2Drive route id, Fail2Drive route name or id, Tail2Drive scenario id, or AlpaSim scene (clipgt-<uuid>)")
     p.add_argument("--agent", required=True, help=f"{', '.join(agents.AGENTS)}, or none (route follower)")
     p.add_argument("--model", default="", help="the agent's model id (default: the agent CLI's own default model)")
     p.add_argument("--effort", default="", help="reasoning effort, if the agent CLI supports it")
@@ -218,7 +219,9 @@ def main(argv=None):
         env.update(HPC_POOL=a.hpc_pool, HPC_LANE=str(a.hpc_lane), HPC_NAME=hpc_name, PYTHONPATH=str(REPO))
         command, log_name = [sys.executable, "-u", "-m", "reins.hpc_relay", a.route, str(session)], "relay.log"
     else:
-        script = "scripts/run_session_alpasim.sh" if alpasim else "scripts/run_session.sh"
+        script = ("scripts/run_session_alpasim.sh" if alpasim
+                  else "scripts/run_session_tail2drive.sh" if a.benchmark == "tail2drive"
+                  else "scripts/run_session.sh")
         command, log_name = ["bash", str(REPO / script), a.route, str(session)], "launcher.log"
     with (session / log_name).open("w") as log:
         launcher = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env,
@@ -311,7 +314,7 @@ def main(argv=None):
             with (session / "driver_stdout.log").open("w") as out:
                 res = subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", "route"],
                                      stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONPATH": str(REPO)})
-            ret = finish(launcher, session, addr, res.returncode, alpasim)
+            ret = finish(launcher, session, addr, res.returncode, benchmark=a.benchmark)
             finished = True
             return ret
 
@@ -339,7 +342,7 @@ def main(argv=None):
             rc = 1
         shutil.copytree(code, session / "driver_code", dirs_exist_ok=True, symlinks=True)
         code_saved = True
-        ret = finish(launcher, session, addr, rc, alpasim)
+        ret = finish(launcher, session, addr, rc, benchmark=a.benchmark)
         finished = True
         return ret
     finally:
@@ -441,7 +444,7 @@ def confinement_check(session, code, perception, alpasim=False):
     return ok
 
 
-def finish(launcher, session, addr, rc, alpasim=False):
+def finish(launcher, session, addr, rc, benchmark="bench2drive"):
     stopped_early = False
     for _ in range(12):
         if launcher.poll() is not None:
@@ -473,7 +476,9 @@ def finish(launcher, session, addr, rc, alpasim=False):
                 pass
         launcher_rc = -1
     print(f"=== done -> {session}")
-    summary = "tools/alpasim_cost.py" if alpasim else "tools/summarize_results.py"
+    summary = ("tools/alpasim_cost.py" if benchmark == "alpasim"
+               else "tools/t2d_score.py" if benchmark == "tail2drive"
+               else "tools/summarize_results.py")
     subprocess.run([sys.executable, str(REPO / summary), str(session)])
     return 0 if (rc == 0 and not stopped_early and launcher_rc == 0) else 1
 

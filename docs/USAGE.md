@@ -45,6 +45,10 @@ that reads the camera frames and calls the perception tools of its configuration
 Add `--benchmark fail2drive` for Fail2Drive (after `bash scripts/setup.sh --fail2drive`).
 Fail2Drive is scored in pairs. See `benchmark/FAIL2DRIVE.md`.
 
+Add `--benchmark tail2drive` for Tail2Drive (requires CARLA 1.0 + AdditionalMaps 1.0; setup with
+`bash scripts/setup.sh --tail2drive`). Tail2Drive is scored by scenario oracle (`tools/t2d_score.py`).
+See `benchmark/TAIL2DRIVE.md`.
+
 ## Agent families
 
 | `--agent` | CLI | Auth |

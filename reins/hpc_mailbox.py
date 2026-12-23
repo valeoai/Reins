@@ -46,10 +46,11 @@ LOAD_TIMEOUT_S = float(os.environ.get("RELAY_LOAD_TIMEOUT_S", 1800))  # abort hu
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 REPO = Path(__file__).resolve().parents[1]
 SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2drive": REPO / "scripts" / "run_session.sh",
+                   "tail2drive": REPO / "scripts" / "run_session_tail2drive.sh",
                    "alpasim": REPO / "scripts" / "run_session_alpasim.sh"}
 # What the driver's side may set for a session: the session scripts' own switches. Their values reach sed
 # and the shell there, hence the short alphabet.
-PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
+PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "CORNER_BLOCKED_S", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
              "RECORD_CAMERA_EVERY", "SIM_RECORD", "AGENT_MAX_TICKS", "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE")
 VALUE = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
 
@@ -517,11 +518,11 @@ def finish(pool: Path, name: str) -> int:
     ended = wait_for(session / "relay" / "ended.json", WAIT_S)
     if ended is None:
         return NOT_YET
-    skip = ("frames/", "relay/", "alpasim/rollouts/", "alpasim/scene_root/")   # sent already, ours, bulky logs / hoods
+    skip = ("frames/", "relay/", "alpasim/rollouts/", "alpasim/scene_root/", "carla_home/")   # sent already, ours, bulky logs / hoods / UE cache
     small: List[str] = []
     for f in sorted(session.rglob("*")):
         try:
-            if not f.is_file():
+            if f.is_symlink() or not f.is_file():
                 continue
             rel = str(f.relative_to(session))
             if rel.startswith(skip):
