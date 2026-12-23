@@ -74,6 +74,12 @@ class ProbeClient:
         self._sock.settimeout(None)  # advances legitimately take minutes
         self._rfile = self._sock.makefile("r")
 
+    def __enter__(self) -> "ProbeClient":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
     def call(self, cmd: str, **kwargs: Any) -> Dict[str, Any]:
         self._sock.sendall((json.dumps({"cmd": cmd, **kwargs}) + "\n").encode())
         line = self._rfile.readline()
@@ -82,8 +88,14 @@ class ProbeClient:
         return json.loads(line)
 
     def close(self) -> None:
-        self._rfile.close()
-        self._sock.close()
+        try:
+            self._rfile.close()
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
 
 
 def main(argv: List[str]) -> int:
@@ -106,34 +118,45 @@ def main(argv: List[str]) -> int:
         print(f"cannot connect to probe daemon at {addr}: {e}", file=sys.stderr)
         return 3
 
-    if argv[0] == "repl":
-        print("probe repl: '<cmd> [key=value ...]', 'quit' to exit (the daemon keeps running)")
-        while True:
-            try:
-                line = input("probe> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
-                return 0
-            if not line:
-                continue
-            if line in ("quit", "exit"):
-                return 0
-            parts = shlex.split(line)
-            try:
-                kwargs = parse_kv(parts[1:])
-            except ValueError as e:
-                print(e)
-                continue
-            print(json.dumps(client.call(parts[0], **kwargs), indent=2))
-
     try:
-        kwargs = parse_kv(argv[1:])
-    except ValueError as e:
-        print(e, file=sys.stderr)
-        return 2
-    resp = client.call(argv[0], **kwargs)
-    print(json.dumps(resp, indent=2))
-    return 0 if resp.get("ok") else 1
+        if argv[0] == "repl":
+            print("probe repl: '<cmd> [key=value ...]', 'quit' to exit (the daemon keeps running)")
+            while True:
+                try:
+                    line = input("probe> ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                    return 0
+                if not line:
+                    continue
+                if line in ("quit", "exit"):
+                    return 0
+                try:
+                    parts = shlex.split(line)
+                    kwargs = parse_kv(parts[1:])
+                except ValueError as e:
+                    print(e)
+                    continue
+                try:
+                    print(json.dumps(client.call(parts[0], **kwargs), indent=2))
+                except (ConnectionError, OSError) as e:
+                    print(f"probe connection error: {e}", file=sys.stderr)
+                    return 3
+
+        try:
+            kwargs = parse_kv(argv[1:])
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
+        try:
+            resp = client.call(argv[0], **kwargs)
+        except (ConnectionError, OSError) as e:
+            print(f"probe connection error: {e}", file=sys.stderr)
+            return 3
+        print(json.dumps(resp, indent=2))
+        return 0 if resp.get("ok") else 1
+    finally:
+        client.close()
 
 
 def cli() -> None:

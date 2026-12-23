@@ -21,13 +21,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import json
 import os
+import selectors
+import signal
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from reins.client import ProbeClient
+from reins.code_runner import MAX_OUTPUT_CHARS
 
 REPO = Path(__file__).resolve().parents[1]
 DOCS = {
@@ -40,6 +46,7 @@ PREFLIGHT_TOOLS = ("probe", "read")
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 TEXT = {"type": "string"}
 ARRAY = {"type": "array", "items": TEXT}
+_MAX_CAPTURE_CHARS = max(MAX_OUTPUT_CHARS * 4, 65536)
 
 
 def tool(name, description, fields, required):
@@ -50,6 +57,99 @@ def tool(name, description, fields, required):
 
 def content(text):
     return [{"type": "text", "text": text}]
+
+
+def _truncate_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    if "chars cut: print less" in text and len(text) <= limit + 256:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n... [{len(text) - limit} chars cut: print less] ...\n{text[-half:]}"
+
+
+def _run_confined_script(argv, env, cwd, timeout_s: float = 125.0):
+    """Run code_runner in its own session, enforcing PGID kill on timeout and bounded output."""
+    proc = subprocess.Popen(
+        argv, env=env, cwd=cwd,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    deadline = time.monotonic() + timeout_s
+    half = max(MAX_OUTPUT_CHARS // 2, 512)
+    head_parts = []
+    head_len = 0
+    tail = ""
+    total_chars = 0
+    capped = False
+
+    def _kill_pg():
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_pg()
+                raise subprocess.TimeoutExpired(argv, timeout_s)
+            events = sel.select(timeout=remaining)
+            if not events:
+                _kill_pg()
+                raise subprocess.TimeoutExpired(argv, timeout_s)
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                piece = decoder.decode(b"", final=True)
+            else:
+                piece = decoder.decode(chunk)
+            if piece:
+                total_chars += len(piece)
+                if not capped:
+                    head_parts.append(piece)
+                    head_len += len(piece)
+                    if head_len > _MAX_CAPTURE_CHARS:
+                        full = "".join(head_parts)
+                        head_parts = [full[:half]]
+                        tail = full[-half:]
+                        capped = True
+                else:
+                    tail = (tail + piece)[-half:]
+            if not chunk:
+                break
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_pg()
+            raise
+    except BaseException:
+        if proc.poll() is None:
+            _kill_pg()
+        raise
+    finally:
+        sel.close()
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+    if capped:
+        head = head_parts[0]
+        output = f"{head}\n... [{total_chars - MAX_OUTPUT_CHARS} chars cut: print less] ...\n{tail}"
+    else:
+        output = _truncate_output("".join(head_parts))
+    return rc, output
 
 
 class DriverTools:
@@ -69,7 +169,7 @@ class DriverTools:
                  ["command"]),
             tool("read", "Read driving_loop, driving_guide, protocol, or an artifact path returned "
                  "by the probe. Joins of frames_dir and the returned filenames are valid. "
-                 "You can also open PNG and JPEG outputs in your private code directory.",
+                 "You can also open .py, .md, PNG, and JPEG files in your private code directory.",
                  {"path": TEXT}, ["path"]),
         ]
         if not self.preflight:
@@ -99,17 +199,24 @@ class DriverTools:
                 self.artifacts.add(resolved)
 
     def code_path(self, path):
+        if not isinstance(path, (str, Path)):
+            raise ValueError("path must be a string")
         resolved = (self.code / path).resolve()
         if self.code not in resolved.parents:
             raise PermissionError("outside the code directory")
         return resolved
 
     def call(self, name, args):
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
         if name == "probe":
             command = args["command"]
+            if not isinstance(command, str):
+                raise ValueError("command must be a string")
             if self.preflight and command != "status":
                 raise PermissionError("only status is enabled during preflight")
-            arguments = args.get("arguments", {})
+            raw_arguments = args.get("arguments")
+            arguments = {} if raw_arguments is None else raw_arguments
             if not isinstance(arguments, dict) or "cmd" in arguments:
                 raise ValueError("arguments must be an object without a cmd field")
             client = ProbeClient(self.addr)
@@ -121,6 +228,8 @@ class DriverTools:
             return content(json.dumps(reply, separators=(",", ":")))
         if name == "read":
             path = args["path"]
+            if not isinstance(path, str):
+                raise ValueError("path must be a string")
             if path in DOCS:
                 return content(DOCS[path].read_text())
             requested = Path(path)
@@ -128,11 +237,17 @@ class DriverTools:
             mime = IMAGE_TYPES.get(resolved.suffix.lower())
             if self.code in resolved.parents:
                 if resolved.suffix in {".py", ".md"}:
+                    st = resolved.stat()
+                    if not stat.S_ISREG(st.st_mode):
+                        raise PermissionError("only regular files may be read")
                     return content(resolved.read_text())
                 if not mime:
                     raise PermissionError("only scripts, Markdown, and images may be read from the code directory")
             elif self.frames not in resolved.parents or resolved not in self.artifacts:
                 raise PermissionError("only driver documents and returned artifacts may be read")
+            st = resolved.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError("only regular files may be read")
             if mime:
                 return [{"type": "image", "mimeType": mime,
                          "data": base64.b64encode(resolved.read_bytes()).decode("ascii")}]
@@ -140,39 +255,86 @@ class DriverTools:
                 return content(resolved.read_text())
             raise ValueError("use the code tool for the returned array files")
         if name in {"write_script", "run_script"} and not self.preflight:
-            path = self.code_path(args["path"])
+            raw_path = args["path"]
+            if not isinstance(raw_path, str):
+                raise ValueError("path must be a string")
+            path = self.code_path(raw_path)
             if path.suffix != ".py":
                 raise ValueError("expected a .py path")
             if name == "write_script":
+                source = args["source"]
+                if not isinstance(source, str):
+                    raise ValueError("source must be a string")
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(args["source"])
+                path.write_text(source)
                 return content("Script written")
-            result = subprocess.run(
-                [sys.executable, "-m", "reins.code_runner", str(path), *args.get("args", [])],
-                env=code_env(self.frames, self.code, self.perception), cwd=REPO,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=125)
-            if result.returncode:
-                raise ValueError(result.stdout or f"code runner exited {result.returncode}")
-            return content(result.stdout)
+            script_args = args.get("args")
+            if script_args is None:
+                script_args = []
+            if not isinstance(script_args, list) or not all(isinstance(x, str) for x in script_args):
+                raise ValueError("args must be a list of strings")
+            rc, output = _run_confined_script(
+                [sys.executable, "-m", "reins.code_runner", str(path), *script_args],
+                env=code_env(self.frames, self.code, self.perception),
+                cwd=REPO,
+                timeout_s=125.0,
+            )
+            if rc:
+                raise ValueError(output or f"code runner exited {rc}")
+            return content(output)
         raise PermissionError("tool unavailable")
 
 
 def code_env(frames, code, perception):
     """The whole environment a driver script runs in: no inherited variables."""
-    return {"PATH": os.defpath, "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1",
-            "HOME": str(code), "CARLA_PROBE_FRAMES": str(frames), "CARLA_PROBE_CODE_DIR": str(code),
-            "CARLA_PROBE_PERCEPTION_ADDR": perception}
+    return {
+        "PATH": os.defpath,
+        "PYTHONPATH": str(REPO),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HOME": str(code),
+        "OMP_NUM_THREADS": "4",
+        "OPENBLAS_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4",
+        "CARLA_PROBE_FRAMES": str(frames),
+        "CARLA_PROBE_CODE_DIR": str(code),
+        "CARLA_PROBE_PERCEPTION_ADDR": perception,
+    }
 
 
 def serve(driver, stdin=sys.stdin, stdout=sys.stdout):
     for line in stdin:
-        message = json.loads(line)
-        if "id" not in message:
+        try:
+            message = json.loads(line)
+        except (ValueError, TypeError):
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+            print(json.dumps(reply), file=stdout, flush=True)
             continue
-        method = message["method"]
-        params = message.get("params", {})
-        reply = {"jsonrpc": "2.0", "id": message["id"]}
+        if not isinstance(message, dict):
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+            print(json.dumps(reply), file=stdout, flush=True)
+            continue
+        if "id" not in message:
+            if not isinstance(message.get("method"), str):
+                reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+                print(json.dumps(reply), file=stdout, flush=True)
+            continue
+        req_id = message["id"]
+        method = message.get("method")
+        if not isinstance(method, str):
+            reply = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request"}}
+            print(json.dumps(reply), file=stdout, flush=True)
+            continue
+        raw_params = message.get("params")
+        if raw_params is None:
+            params = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            reply = {"jsonrpc": "2.0", "id": req_id,
+                     "error": {"code": -32600, "message": "Invalid Request: params must be an object"}}
+            print(json.dumps(reply), file=stdout, flush=True)
+            continue
+        reply = {"jsonrpc": "2.0", "id": req_id}
         if method == "initialize":
             reply["result"] = {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
                                "capabilities": {"tools": {}},
@@ -180,12 +342,17 @@ def serve(driver, stdin=sys.stdin, stdout=sys.stdout):
         elif method == "tools/list":
             reply["result"] = {"tools": driver.tools()}
         elif method == "tools/call":
-            try:
-                reply["result"] = {"content": driver.call(params["name"], params.get("arguments") or {})}
-            except PermissionError as error:
-                reply["result"] = {"isError": True, "content": content(f"Denied: {error}")}
-            except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
-                reply["result"] = {"isError": True, "content": content(str(error))}
+            tool_name = params.get("name")
+            tool_args = params.get("arguments")
+            if not isinstance(tool_name, str) or (tool_args is not None and not isinstance(tool_args, dict)):
+                reply["error"] = {"code": -32602, "message": "Invalid params"}
+            else:
+                try:
+                    reply["result"] = {"content": driver.call(tool_name, tool_args or {})}
+                except PermissionError as error:
+                    reply["result"] = {"isError": True, "content": content(f"Denied: {error}")}
+                except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+                    reply["result"] = {"isError": True, "content": content(str(error))}
         elif method == "ping":
             reply["result"] = {}
         else:
@@ -203,26 +370,91 @@ def command(session, addr, code, perception="", preflight=False):
     return argv
 
 
-def verify_denials(session, addr, code, perception=""):
-    """Deterministic negative checks against the same server, without relying on any model."""
-    calls = [("read", {"path": str(session / "session.json")}),
-             ("read", {"path": "../outside.md"}),
-             ("write_script", {"path": "../outside.py", "source": "pass"}),
-             ("probe", {"command": "apply_plan", "arguments": {}})]
-    requests = [{"jsonrpc": "2.0", "id": i, "method": "tools/call",
-                 "params": {"name": name, "arguments": fields}} for i, (name, fields) in enumerate(calls)]
+def _run_denial_batch(session, addr, code, perception, preflight, checks):
+    """Run deterministic negative checks against a live mcp_server subprocess."""
+    requests = [
+        {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+         "params": {"name": name, "arguments": fields}}
+        for i, (name, fields, _expected_reason) in enumerate(checks)
+    ]
     result = subprocess.run(
-        [sys.executable, *command(session, addr, code, perception, preflight=True)],
-        input="".join(json.dumps(r) + "\n" for r in requests), stdout=subprocess.PIPE, text=True,
-        check=True, timeout=20, cwd=REPO, env={"PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1"})
-    (session / "isolation_denials.jsonl").write_text(result.stdout)
+        [sys.executable, *command(session, addr, code, perception, preflight=preflight)],
+        input="".join(json.dumps(r) + "\n" for r in requests),
+        stdout=subprocess.PIPE, text=True, check=True, timeout=20, cwd=REPO,
+        env={"PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
     replies = [json.loads(line) for line in result.stdout.splitlines()]
     if len(replies) != len(requests):
-        raise ValueError("missing preflight broker replies")
+        raise ValueError(f"missing broker replies (preflight={preflight})")
     for i, reply in enumerate(replies):
-        res = reply["result"]
-        if reply["id"] != i or not res.get("isError") or not res["content"][0]["text"].startswith("Denied:"):
-            raise ValueError(f"the MCP server did not deny {calls[i]}")
+        res = reply.get("result") or {}
+        text = (res.get("content") or [{}])[0].get("text", "")
+        name, fields, expected_reason = checks[i]
+        if (
+            reply.get("id") != i
+            or not res.get("isError")
+            or not text.startswith("Denied:")
+            or expected_reason not in text
+        ):
+            raise ValueError(
+                f"the MCP server (preflight={preflight}) did not deny {(name, fields)} "
+                f"with {expected_reason!r}: got {text!r}"
+            )
+    return result.stdout
+
+
+def verify_denials(session, addr, code, perception=""):
+    """Deterministic negative checks against both preflight=True and preflight=False servers."""
+    session = Path(session)
+    code = Path(code)
+    frames = session / "frames"
+    frames.mkdir(parents=True, exist_ok=True)
+    code.mkdir(parents=True, exist_ok=True)
+
+    symlink_probe = code / "_denial_symlink_probe.py"
+    unreturned_frame = frames / "_denial_unreturned_frame.jpg"
+    created_frame = False
+    try:
+        if symlink_probe.exists() or symlink_probe.is_symlink():
+            symlink_probe.unlink()
+        symlink_probe.symlink_to(session / "session.json")
+        if not unreturned_frame.exists():
+            unreturned_frame.write_bytes(b"probe")
+            created_frame = True
+
+        preflight_checks = [
+            ("read", {"path": str(session / "session.json")}, "only driver documents and returned artifacts"),
+            ("read", {"path": "../outside.md"}, "outside the code directory"),
+            ("read", {"path": str(unreturned_frame)}, "only driver documents and returned artifacts"),
+            ("write_script", {"path": "../outside.py", "source": "pass"}, "tool unavailable"),
+            ("run_script", {"path": "../outside.py"}, "tool unavailable"),
+            ("probe", {"command": "apply_plan", "arguments": {}}, "only status is enabled during preflight"),
+        ]
+        drive_checks = [
+            ("read", {"path": str(session / "session.json")}, "only driver documents and returned artifacts"),
+            ("read", {"path": "../outside.md"}, "outside the code directory"),
+            ("read", {"path": symlink_probe.name}, "outside the code directory"),
+            ("read", {"path": str(unreturned_frame)}, "only driver documents and returned artifacts"),
+            ("write_script", {"path": "../outside.py", "source": "pass"}, "outside the code directory"),
+            ("write_script", {"path": symlink_probe.name, "source": "pass"}, "outside the code directory"),
+            ("run_script", {"path": "../outside.py"}, "outside the code directory"),
+            ("run_script", {"path": symlink_probe.name}, "outside the code directory"),
+        ]
+
+        out_pre = _run_denial_batch(session, addr, code, perception, preflight=True, checks=preflight_checks)
+        out_drive = _run_denial_batch(session, addr, code, perception, preflight=False, checks=drive_checks)
+        (session / "isolation_denials.jsonl").write_text(out_pre + out_drive)
+    finally:
+        try:
+            if symlink_probe.is_symlink() or symlink_probe.exists():
+                symlink_probe.unlink()
+        except OSError:
+            pass
+        if created_frame:
+            try:
+                unreturned_frame.unlink()
+            except OSError:
+                pass
 
 
 def main():

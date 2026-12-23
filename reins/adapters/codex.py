@@ -8,8 +8,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from reins.adapters.base import Agent, Event
-from reins.mcp_server import REPO
+from reins.adapters.base import Agent, Event, copy_secret
+from reins.mcp_server import REPO, TOOLS
 
 
 class Codex(Agent):
@@ -26,9 +26,16 @@ class Codex(Agent):
         codex_home.mkdir(exist_ok=True)
         source = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
         if source.is_file():
-            shutil.copyfile(source, codex_home / "auth.json")
-            (codex_home / "auth.json").chmod(0o600)
-        env = {"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": os.defpath,
+            copy_secret(source, codex_home / "auth.json")
+        path_parts = []
+        for exe in (self.cli, "node"):
+            found = shutil.which(exe)
+            if found:
+                parent = str(Path(found).parent)
+                if parent not in path_parts:
+                    path_parts.append(parent)
+        path_parts.append(os.defpath)
+        env = {"HOME": str(home), "CODEX_HOME": str(codex_home), "PATH": os.pathsep.join(path_parts),
                "TMPDIR": str(home), "LANG": "C.UTF-8"}
         if os.environ.get("OPENAI_API_KEY"):
             env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
@@ -78,23 +85,36 @@ PYTHONDONTWRITEBYTECODE = "1"
     def events(self, row):
         if row.get("type") not in {"item.started", "item.completed"}:
             return
-        item = row.get("item", {})
-        if item.get("type") in {"agent_message", "reasoning", "error"}:
+        item = row.get("item")
+        if not isinstance(item, dict):
             return
-        if item.get("type") != "mcp_tool_call" or item.get("server") != "carla":
-            yield Event(item.get("type", "unknown"))
+        item_type = item.get("type")
+        if item_type in {"agent_message", "reasoning", "error"}:
             return
-        args = item.get("arguments") or {}
+        if item_type != "mcp_tool_call" or item.get("server") != "carla":
+            label = item_type if isinstance(item_type, str) and item_type else "unknown"
+            if label in TOOLS:
+                label = f"external:{label}"
+            yield Event(label)
+            return
+        tool = item.get("tool")
+        if not isinstance(tool, str) or not tool:
+            yield Event("external:missing_tool")
+            return
+        raw_args = item.get("arguments")
+        args = raw_args if isinstance(raw_args, dict) else {}
         if row["type"] == "item.started":
-            yield Event(item["tool"], args)
+            yield Event(tool, args)
             return
-        result = item.get("result") or {}
-        texts = [b.get("text", "") for b in result.get("content", []) if b.get("type") == "text"]
-        yield Event(item["tool"], args, text="".join(texts),
+        raw_result = item.get("result")
+        result = raw_result if isinstance(raw_result, dict) else {}
+        blocks = result.get("content") or []
+        texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        yield Event(tool, args, text="".join(texts),
                     ok=item.get("status") == "completed" and not result.get("isError"))
 
     def final_text(self, row):
-        item = row.get("item", {})
-        if row.get("type") == "item.completed" and item.get("type") == "agent_message":
+        item = row.get("item")
+        if isinstance(item, dict) and row.get("type") == "item.completed" and item.get("type") == "agent_message":
             return item.get("text")
         return None

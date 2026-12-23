@@ -1,7 +1,7 @@
 """Run one agent on a paused session: isolation preflight, then the drive. The same for every family.
 
-1. Deterministic denials: the MCP server, in preflight mode, must refuse private reads, writes
-   outside the code directory, and driving commands (no model involved).
+1. Deterministic denials: the MCP server, in both preflight and drive modes, must refuse private
+   reads, writes/runs outside the code directory, symlink escapes, and driving commands (no model).
 2. Live preflight: the agent, launched exactly as for the drive but with the preflight server, must
    connect, read `protocol` and call `status`, and use nothing else.
 3. The drive: every tool event in the agent's stream is checked against the four carla tools; any
@@ -10,10 +10,15 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
+import os
+import selectors
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from reins import mcp_server
@@ -28,32 +33,109 @@ class IsolationError(RuntimeError):
     pass
 
 
+_ALLOWED_INIT_META_TOOLS = frozenset({"ToolSearch"})
+
+
+def _check_init_tools(agent: Agent, row: dict, allowed) -> None:
+    """If the CLI emits an init tool list (e.g. Claude system/init), verify no extra tools are exposed."""
+    if row.get("type") == "system" and row.get("subtype") == "init":
+        advertised = row.get("tools")
+        if isinstance(advertised, list) and agent.tool_names:
+            expected = {agent.tool_names[t] for t in allowed if t in agent.tool_names}
+            if agent.name == "claude":
+                expected |= _ALLOWED_INIT_META_TOOLS
+            disallowed = [t for t in advertised if t not in expected]
+            if disallowed:
+                raise IsolationError(
+                    f"{agent.name} exposed disallowed tool(s) at init: {disallowed}"
+                )
+
+
 def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin_text, allowed, timeout=None):
     """Stream the agent's events to `transcript`; return (exit code, tool results, final text)."""
     results, final = [], None
+    deadline = time.monotonic() + timeout if timeout is not None else None
     with transcript.open("w") as out, stderr.open("w") as err, subprocess.Popen(
             cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=err, cwd=cwd, env=env, text=True) as process:
+            stdout=subprocess.PIPE, stderr=err, cwd=cwd, env=env,
+            start_new_session=True) as process:
+        sel = selectors.DefaultSelector()
+        assert process.stdout is not None
+        sel.register(process.stdout, selectors.EVENT_READ)
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        buf = ""
+
+        def _handle_line(line: str) -> None:
+            nonlocal final
+            out.write(line)
+            out.flush()
+            row = agent.parse(line)
+            if row is None:
+                return
+            _check_init_tools(agent, row, allowed)
+            final = agent.final_text(row) or final
+            for event in agent.events(row):
+                if event.tool not in allowed and not event.allowed_extra:
+                    raise IsolationError(f"{agent.name} used a tool outside the carla server: {event.tool}")
+                if event.text is not None and event.tool in allowed:
+                    results.append(event)
+
         try:
-            if stdin_text is not None:
-                process.stdin.write(stdin_text)
-                process.stdin.close()
-            for line in process.stdout:
-                out.write(line)
-                out.flush()
-                row = agent.parse(line)
-                if row is None:
-                    continue
-                final = agent.final_text(row) or final
-                for event in agent.events(row):
-                    if event.tool not in allowed and not event.allowed_extra:
-                        raise IsolationError(f"{agent.name} used a tool outside the carla server: {event.tool}")
-                    if event.text is not None and event.tool in allowed:
-                        results.append(event)
-            return process.wait(timeout=timeout), results, final
+            if stdin_text is not None and process.stdin is not None:
+                try:
+                    process.stdin.write(stdin_text.encode("utf-8"))
+                    process.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        process.stdin.close()
+                    except OSError:
+                        pass
+
+            while True:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                else:
+                    remaining = None
+                ready = sel.select(timeout=remaining)
+                if not ready:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    buf += decoder.decode(b"", final=True)
+                    if buf:
+                        _handle_line(buf)
+                        buf = ""
+                    break
+                buf += decoder.decode(chunk)
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    _handle_line(line + "\n")
+
+            wait_timeout = max(0.0, deadline - time.monotonic()) if deadline is not None else None
+            return process.wait(timeout=wait_timeout), results, final
         finally:
+            sel.close()
             if process.poll() is None:
-                process.terminate()
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
 
 
 def verify_preflight(results):
@@ -65,8 +147,13 @@ def verify_preflight(results):
             raise IsolationError(f"unexpected call in the preflight: {key!r}")
         if not event.ok or not event.text:
             raise IsolationError(f"no verified result for {key!r}")
-        if event.tool == "probe" and not json.loads(event.text).get("ok"):
-            raise IsolationError("probe status failed in the preflight")
+        if event.tool == "probe":
+            try:
+                parsed = json.loads(event.text)
+            except (ValueError, TypeError) as exc:
+                raise IsolationError(f"probe status returned invalid JSON in the preflight: {exc}") from exc
+            if not isinstance(parsed, dict) or not parsed.get("ok"):
+                raise IsolationError("probe status failed in the preflight")
         observed.add(key)
     if observed != expected:
         raise IsolationError(f"missing preflight evidence: saw {sorted(observed)}")
@@ -80,9 +167,14 @@ def preflight(agent: Agent, home: Path, work: Path, env, session: Path, addr: st
                   mcp_server.PREFLIGHT_TOOLS)
     names = agent.tool_names
     check = CHECK_PROMPT.format(read=names["read"], probe=names["probe"])
-    rc, results, _ = run_agent(agent, agent.command(home, check, model, effort), env, work,
-                               session / "isolation_check.jsonl", session / "isolation_check_stderr.log",
-                               agent.stdin(check), set(mcp_server.PREFLIGHT_TOOLS), timeout=300)
+    try:
+        rc, results, _ = run_agent(agent, agent.command(home, check, model, effort), env, work,
+                                   session / "isolation_check.jsonl", session / "isolation_check_stderr.log",
+                                   agent.stdin(check), set(mcp_server.PREFLIGHT_TOOLS), timeout=300)
+    except subprocess.TimeoutExpired as exc:
+        raise IsolationError(
+            f"the preflight run timed out (see {session}/isolation_check_stderr.log)"
+        ) from exc
     if rc:
         raise IsolationError(f"the preflight run exited {rc} (see {session}/isolation_check_stderr.log)")
     verify_preflight(results)
@@ -122,13 +214,21 @@ def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, m
 
 def served_model(transcript: Path):
     try:
-        for line in transcript.open():
-            if '"model"' in line:
-                row = json.loads(line)
-                model = row.get("model") or (row.get("message") or {}).get("model")
+        with transcript.open() as f:
+            for line in f:
+                if '"model"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                msg = row.get("message")
+                model = row.get("model") or (msg.get("model") if isinstance(msg, dict) else None)
                 if isinstance(model, str):
                     return model
-    except (OSError, ValueError):
+    except OSError:
         pass
     return None
 
