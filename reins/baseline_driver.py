@@ -14,8 +14,10 @@ against a session started with scripts/run_session.sh.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
+from typing import List, Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -26,25 +28,32 @@ WHY = {
 }
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("addr")
-    ap.add_argument("--policy", choices=sorted(WHY), required=True)
-    ap.add_argument("--ticks", type=int, default=40, help="ticks per command (default %(default)s)")
-    ap.add_argument("--speed", type=float, default=5.0, help="route policy: target speed, m/s")
-    ap.add_argument("--wait", type=float, default=900.0)
-    args = ap.parse_args()
+def _waypoints_for_nav(nav: Optional[Sequence[Sequence[float]]]) -> List[List[float]]:
+    """Build a valid >=2-point plan from route_points_ego, continuing straight when <2 remain."""
+    pts = [[float(p[0]), float(p[1])] for p in (nav or [])]
+    if len(pts) >= 2:
+        return pts
+    if len(pts) == 1:
+        x, y = pts[0]
+        if math.hypot(x, y) >= 1.0 and x > 0.0:
+            return [[round(x * 0.5, 2), round(y * 0.5, 2)], [x, y]]
+    return [[2.0, 0.0], [5.0, 0.0]]
 
-    probe = ProbeClient(args.addr, wait_s=args.wait)
+
+def run_driver(probe: ProbeClient, *, ticks: int = 40, speed: float = 5.0) -> int:
     status = probe.call("status")
-    assert status.get("ok"), status
+    if not status.get("ok"):
+        print(f"status refused: {status.get('error')}")
+        return 1
     n = 0
     while True:
-        nav = (probe.call("percept")["observe"].get("nav") or {}).get("route_points_ego")
-        if not nav or len(nav) < 2:
-            print("no route points left")
-            break
-        reply = probe.call("apply_plan", waypoints=nav, ticks=args.ticks, target_speed=args.speed, why=WHY["route"])
+        percept = probe.call("percept")
+        if not percept.get("ok"):
+            print(f"percept refused: {percept.get('error')}")
+            return 1
+        nav = ((percept.get("observe") or {}).get("nav") or {}).get("route_points_ego")
+        wps = _waypoints_for_nav(nav)
+        reply = probe.call("apply_plan", waypoints=wps, ticks=ticks, target_speed=speed, why=WHY["route"])
         n += 1
         if not reply.get("ok"):
             print(f"command refused: {reply.get('error')}")
@@ -52,12 +61,27 @@ def main() -> int:
         res = reply.get("result") or {}
         st = reply.get("status") or {}
         if n % 10 == 0:
-            print(f"cmd {n:>4}  step {st.get('step'):>5}  v={st.get('speed_mps')}  "
+            step_val = st.get("step")
+            step_str = "-" if step_val is None else f"{step_val:>5}"
+            print(f"cmd {n:>4}  step {step_str}  v={st.get('speed_mps')}  "
                   f"progress={(st.get('route') or {}).get('progress_pct')}%", flush=True)
         if res.get("reason") in ("route_end", "shutdown"):
             print(f"done: {res.get('reason')} after {n} commands")
             break
     return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("addr")
+    ap.add_argument("--policy", choices=sorted(WHY), required=True)
+    ap.add_argument("--ticks", type=int, default=40, help="ticks per command (default %(default)s)")
+    ap.add_argument("--speed", type=float, default=5.0, help="route policy: target speed, m/s")
+    ap.add_argument("--wait", type=float, default=900.0)
+    args = ap.parse_args(argv)
+
+    probe = ProbeClient(args.addr, wait_s=args.wait)
+    return run_driver(probe, ticks=args.ticks, speed=args.speed)
 
 
 if __name__ == "__main__":

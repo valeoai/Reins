@@ -27,16 +27,27 @@ class Camera:
         self.mount = (float(m["x"]), -float(m["y"]), float(m["z"]))   # fwd, left, up
         self.yaw = math.radians(float(m.get("yaw", 0.0)))              # + = turned right (CARLA)
         self.pitch = math.radians(float(m.get("pitch", 0.0)))          # + = nose up
+        self.roll = math.radians(float(m.get("roll", 0.0)))            # + = banked right (CARLA)
         key = "full_jpg" if size == "full" else "jpg"
-        k = spec["intrinsics"][key]
+        intr = spec.get("intrinsics") or {}
+        if key not in intr:
+            avail = ", ".join(sorted(intr)) or "none"
+            raise KeyError(
+                f"camera {name!r} has no {key!r} intrinsics (available: {avail}); "
+                f"if full_res_frames is false, load with size='half'"
+            )
+        k = intr[key]
         self.fx, self.fy, self.cx, self.cy = float(k["fx"]), float(k["fy"]), float(k["cx"]), float(k["cy"])
         self.width, self.height = int(k["width"]), int(k["height"])
         self.size = size
         # Camera axes in the ego frame (fwd, left, up).
         cp, sp, cy, sy = math.cos(self.pitch), math.sin(self.pitch), math.cos(self.yaw), math.sin(self.yaw)
+        cr, sr = math.cos(self.roll), math.sin(self.roll)
         fwd = np.array([cp * cy, -cp * sy, sp])          # optical axis
-        right = np.array([-sy, -cy, 0.0])                # image x
-        up = np.array([-sp * cy, sp * sy, cp])
+        right0 = np.array([-sy, -cy, 0.0])
+        up0 = np.array([-sp * cy, sp * sy, cp])
+        right = cr * right0 - sr * up0                   # image x
+        up = sr * right0 + cr * up0                      # image -y
         self.R = np.stack([right, -up, fwd], axis=1)     # columns: image x, image y (down), optical axis
         self.C = np.array(self.mount)
 

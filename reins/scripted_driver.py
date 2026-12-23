@@ -140,6 +140,19 @@ class ScriptedDriver:
         self.last_speed = 0.0
         self.n = 0
 
+    def close(self) -> None:
+        if self.log is not None:
+            try:
+                self.log.close()
+            finally:
+                self.log = None
+
+    def __enter__(self) -> "ScriptedDriver":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     # ---- perception ------------------------------------------------------------------------
     def look(self, frames_dir: str) -> Dict:
         try:
@@ -195,25 +208,45 @@ class ScriptedDriver:
     # ---- path ------------------------------------------------------------------------------
     def base_path(self, nav: Dict, lanes: Dict) -> Tuple[List[float], List[float], str]:
         """(fwd samples, left samples) of the path to drive, and how it was built."""
-        rp = nav.get("route_points_ego") or []
-        rf = [0.0] + [p[0] for p in rp]
-        rl = [0.0] + [p[1] for p in rp]
-        # order by fwd (route points behind are dropped by the daemon; keep monotone)
-        pts = sorted(zip(rf, rl))
-        rf, rl = [p[0] for p in pts], [p[1] for p in pts]
-        if len(rf) >= 3:
-            rl[0] = rl[1] - (rl[2] - rl[1]) * (rf[1] / max(1e-3, rf[2] - rf[1]))  # extrapolate to 0
+        rp = [(float(p[0]), float(p[1])) for p in (nav.get("route_points_ego") or [])]
+        # Keep route points in polyline order (never sort by fwd, which scrambles sharp turns / U-turns).
+        first_ahead = next((i for i, (f, _) in enumerate(rp) if f > 0.0), None)
+        if first_ahead is None:
+            poly = [(0.0, 0.0), (40.0, 0.0)]
+        elif first_ahead > 0:
+            f0, l0_prev = rp[first_ahead - 1]
+            f1, l1 = rp[first_ahead]
+            t = -f0 / max(1e-6, f1 - f0)
+            l0 = l0_prev + t * (l1 - l0_prev)
+            poly = [(0.0, l0)] + rp[first_ahead:]
+        else:
+            l0 = 0.0
+            if len(rp) >= 2:
+                df = rp[1][0] - rp[0][0]
+                dl = rp[1][1] - rp[0][1]
+                # Skip linear extrapolation when consecutive points have near-zero fwd delta (e.g. 90 deg turn).
+                if abs(df) >= 0.5 and df > 0.0 and abs(dl) <= df:
+                    l0 = rp[0][1] - dl * (rp[0][0] / df)
+            poly = [(0.0, l0)] + rp
+        pf = [p[0] for p in poly]
+        pl = [p[1] for p in poly]
+        ss = [0.0]
+        for i in range(1, len(poly)):
+            ss.append(ss[-1] + math.hypot(pf[i] - pf[i - 1], pl[i] - pl[i - 1]))
         cmd = ((nav.get("next_command") or {}).get("command") or "").upper()
         cmd_d = (nav.get("next_command") or {}).get("distance_m")
         turning = cmd in ("LEFT", "RIGHT") and cmd_d is not None and cmd_d < 15.0
-        bend = len(rf) >= 3 and abs(interp(rf, rl, 20.0) - interp(rf, rl, 5.0)) > 2.5
+        bend = len(ss) >= 2 and (
+            abs(interp(ss, pl, 20.0) - interp(ss, pl, 5.0)) > 2.5
+            or interp(ss, pf, 20.0) < interp(ss, pf, 5.0)
+        )
         centre = lanes.get("centre_left") if lanes else None
         width = lanes.get("width") if lanes else None
         how = "route"
         lane_off = 0.0
         if centre is not None and not turning and not bend and (width is None or 2.4 <= width <= 4.6):
             # where the lane says I should be, relative to where the route says: hold against noise
-            want = centre - interp(rf, rl, 0.0)
+            want = centre - pl[0]
             if abs(want) < 1.8:
                 if self.lat_target is None or abs(want - self.lat_target) <= 0.3:
                     self.lat_target = want if self.lat_target is None else self.lat_target
@@ -226,16 +259,24 @@ class ScriptedDriver:
                 how = "lane"
         else:
             self.lat_target, self.lat_pending = None, None
-        fs = [2.5 * i for i in range(1, 7)] + [17.5, 20.0, 25.0, 30.0, 40.0]
-        ls = []
-        for f in fs:
-            w = math.exp(-f / 15.0)            # near points from the lane, far ones from the route
-            ls.append(interp(rf, rl, f) + w * lane_off)
+        s_samples = [2.5 * i for i in range(1, 7)] + [17.5, 20.0, 25.0, 30.0, 40.0]
+        fs: List[float] = []
+        ls: List[float] = []
+        for s_val in s_samples:
+            w = math.exp(-s_val / 15.0)            # near points from the lane, far ones from the route
+            fs.append(interp(ss, pf, s_val))
+            ls.append(interp(ss, pl, s_val) + w * lane_off)
         return fs, ls, how
 
     @staticmethod
     def path_left_at(fs: List[float], ls: List[float], f: float) -> float:
-        return interp([0.0] + fs, [ls[0] - (ls[1] - ls[0])] + ls, f)
+        if not fs:
+            return 0.0
+        if len(fs) >= 2 and abs(fs[1] - fs[0]) >= 0.5:
+            l0 = ls[0] - (ls[1] - ls[0]) * (fs[0] / (fs[1] - fs[0]))
+        else:
+            l0 = ls[0]
+        return interp([0.0] + fs, [l0] + ls, f)
 
     @staticmethod
     def curve_speed(fs: List[float], ls: List[float]) -> float:
@@ -255,12 +296,14 @@ class ScriptedDriver:
         return max(3.0, vmax)
 
     # ---- the decision ----------------------------------------------------------------------
-    def decide(self, rep: Dict) -> Dict:
+    def decide(self, rep: Dict, s: Optional[Dict] = None) -> Dict:
         obs = rep.get("observe") or {}
         st = rep.get("status") or {}
         nav = obs.get("nav") or {}
         speed = float(st.get("speed_mps") or 0.0)
-        s = self.look(rep.get("frames_dir") or "")
+        replan = s is not None
+        if s is None:
+            s = self.look(rep.get("frames_dir") or "")
         fs, ls, how = self.base_path(nav, s.get("lanes") or {})
         cmd = ((nav.get("next_command") or {}).get("command") or "").upper()
         cmd_d = (nav.get("next_command") or {}).get("distance_m")
@@ -363,7 +406,8 @@ class ScriptedDriver:
                 continue
             line = o["fwd"] - 1.0
             if line < 3.5 and speed < 0.1:
-                self.stop_sign_wait += self.last_ticks_s()
+                if not replan:
+                    self.stop_sign_wait += self.last_ticks_s()
                 if self.stop_sign_wait >= STOP_SIGN_HOLD_S:
                     self.stop_signs_done.append(sign_odo)
                     self.stop_sign_wait = 0.0
@@ -424,7 +468,7 @@ class ScriptedDriver:
             q["Q4"] = "y"
             notes.append(f"{o['class']} at ({o['fwd']:.1f}, {o['left']:.1f}) reaches my path in {tc:.1f} s: stop")
             stop_at = 0.0 if stop_at is None else min(stop_at, 0.0)
-            if self.stuck_for() > STUCK_CREEP_S:
+            if self.stuck_for() > STUCK_CREEP_S and q["Q3"] == "n":
                 stop_at = None
                 target = min(target, 2.0)
                 notes.append(f"stopped {self.stuck_for():.0f} s: creeping at 2 m/s")
@@ -440,7 +484,12 @@ class ScriptedDriver:
         if target == 0.0 or (lead is not None and lead["near_fwd"] - BODY_FRONT < 6):
             ticks = 6
         reach = max(target, speed) * ticks * DT + 10.0
-        wps = [[round(f, 2), round(l, 2)] for f, l in zip(fs, ls) if f <= max(15.0, reach)]
+        wps: List[List[float]] = []
+        for f, l in zip(fs, ls):
+            if f <= max(15.0, reach) or len(wps) < 2:
+                pt = [round(f, 2), round(l, 2)]
+                if not wps or math.hypot(pt[0] - wps[-1][0], pt[1] - wps[-1][1]) >= 0.1:
+                    wps.append(pt)
         if len(wps) < 2:
             wps = [[2.5, round(ls[0], 2)], [5.0, round(ls[1], 2)]]
         why = " ".join(f"{k}:{v}" for k, v in q.items()) + " - " + ("; ".join(notes) or f"clear: follow the {how} at {target} m/s")
@@ -452,7 +501,7 @@ class ScriptedDriver:
 
     def decide_again(self, rep: Dict, s: Dict, notes: List[str]) -> Dict:
         """Re-plan in the same look once a pass has been committed (so the offset applies now)."""
-        d = self.decide(rep)
+        d = self.decide(rep, s=s)
         d["why"] = (d["why"] + " | " + "; ".join(notes))[:900]
         return d
 
@@ -550,14 +599,18 @@ class ScriptedDriver:
                 continue
             if abs(o["left"]) < 1.6 and o["fwd"] > 0 and vf > 0.5 and abs(vl) < 0.8:
                 continue                                       # a lead going my way: Q2's job
+            yaw = math.radians(float(o.get("yaw_rel_deg") or 0.0))
+            cy, sy = abs(math.cos(yaw)), abs(math.sin(yaw))
+            half_f = cy * (o["length_m"] / 2.0) + sy * (o["width_m"] / 2.0)
+            half_l = sy * (o["length_m"] / 2.0) + cy * (o["width_m"] / 2.0)
             for k in range(0, int(horizon / 0.25) + 1):
                 t = k * 0.25
                 ef = v_plan * t
                 el = self.path_left_at(fs, ls, ef)
                 of, ol = o["fwd"] + vf * t, o["left"] + vl * t
                 m = margin + (0.8 if o["class"] in ("walker", "biker") else 0.0)
-                if abs(of - ef) < (BODY_FRONT + o["length_m"] / 2 + m) and \
-                        abs(ol - el) < (BODY_HALF_W + o["width_m"] / 2 + m):
+                if abs(of - ef) < (BODY_FRONT + half_f + m) and \
+                        abs(ol - el) < (BODY_HALF_W + half_l + m):
                     if best is None or t < best[1]:
                         best = (o, t)
                     break
@@ -565,51 +618,62 @@ class ScriptedDriver:
 
     # ---- the loop --------------------------------------------------------------------------
     def run(self) -> int:
-        st = self.p.call("status")
-        if not st.get("ok"):
-            print("status refused:", st.get("error"))
-            return 1
-        rep = self.p.call("percept")
-        self._last_ticks = 0
-        while True:
-            if not rep.get("ok"):
-                print("command refused:", rep.get("error"))
+        try:
+            st = self.p.call("status")
+            if not st.get("ok"):
+                print("status refused:", st.get("error"))
                 return 1
-            status = rep.get("status") or {}
-            self.t = float(status.get("sim_time") or self.t)
-            speed = float(status.get("speed_mps") or 0.0)
-            if speed < 0.1:
-                self.stopped_since = self.t if self.stopped_since is None else self.stopped_since
-            else:
-                self.stopped_since = None
-            t0 = time.time()
-            d = self.decide(rep)
-            think = time.time() - t0
-            out = self.p.call("apply_plan", waypoints=d["waypoints"], target_speed=d["target_speed"],
-                              ticks=d["ticks"], percept=True, why=d["why"])
-            self.n += 1
-            res = out.get("result") or {}
-            st2 = out.get("status") or {}
-            v2 = float(st2.get("speed_mps") or 0.0)
-            # odometry: mean of the speeds at both ends over the burst
-            ticks = res.get("ticks_advanced") or d["ticks"]
-            self._last_ticks = ticks
-            self.odo += max(0.0, (speed + v2) / 2) * ticks * DT
-            self.last_speed = v2
-            if self.log:
-                self.log.write(json.dumps({"n": self.n, "step": status.get("step"), "speed": speed, "odo": round(self.odo, 1),
-                                           "target": d["target_speed"], "ticks": d["ticks"], "how": d["how"], "q": d["q"],
-                                           "pass": self.pass_state, "why": d["why"], "think_s": round(think, 2),
-                                           "result": res.get("reason")}, default=str) + "\n")
-                self.log.flush()
-            if self.n % 10 == 0:
-                print(f"cmd {self.n:>4} step {st2.get('step')} v={v2:.1f} progress={(st2.get('route') or {}).get('progress_pct')}% {d['why'][:110]}", flush=True)
-            if res.get("reason") in ("route_end", "shutdown"):
-                print(f"done: {res.get('reason')} after {self.n} commands")
-                return 0
-            if "observe" not in out:          # percept=true should always return the next look
-                out = dict(out, **self.p.call("percept"))
-            rep = out
+            rep = self.p.call("percept")
+            self._last_ticks = 0
+            while True:
+                if not rep.get("ok"):
+                    print("command refused:", rep.get("error"))
+                    return 1
+                status = rep.get("status") or {}
+                self.t = float(status.get("sim_time") or self.t)
+                speed = float(status.get("speed_mps") or 0.0)
+                if speed < 0.1:
+                    self.stopped_since = self.t if self.stopped_since is None else self.stopped_since
+                else:
+                    self.stopped_since = None
+                t0 = time.time()
+                d = self.decide(rep)
+                think = time.time() - t0
+                out = self.p.call("apply_plan", waypoints=d["waypoints"], target_speed=d["target_speed"],
+                                  ticks=d["ticks"], percept=True, why=d["why"])
+                if not out.get("ok"):
+                    print("apply_plan refused:", out.get("error"))
+                    return 1
+                self.n += 1
+                res = out.get("result") or {}
+                st2 = out.get("status") or {}
+                v2 = float(st2.get("speed_mps") or 0.0)
+                # odometry: mean of the speeds at both ends over the burst
+                raw_ticks = res.get("ticks_advanced")
+                ticks = int(raw_ticks) if raw_ticks is not None else 0
+                self._last_ticks = ticks
+                self.odo += max(0.0, (speed + v2) / 2) * ticks * DT
+                self.last_speed = v2
+                if self.log:
+                    self.log.write(json.dumps({"n": self.n, "step": status.get("step"), "speed": speed, "odo": round(self.odo, 1),
+                                               "target": d["target_speed"], "ticks": d["ticks"], "how": d["how"], "q": d["q"],
+                                               "pass": self.pass_state, "why": d["why"], "think_s": round(think, 2),
+                                               "result": res.get("reason")}, default=str) + "\n")
+                    self.log.flush()
+                if self.n % 10 == 0:
+                    print(f"cmd {self.n:>4} step {st2.get('step')} v={v2:.1f} progress={(st2.get('route') or {}).get('progress_pct')}% {d['why'][:110]}", flush=True)
+                if res.get("reason") in ("route_end", "shutdown"):
+                    print(f"done: {res.get('reason')} after {self.n} commands")
+                    return 0
+                if "observe" not in out:          # percept=true should always return the next look
+                    p_out = self.p.call("percept")
+                    if not p_out.get("ok"):
+                        print("percept refused:", p_out.get("error"))
+                        return 1
+                    out = dict(out, **p_out)
+                rep = out
+        finally:
+            self.close()
 
 
 def main() -> int:

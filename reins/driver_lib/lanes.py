@@ -30,16 +30,26 @@ import math
 import os
 from typing import Dict, List, Optional, Sequence
 
-import cv2
+try:
+    import cv2
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
 import numpy as np
 
 from . import camera as _camera
 
 FWD = np.arange(4.0, 20.01, 0.1)
 LEFT = np.arange(-8.0, 8.001, 0.05)
+MAX_HEADING_RAD = 1.2  # ~69 deg; keeps tan(h) and 1/cos^2(h) well-conditioned
+
+
+def _wrap_angle(rad: float) -> float:
+    return ((rad + math.pi) % (2.0 * math.pi)) - math.pi
 
 
 def _bev(frame_dir: str, cam_name: str):
+    if cv2 is None:
+        raise ImportError("opencv-python (cv2) is required for markings()")
     cam = _camera.load(frame_dir)[cam_name]
     img = cv2.imread(cam.image_path(frame_dir))
     if img is None:
@@ -76,7 +86,7 @@ def _paint(bev: np.ndarray, valid: np.ndarray):
     tophat = cv2.morphologyEx(eq, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 1)))
     cand = valid & (hsv[..., 1] < 70)                      # white paint is unsaturated
     thr = max(15.0, float(np.percentile(tophat[valid], 97)) * 0.5) if valid.any() else 255
-    white = (tophat > thr) & cand
+    white = (tophat > thr) & cand & near_road
     yellow = (hsv[..., 0] >= 15) & (hsv[..., 0] <= 35) & (hsv[..., 1] > 90) & (hsv[..., 2] > 100) & valid & near_road
     return white | yellow, yellow
 
@@ -116,15 +126,29 @@ def lines_from_paint(paint: np.ndarray, yellow: np.ndarray, cam: str = "CAM_FRON
         if rows.size < 15:
             continue
         f = FWD[rows]; l = LEFT[lo + cols]
+        n_uniq_f = int(np.unique(f).size)
+        if n_uniq_f < 2:
+            continue
         # robust fit left = a + b * fwd + c * fwd^2 (c = 0 when the paint is too short to tell)
-        deg = 2 if (f.max() - f.min()) > 8 else 1
-        co = np.polyfit(f, l, deg)
+        deg = 2 if (f.max() - f.min()) > 8 and n_uniq_f >= 3 else 1
+        try:
+            co = np.polyfit(f, l, deg)
+        except (np.linalg.LinAlgError, ValueError):
+            continue
         for _ in range(3):
             r = l - np.polyval(co, f)
             keep = np.abs(r) < max(0.10, 2.5 * np.median(np.abs(r)))
-            if keep.sum() < 10:
+            if keep.sum() < 10 or np.unique(f[keep]).size < deg + 1:
                 break
-            co = np.polyfit(f[keep], l[keep], deg)
+            try:
+                co_next = np.polyfit(f[keep], l[keep], deg)
+            except (np.linalg.LinAlgError, ValueError):
+                break
+            if not np.all(np.isfinite(co_next)):
+                break
+            co = co_next
+        if not np.all(np.isfinite(co)):
+            continue
         c2 = float(co[0]) if deg == 2 else 0.0
         b, a = float(co[-2]), float(co[-1])
         cover = float(np.mean(band.any(axis=1)))
@@ -150,7 +174,7 @@ def lines_from_paint(paint: np.ndarray, yellow: np.ndarray, cam: str = "CAM_FRON
     for R0 in (d for d in lines if d["left0"] < 0.2):
         for L0 in (d for d in lines if d["left0"] > -0.2):
             w = L0["left0"] - R0["left0"]
-            if not 2.4 <= w <= 4.6 or abs(L0["slope"] - R0["slope"]) > 0.06:
+            if not 2.4 <= w <= 4.6 or abs(math.atan(L0["slope"]) - math.atan(R0["slope"])) > 0.06:
                 continue
             centre = (L0["left0"] + R0["left0"]) / 2
             if abs(centre) > w / 2 + 0.3:
@@ -162,16 +186,17 @@ def lines_from_paint(paint: np.ndarray, yellow: np.ndarray, cam: str = "CAM_FRON
         _, R0, L0 = best
         out["centre_left"] = round((L0["left0"] + R0["left0"]) / 2, 2)
         out["width"] = round(L0["left0"] - R0["left0"], 2)
-        out["heading_deg"] = round(math.degrees((L0["slope"] + R0["slope"]) / 2), 2)
+        out["heading_deg"] = round(math.degrees((math.atan(L0["slope"]) + math.atan(R0["slope"])) / 2), 2)
         out["bounds"] = [R0, L0]
     return out
 
 
 def describe(m: Dict) -> str:
     s = [f"{m['cam']}: {m['n_lines']} markings"]
+    at_label = "at -10 m" if m.get("cam") == "CAM_BACK" else "at 10 m"
     for d in m["lines"]:
-        s.append(f"  {d['colour']:6} left {d['left0']:+5.2f} m at fwd 0, {d['left_at_10']:+5.2f} at 10 m, "
-                 f"slope {math.degrees(d['slope']):+4.1f} deg, coverage {d['coverage']:.2f}")
+        s.append(f"  {d['colour']:6} left {d['left0']:+5.2f} m at fwd 0, {d['left_at_10']:+5.2f} {at_label}, "
+                 f"slope {math.degrees(math.atan(d['slope'])):+4.1f} deg, coverage {d['coverage']:.2f}")
     if m.get("centre_left") is not None:
         s.append(f"  lane centre {m['centre_left']:+.2f} m (+ = left of you), width {m['width']:.2f} m, "
                  f"heading {m['heading_deg']:+.1f} deg")
@@ -193,8 +218,9 @@ class LaneTracker:
         self.R = np.diag([meas_std ** 2, math.radians(heading_std_deg) ** 2])
         try:
             with open(self.path) as f:
-                self.s = json.load(f)
-        except Exception:
+                loaded = json.load(f)
+            self.s = loaded if isinstance(loaded, dict) else {}
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
             self.s = {}
 
     def _save(self) -> None:
@@ -208,16 +234,19 @@ class LaneTracker:
     def update(self, m: Dict, step: int, speed_mps: float, yaw_deg: Optional[float] = None) -> Dict:
         z = None
         if m.get("centre_left") is not None and m.get("heading_deg") is not None:
-            z = np.array([m["centre_left"], math.radians(m["heading_deg"])])
+            z_h = float(np.clip(_wrap_angle(math.radians(m["heading_deg"])), -MAX_HEADING_RAD, MAX_HEADING_RAD))
+            z = np.array([float(m["centre_left"]), z_h])
         s = self.s
         if not s or step - s.get("step", -10 ** 9) > 200 or step < s.get("step", 0):
             if z is None:
                 return {"centre_left": None, "heading_deg": None, "std_m": None, "status": "no lane seen yet"}
             self.s = {"x": z.tolist(), "P": (self.R * 2).tolist(), "step": step, "yaw": yaw_deg, "pending": None,
-                      "width": m.get("width")}
+                      "width": m.get("width"), "since_m": 0.0}
             self._save()
             return self._report("initialised")
-        x = np.array(s["x"]); P = np.array(s["P"])
+        if step == s.get("step"):
+            return self._report("unchanged (duplicate step)")
+        x = np.array(s["x"], dtype=float); P = np.array(s["P"], dtype=float)
         dist = max(0.0, speed_mps) * (step - s["step"]) * 0.05
         s["since_m"] = s.get("since_m", 0.0) + dist
         if s["since_m"] > 12.0 and z is not None:      # coasted too far on a guess: start again
@@ -230,14 +259,18 @@ class LaneTracker:
         dyaw = 0.0
         if yaw_deg is not None and s.get("yaw") is not None:
             dyaw = math.radians(((yaw_deg - s["yaw"]) + 180) % 360 - 180)   # + = you turned right
-        x = np.array([x[0] + dist * math.tan(x[1]), x[1] + dyaw])
+        h_prev = float(np.clip(_wrap_angle(float(x[1])), -MAX_HEADING_RAD, MAX_HEADING_RAD))
+        ch = math.cos(h_prev)
+        F = np.array([[1.0, dist / (ch * ch)], [0.0, 1.0]])
+        h_pred = float(np.clip(_wrap_angle(h_prev + dyaw), -MAX_HEADING_RAD, MAX_HEADING_RAD))
+        x = np.array([x[0] + dist * math.tan(h_prev), h_pred])
         q_off = (0.05 + 0.02 * dist) ** 2 + (0 if yaw_deg is not None else (0.01 * dist) ** 2)
         q_h = math.radians(0.5 + (0 if yaw_deg is not None else 1.5)) ** 2
-        P = P + np.diag([q_off, q_h])
+        P = F @ P @ F.T + np.diag([q_off, q_h])
         status = "predicted (no lane measurement)"
         if z is not None:
             S = P + self.R
-            innov = z - x
+            innov = np.array([z[0] - x[0], _wrap_angle(float(z[1] - x[1]))])
             maha = float(innov @ np.linalg.solve(S, innov))
             width = s.get("width") or m.get("width") or 3.5
             if maha > 9.0:
@@ -245,16 +278,21 @@ class LaneTracker:
                 # mean the lane really moved (a lane change, a junction, a drift the filter missed)
                 pend = s.get("pending")
                 if pend is not None and abs(z[0] - pend) < 0.6:
-                    x, P = z, self.R * 2
+                    x, P = z.copy(), self.R * 2
                     status = ("lane change: re-centred on the new lane" if abs(abs(innov[0]) - width) < 1.0
                               else "re-initialised: two measurements in a row disagreed with the estimate")
                     s["pending"] = None
+                    s["since_m"] = 0.0
+                    if m.get("width"):
+                        s["width"] = m["width"]
                 else:
                     s["pending"] = float(z[0]); status = f"measurement rejected as an outlier ({innov[0]:+.2f} m)"
             else:
                 K = P @ np.linalg.inv(S)
                 x = x + K @ innov
+                x[1] = float(np.clip(_wrap_angle(float(x[1])), -MAX_HEADING_RAD, MAX_HEADING_RAD))
                 P = (np.eye(2) - K) @ P
+                P = 0.5 * (P + P.T)
                 s["pending"] = None
                 s["since_m"] = 0.0
                 status = "updated"
@@ -268,7 +306,8 @@ class LaneTracker:
     def _report(self, status: str) -> Dict:
         x = self.s["x"]; P = np.array(self.s["P"])
         return {"centre_left": round(x[0], 2), "heading_deg": round(math.degrees(x[1]), 2),
-                "std_m": round(math.sqrt(P[0, 0]), 2), "width": round(self.s.get("width") or 0, 2) or None,
+                "std_m": round(math.sqrt(max(0.0, float(P[0, 0]))), 2),
+                "width": round(self.s.get("width") or 0, 2) or None,
                 "status": status}
 
     def centre_left_at(self, fwds: Sequence[float]) -> List[float]:
@@ -276,4 +315,5 @@ class LaneTracker:
         if not self.s:
             return []
         c, h = self.s["x"]
+        h = float(np.clip(_wrap_angle(float(h)), -MAX_HEADING_RAD, MAX_HEADING_RAD))
         return [round(c + f * math.tan(h), 2) for f in fwds]
