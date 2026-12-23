@@ -79,12 +79,20 @@ MAP_DEFAULTS = {"MAP_SOURCES": "tfv6,sam3", "MAP_FORMAT": "lanes", "MAP_GATE": "
 MAP_ENV = ("MAP_FIRST", "MAP_PERCEPTION_ADDR", "PROBE_MAP_DIR", "MAP_LIDAR", "TFV6_LIDAR", *MAP_DEFAULTS)
 
 
-def map_settings(environ, lidar):
+def map_settings(environ, lidar, alpasim=False, hpc=False):
     """The map-first knobs from the environment, or their defaults; ValueError on a bad one."""
-    s = {k: environ.get(k) or v for k, v in MAP_DEFAULTS.items()}
+    defaults = dict(MAP_DEFAULTS)
+    if alpasim:
+        defaults["MAP_SOURCES"] = "flexfuser,sam3"
+    if alpasim or hpc:
+        defaults["MAP_STOP_ZONES"] = "0"
+        defaults["MAP_TRACKS"] = "0"
+    s = {k: environ.get(k) or v for k, v in defaults.items()}
     sources = s["MAP_SOURCES"].split(",")
-    if not sources or set(sources) - {"tfv6", "sam3"} or len(set(sources)) != len(sources):
-        raise ValueError("MAP_SOURCES must be tfv6, sam3 or tfv6,sam3")
+    allowed = {"flexfuser", "sam3"} if alpasim else {"tfv6", "sam3"}
+    if not sources or set(sources) - allowed or len(set(sources)) != len(sources):
+        names = "flexfuser, sam3 or flexfuser,sam3" if alpasim else "tfv6, sam3 or tfv6,sam3"
+        raise ValueError(f"MAP_SOURCES must be {names}")
     parts = s["MAP_FORMAT"].split("+")
     if not re.fullmatch(r"(lanes|cuts|ascii)(\+(lanes|cuts|ascii))*", s["MAP_FORMAT"]) or len(set(parts)) != len(parts):
         raise ValueError("MAP_FORMAT must be lanes, cuts or ascii, or several distinct parts joined with +")
@@ -94,6 +102,20 @@ def map_settings(environ, lidar):
     if not (s["MAP_TRACKS"].isascii() and s["MAP_TRACKS"].isdigit()):
         raise ValueError("MAP_TRACKS must be a number of ticks (0 = off)")
     s["MAP_TRACKS"] = str(int(s["MAP_TRACKS"]))
+    if alpasim:
+        if lidar:
+            raise ValueError("AlpaSim has no CARLA LiDAR rig (use --config map)")
+        if s["MAP_STOP_ZONES"] != "0":
+            raise ValueError("AlpaSim has no CARLA stop zones (set MAP_STOP_ZONES=0)")
+        if s["MAP_TRACKS"] != "0":
+            raise ValueError("AlpaSim map-first does not support mid-burst tracking/crossing (set MAP_TRACKS=0)")
+    elif hpc:
+        if lidar:
+            raise ValueError("--hpc-pool does not support map-lidar yet")
+        if s["MAP_STOP_ZONES"] != "0":
+            raise ValueError("--hpc-pool map-first does not support daemon stop zones (set MAP_STOP_ZONES=0)")
+        if s["MAP_TRACKS"] != "0":
+            raise ValueError("--hpc-pool map-first does not support mid-burst tracking/crossing (set MAP_TRACKS=0)")
     if "tfv6" not in sources:
         if lidar:
             raise ValueError("map-lidar needs tfv6 in MAP_SOURCES")
@@ -104,11 +126,13 @@ def map_settings(environ, lidar):
 
 def map_features(settings):
     """What the prompt and the library README tell the driver about (reins.prompt.build's map_first)."""
-    return dict(stop_zones=settings["MAP_STOP_ZONES"] == "1", tfv6="tfv6" in settings["MAP_SOURCES"].split(","),
-                tracks=settings["MAP_TRACKS"] != "0", lidar=settings["MAP_LIDAR"] == "1")
+    sources = settings["MAP_SOURCES"].split(",")
+    return dict(stop_zones=settings["MAP_STOP_ZONES"] == "1", tfv6="tfv6" in sources,
+                flexfuser="flexfuser" in sources, tracks=settings["MAP_TRACKS"] != "0",
+                lidar=settings["MAP_LIDAR"] == "1")
 
 
-def install_map_library(lib: Path, stop_zones=True, tfv6=True, tracks=True, lidar=False):
+def install_map_library(lib: Path, stop_zones=True, tfv6=True, tracks=True, lidar=False, flexfuser=False):
     """Copy the map library into the driver's lib/. README sections of features the session does not have are taken
     out: a driver reads only about what it has."""
     lib.mkdir(parents=True, exist_ok=True)
@@ -126,7 +150,10 @@ def install_map_library(lib: Path, stop_zones=True, tfv6=True, tracks=True, lida
                            "Typical errors: speeds from one image are rough; ")
                   .replace(" Zones keep their id from look to look; object ids (V1, ...) do not.",
                            " Zones keep their id from look to look."))
+    if flexfuser:
+        readme = readme.replace("(`both`, `TransFuser`, `SAM3`, or `you`)", "(`both`, `FlexFuser`, `SAM3`, or `you`)")
     readme = section(readme, "tfv6", tfv6)
+    readme = section(readme, "flexfuser", flexfuser)
     readme = section(readme, "tracks", tracks)
     readme = section(readme, "stop zones", stop_zones)
     readme = section(readme, "lidar", lidar)
@@ -264,11 +291,11 @@ def main(argv=None):
     alpasim = a.benchmark == "alpasim"
     map_first = cfg.get("map_first", False)
     if alpasim and cfg["track"] != "sensors":
-        sys.exit("AlpaSim scenes are on the sensors track only: configs cam, depseg, bev")
-    if alpasim and map_first:
-        sys.exit(f"--config {a.config} is for CARLA (bench2drive, fail2drive), not AlpaSim")
-    if a.hpc_pool and map_first:
-        sys.exit(f"--hpc-pool does not support --config {a.config} yet (map-first runs perception from the daemon and reads maps from the local code dir)")
+        sys.exit("AlpaSim scenes are on the sensors track only: configs cam, depseg, bev, map")
+    if alpasim and cfg.get("lidar"):
+        sys.exit(f"--config {a.config} is for CARLA (bench2drive, fail2drive), not AlpaSim (no LiDAR rig)")
+    if a.hpc_pool and cfg.get("lidar"):
+        sys.exit(f"--hpc-pool does not support --config {a.config} yet (LiDAR rig runs on the cluster)")
 
     route_label = Path(a.route).stem
     session = (a.session or REPO / "sessions" /
@@ -279,10 +306,11 @@ def main(argv=None):
     map_cfg = None
     if map_first:
         try:
-            map_cfg = map_settings(os.environ, cfg["lidar"])
+            map_cfg = map_settings(os.environ, cfg["lidar"], alpasim=alpasim, hpc=bool(a.hpc_pool))
         except ValueError as e:
             sys.exit(str(e))
-    needs_bev = cfg["bev"] and (not map_first or "tfv6" in map_cfg["MAP_SOURCES"].split(","))
+    map_sources = map_cfg["MAP_SOURCES"].split(",") if map_cfg else []
+    needs_bev = cfg["bev"] and (not map_first or "tfv6" in map_sources or "flexfuser" in map_sources)
     service = a.perception_addr if cfg["perception"] else ""   # the perception service of the session
     perception = "" if map_first else service                  # ... and of the driver's scripts
     if service and not healthy(service):

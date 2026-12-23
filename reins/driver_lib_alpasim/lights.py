@@ -30,8 +30,12 @@ from typing import Dict, List, Optional
 import cv2
 import numpy as np
 
-from . import camera as _camera
-from . import objects as _objects
+try:
+    from . import camera as _camera
+    from . import objects as _objects
+except ImportError:
+    from reins.driver_lib import camera as _camera
+    from reins.driver_lib import objects as _objects
 
 CAMS = ("CAM_TELE", "CAM_LIGHTS")
 PROMPTS = ("traffic light",)
