@@ -289,5 +289,34 @@ def test_cv2_and_cv2_submodule_guards_with_mock(sess, monkeypatch):
 
 def test_landlock_helper_handles_host_cleanly(sess):
     s, code = sess
-    res = code_runner._apply_landlock([str(s / "frames")], [str(code)])
-    assert isinstance(res, bool)
+    # Always invoke _apply_landlock in a child process so enabling Landlock on kernel >= 5.13
+    # does not restrict the pytest process itself.
+    script = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from reins import code_runner\n"
+        f"frames = {str(s / 'frames')!r}\n"
+        f"code_dir = {str(code)!r}\n"
+        f"secret = {str(s / 'session.json')!r}\n"
+        f"allowed_img = {str(s / 'frames' / 'frame_00001' / 'CAM_FRONT.jpg')!r}\n"
+        "enabled = code_runner._apply_landlock([frames, *code_runner._python_lib_roots()], [code_dir])\n"
+        "assert isinstance(enabled, bool)\n"
+        "if enabled:\n"
+        "    assert len(Path(allowed_img).read_bytes()) > 0\n"
+        "    (Path(code_dir) / 'll_ok.txt').write_text('ok')\n"
+        "    try:\n"
+        "        Path(secret).read_text()\n"
+        "    except PermissionError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        raise AssertionError('Landlock failed to block secret read')\n"
+        "print(json.dumps({'enabled': enabled}))\n"
+    )
+    p = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, "PYTHONPATH": str(REPO)},
+    )
+    assert p.returncode == 0, p.stderr + p.stdout
+    data = json.loads(p.stdout.strip())
+    assert isinstance(data["enabled"], bool)
