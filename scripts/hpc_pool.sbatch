@@ -1,16 +1,20 @@
 #!/bin/bash -l
-# CARLA sessions on an HPC cluster for agents that run elsewhere (docs/HPC.md): LANES_PER_GPU lanes on each GPU
-# of the job, each running the sessions the agents' machine hands it, until POOL/stop exists or no work has come
-# for 15 min. Only CARLA, the leaderboard and the probe daemon run here: no agent, no perception model.
+# CARLA and AlpaSim sessions on an HPC cluster for agents that run elsewhere (docs/HPC.md): LANES_PER_GPU lanes on
+# each GPU of the job, each running the sessions the agents' machine hands it, until POOL/stop exists or no work
+# has come for 15 min. Only the simulator and the probe daemon run here: no agent, no perception model.
 #
 #   sbatch -A <account> --gres=gpu:1 --cpus-per-task=10 --time=02:00:00 \
 #       --export=ALL,HPC_SITE=<site file> scripts/hpc_pool.sbatch POOL [LANES_PER_GPU]
 #
-# Submit from this repository on the cluster. LANES_PER_GPU (2): CARLAs at once on each GPU, 1 to 25.
+# Submit from this repository on the cluster. LANES_PER_GPU (2): simulators at once on each GPU, 1 to 25.
 # The #SBATCH lines below are Jean Zay's V100s; override them on the command line elsewhere.
 # Env: HPC_SITE: a file setting CARLA_ROOT, F2D_CARLA_ROOT, LD_LIBRARY_PATH (CARLA needs libjpeg.so.8), loading
 #      the cluster's python module if needed, and CARLA_INSTALLS: the installs of scripts/setup_carla_hpc.sh to
-#      check before starting. RELAY_MIN_LEFT_S (2700): a lane takes no new route in the job's last seconds.
+#      check before starting. For AlpaSim: ALPASIM_GARAGE (and optionally ALPASIM_ENV_SH / ALPASIM_SITE_ENV and
+#      PROJECT for Alpasim_garage/env.sh). RELAY_MIN_LEFT_S (2700): no new route in the job's last seconds.
+#      RELAY_KEEP_ROLLOUTS (0): 1 keeps AlpaSim's rollout images and staged scene_root.
+#      A site may set both: a lane then runs whichever benchmark the agent asks for. AlpaSim runs on H100s on
+#      Jean Zay: -p gpu_p6 -C h100 --cpus-per-task=24 per GPU, 3 lanes each.
 #SBATCH --job-name=reins_pool
 #SBATCH --partition=gpu_p13
 #SBATCH --constraint=v100-32g
@@ -31,6 +35,15 @@ set -a +u
 # shellcheck disable=SC1090
 source "${HPC_SITE:?}"
 set +a -u
+if [ -n "${ALPASIM_GARAGE:-}" ]; then
+    set +u
+    if [ -n "${ALPASIM_ENV_SH:-}" ] && [ -z "${ALPASIM_SITE_ENV:-}" ]; then
+        export ALPASIM_SITE_ENV="$ALPASIM_ENV_SH"
+    fi
+    # shellcheck disable=SC1091
+    source "$ALPASIM_GARAGE/env.sh"
+    set -u
+fi
 # A purged fast disk deletes single files: a CARLA missing one map fails only on the route that needs it
 # shellcheck disable=SC2086
 [ -z "${CARLA_INSTALLS:-}" ] || bash "$CODE/scripts/setup_carla_hpc.sh" --check $CARLA_INSTALLS
@@ -56,7 +69,14 @@ for ((j = 0; j < PER_GPU; j++)); do
         k=$((j * ${#GPUS[@]} + g))
         # LANE_GPU_INDEX: CARLA renders with Vulkan, which ignores CUDA_VISIBLE_DEVICES: hpc_mailbox passes it as
         # CARLA's -graphicsadapter
-        env CUDA_VISIBLE_DEVICES="${GPUS[g]}" LANE_GPU_INDEX="$g" "$PY" -u reins/hpc_mailbox.py lane "$POOL" "$k" &
+        lane_env=(CUDA_VISIBLE_DEVICES="${GPUS[g]}" GPU_RANK=0 LANE_GPU_INDEX="$g")
+        if [ -n "${ALPASIM_GARAGE:-}" ]; then
+            # AlpaSim's services on this GPU, on ports of this lane's own (Alpasim_garage keeps 25 ranges per GPU)
+            node_gpu="$(LOCAL_RANK=$g "$PY" -m alpasim_garage.ports)"
+            ports="$(ALPASIM_GARAGE_NODE_GPU="$node_gpu" "$PY" -m alpasim_garage.ports "$j" "$node_gpu")"
+            lane_env+=(ALPASIM_GARAGE_NODE_GPU="$node_gpu" ALPASIM_GARAGE_PORTS="$ports")
+        fi
+        env "${lane_env[@]}" "$PY" -u reins/hpc_mailbox.py lane "$POOL" "$k" &
         pids+=($!)
     done
 done

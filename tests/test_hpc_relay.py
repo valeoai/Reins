@@ -199,6 +199,7 @@ def test_the_session_gets_the_lane_gpu_its_ports_and_the_switches(cluster, tmp_p
     ("bench2drive", {"PID_PRESET": "plus/; s/x/y/"}),         # reaches sed on the cluster
     ("bench2drive", {"TM_SEED": ""}),                         # empty value breaks session.json
     ("bench2drive", "not-a-dict"),                            # malformed env
+    ("alpasim", {"ACCESS": "privileged"}),                    # sensors track only
     ("carla", {}),                                            # no such benchmark
 ])
 def test_settings_the_cluster_refuses(tmp_path, benchmark, env):
@@ -208,8 +209,25 @@ def test_settings_the_cluster_refuses(tmp_path, benchmark, env):
 
 
 def test_agent_switches_are_passed_on():
-    for key in ("EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE"):
+    for key in ("EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "FLEXFUSER"):
         assert key in hpc_mailbox.PASSED_ON
+
+
+def test_finish_skips_alpasim_rollouts_and_scene_root(tmp_path, monkeypatch):
+    s = tmp_path / "sessions" / "a1"
+    for rel in ("result.json", "alpasim/rollouts/img.jpg", "alpasim/scene_root/nre-artifacts/ego-hoods/h.png"):
+        p = s / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x")
+    hpc_mailbox.write_atomic(s / "relay" / "ended.json", json.dumps({"rc": 0}))
+    out = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", type("S", (), {"buffer": out})())
+    assert hpc_mailbox.finish(tmp_path, "a1") == 0
+    out.seek(0)
+    with tarfile.open(fileobj=out, mode="r|") as tar:
+        names = [m.name for m in tar]
+    assert "result.json" in names
+    assert not any("rollouts" in n or "scene_root" in n for n in names)
 
 
 def test_run_one_records_error_instead_of_killing_lane(tmp_path, monkeypatch):

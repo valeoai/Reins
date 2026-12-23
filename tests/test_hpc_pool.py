@@ -12,9 +12,13 @@ from reins import cli, hpc_batch
 
 REPO = Path(__file__).resolve().parents[1]
 
-# python, as the pool script calls it to start a lane
+# python, as the pool script calls it to start a lane (or resolve alpasim_garage.ports)
 PYTHON = """#!/bin/bash
-echo "$CUDA_VISIBLE_DEVICES $5 $LANE_GPU_INDEX" >> "$OUT"
+if [ "$1" = -m ] && [ "$2" = alpasim_garage.ports ]; then
+    if [ -z "${3:-}" ]; then echo "$((LOCAL_RANK + 10))"; else echo "p${4}_${3}"; fi
+    exit 0
+fi
+echo "$CUDA_VISIBLE_DEVICES $5 $LANE_GPU_INDEX ${ALPASIM_GARAGE_NODE_GPU:-} ${ALPASIM_GARAGE_PORTS:-}" >> "$OUT"
 """
 
 
@@ -177,3 +181,23 @@ def test_hpc_batch_flags_require_hpc_lanes(tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["reins", "batch", str(tmp_path / "routes.txt"), *flag])
         with pytest.raises(SystemExit):
             cli.main()
+
+
+def test_alpasim_lanes_get_garage_ports(tmp_path):
+    garage = tmp_path / "garage"
+    garage.mkdir()
+    (garage / "env.sh").write_text("# stub\n")
+    p, started, _ = run_pool(tmp_path, "2", gpus="0,1", site=f"CARLA_INSTALLS=\nALPASIM_GARAGE={garage}\n")
+    assert p.returncode == 0, p.stderr
+    rows = sorted((line.split() for line in started.read_text().splitlines()), key=lambda r: int(r[1]))
+    assert [(r[3], r[4]) for r in rows] == [("10", "p10_0"), ("11", "p11_0"), ("10", "p10_1"), ("11", "p11_1")]
+
+
+def test_alpasim_completed_uses_status_field(tmp_path):
+    done, crashed = tmp_path / "done", tmp_path / "crashed"
+    done.mkdir()
+    crashed.mkdir()
+    (done / "result.json").write_text(json.dumps({"benchmark": "alpasim", "status": "completed"}))
+    (crashed / "result.json").write_text(json.dumps({"benchmark": "alpasim", "status": "failed: crashed"}))
+    assert hpc_batch.completed(done) is True
+    assert hpc_batch.completed(crashed) is False
