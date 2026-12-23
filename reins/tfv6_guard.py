@@ -59,11 +59,28 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
     "decision_every_ticks": 20,
     "decision_min_ticks": 20,
     "vet_uncertainty": True,
-    "cautious_speed_cap_enabled": False,
-    "cautious_speed_mps": 5.5,
-    "cautious_speed_factor": 0.85,
-    "cautious_min_speed_mps": 6.5,
+    # High-floor cautious moderation: trims >9 m/s speed in tight corridors without ever dropping below 7.5 m/s.
+    "cautious_speed_cap_enabled": True,
+    "cautious_speed_mps": 7.5,
+    "cautious_speed_factor": 0.80,
+    "cautious_min_speed_mps": 7.5,
     "cautious_hold_ticks": 20,
+    # Physics-based cornering speed limit (only active for sharp turns R <= 22 m).
+    "curvature_max_lat_accel": 4.2,
+    "curvature_min_kappa": 0.045,
+    "curvature_min_speed_mps": 4.5,
+    # 20 Hz sensors-only TTC protective yield brake + early S1.5 vet on persistent dynamic conflict.
+    "ttc_brake_s": 1.15,
+    "ttc_score_min": 0.55,
+    "ttc_min_ego_speed_mps": 2.0,
+    "ttc_vet_ticks": 8,
+    # Geometric missed-turn / wrong-fork off-route detector (immune to curved-highway chords).
+    "off_route_lat_m": 10.0,
+    "off_route_hard_lat_m": 18.0,
+    "off_route_angle_deg": 75.0,
+    "off_route_hard_angle_deg": 35.0,
+    "off_route_ticks": 10,
+    "off_route_min_ticks": 40,
 }
 
 
@@ -150,6 +167,129 @@ def next_maneuver_ahead(
             break
         if ahead >= min_dist_m and str(route_options[i]) not in _LANE_OPTIONS:
             return {"command": str(route_options[i]), "distance_m": round(ahead, 1)}
+    return None
+
+
+_DYNAMIC_TTC_CLASSES = frozenset({"vehicle", "car", "truck", "van", "bus", "walker", "biker", "special"})
+
+
+def _sample_path_pose(wps: np.ndarray, dist: float) -> Tuple[float, float, float]:
+    """Return ``(fwd, left, yaw_rad)`` at arclength ``dist`` along ego-frame waypoints starting at (0,0)."""
+    pts = np.vstack([np.zeros((1, 2), dtype=np.float64), wps])
+    seg = np.diff(pts, axis=0)
+    lens = np.linalg.norm(seg, axis=1)
+    cum = 0.0
+    for i, sl in enumerate(lens):
+        if sl < 1e-6:
+            continue
+        if cum + sl >= dist or i == len(lens) - 1:
+            t = min(1.0, max(0.0, (dist - cum) / sl))
+            x = float(pts[i, 0] + t * seg[i, 0])
+            y = float(pts[i, 1] + t * seg[i, 1])
+            yaw = math.atan2(float(seg[i, 1]), float(seg[i, 0]))
+            return x, y, yaw
+        cum += sl
+    return float(pts[-1, 0]), float(pts[-1, 1]), 0.0
+
+
+def predict_ttc_hazard(
+    waypoints_fwd_left: Optional[np.ndarray],
+    ego_speed_mps: float,
+    boxes: Sequence[Dict[str, Any]],
+    cfg: Dict[str, Any],
+) -> Optional[Tuple[float, str]]:
+    """20 Hz sensors-only footprint-overlap TTC check on TFv6's own boxes & planned waypoints.
+
+    Returns ``(ttc_s, detail)`` if a high-confidence forward/crossing actor will overlap ego's
+    projected path within ``ttc_brake_s`` seconds, else ``None``. Purely kinematic (no privileged
+    data) and conservative against adjacent-lane / rear-traffic false alarms.
+    """
+    horizon_s = float(cfg.get("ttc_brake_s", 0.0))
+    if horizon_s <= 0.0 or waypoints_fwd_left is None or len(waypoints_fwd_left) < 2:
+        return None
+    if ego_speed_mps < float(cfg.get("ttc_min_ego_speed_mps", 2.0)):
+        return None
+    score_min = float(cfg.get("ttc_score_min", 0.55))
+    wps = np.asarray(waypoints_fwd_left, dtype=np.float64).reshape(-1, 2)
+
+    ego_half_l = 2.45
+    ego_half_w = 0.96
+    times = [0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.05, horizon_s]
+    ego_poses = [_sample_path_pose(wps, ego_speed_mps * t) for t in times]
+
+    best: Optional[Tuple[float, str]] = None
+    for b in boxes:
+        cls = str(b.get("class", ""))
+        if cls not in _DYNAMIC_TTC_CLASSES:
+            continue
+        score = float(b.get("score", 0.0))
+        if score < score_min:
+            continue
+        bl = float(b.get("length_m", 0.0))
+        bw = float(b.get("width_m", 0.0))
+        if bl < 0.2 or bw < 0.2:
+            continue
+        ax0 = float(b.get("fwd", 999.0))
+        ay0 = float(b.get("left", 999.0))
+        # Ignore actors behind ego's front half or far away beyond horizon reach.
+        if ax0 < -0.5 or math.hypot(ax0, ay0) > max(28.0, ego_speed_mps * horizon_s + 18.0):
+            continue
+        av = max(0.0, float(b.get("speed_mps", 0.0)))
+        ayaw = math.radians(float(b.get("yaw_rel_deg", 0.0)))
+        avx = av * math.cos(ayaw)
+        avy = av * math.sin(ayaw)
+
+        for t, (ex, ey, eyaw) in zip(times, ego_poses):
+            ax = ax0 + avx * t
+            ay = ay0 + avy * t
+            dx = ax - ex
+            dy = ay - ey
+            ce, se = math.cos(eyaw), math.sin(eyaw)
+            # Transform actor center into ego's projected right-handed [fwd, left] frame.
+            rel_f = dx * ce + dy * se
+            rel_l = -dx * se + dy * ce
+            # Require actor to be ahead of ego's rear bumper so rear-enders don't lock brakes.
+            if rel_f < -0.5:
+                continue
+            dpsi = ayaw - eyaw
+            cd, sd = abs(math.cos(dpsi)), abs(math.sin(dpsi))
+            a_lon = 0.5 * bl * cd + 0.5 * bw * sd
+            a_lat = 0.5 * bl * sd + 0.5 * bw * cd
+            # Slight -0.08 m lateral inset avoids false triggers when passing close in parallel lanes.
+            if abs(rel_f) < (ego_half_l + a_lon + 0.25) and abs(rel_l) < (ego_half_w + a_lat - 0.08):
+                det = f"{cls} ttc={t:.2f}s (fwd={ax0:.1f}m left={ay0:.1f}m v={av:.1f}m/s score={score:.2f})"
+                if best is None or t < best[0]:
+                    best = (t, det)
+                break
+    return best
+
+
+def check_off_route(
+    route_lat_m: float,
+    tp_curr: Sequence[float],
+    cfg: Dict[str, Any],
+) -> Optional[str]:
+    """Detect a missed turn or wrong highway fork from sensors-only sparse GPS route geometry.
+
+    Immune to sweeping curved-highway chords (where ``route_lat`` can briefly be 12–16 m while
+    ``tp_curr`` remains straight ahead) by requiring ``tp_curr`` to swing behind or sharply
+    off-axis relative to ego heading.
+    """
+    lat_thr = float(cfg.get("off_route_lat_m", 0.0))
+    if lat_thr <= 0.0:
+        return None
+    abs_lat = abs(float(route_lat_m))
+    if abs_lat < lat_thr:
+        return None
+    tx, ty = float(tp_curr[0]), float(tp_curr[1])
+    if math.hypot(tx, ty) < 2.0:
+        return None
+    ang_deg = abs(math.degrees(math.atan2(ty, tx)))
+    ang_thr = float(cfg.get("off_route_angle_deg", 75.0))
+    hard_lat = float(cfg.get("off_route_hard_lat_m", 18.0))
+    hard_ang = float(cfg.get("off_route_hard_angle_deg", 35.0))
+    if (tx < 0.0 or ang_deg >= ang_thr) or (abs_lat >= hard_lat and ang_deg >= hard_ang):
+        return f"lateral_offset={route_lat_m:+.1f}m, tp_curr=[{tx:.1f},{ty:.1f}] (angle={ang_deg:.0f}deg)"
     return None
 
 

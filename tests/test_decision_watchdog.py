@@ -95,17 +95,16 @@ def test_routing_policy_keep_cautious_and_wake():
 
 def test_relative_cautious_cap_and_hard_route_spread():
     cfg = tfv6_guard.DECISION_GUARD_CFG
-    # Decision mode disables artificial speed throttling so TFv6 preserves its trained speed profile.
-    assert cfg["cautious_speed_cap_enabled"] is False
-    assert tfv6_guard.apply_cautious_cap(15.0, cfg) == pytest.approx(15.0)
+    # Decision mode uses high-floor cautious moderation: trims reckless >9 m/s speed without dropping below 7.5 m/s.
+    assert cfg["cautious_speed_cap_enabled"] is True
+    assert tfv6_guard.apply_cautious_cap(15.0, cfg) == pytest.approx(12.0)
+    assert tfv6_guard.apply_cautious_cap(9.0, cfg) == pytest.approx(7.5)
     assert tfv6_guard.apply_cautious_cap(6.5, cfg) == pytest.approx(6.5)
+    assert tfv6_guard.apply_cautious_cap(3.0, cfg) == pytest.approx(3.0)
 
-    # When explicitly enabled, relative cautious cap scales gently without tripping min-speed infractions.
-    cfg_cap = {**cfg, "cautious_speed_cap_enabled": True}
-    assert tfv6_guard.apply_cautious_cap(15.0, cfg_cap) == pytest.approx(12.75)
-    assert tfv6_guard.apply_cautious_cap(8.0, cfg_cap) == pytest.approx(6.8)
-    assert tfv6_guard.apply_cautious_cap(6.5, cfg_cap) == pytest.approx(5.5)
-    assert tfv6_guard.apply_cautious_cap(3.0, cfg_cap) == pytest.approx(3.0)
+    # Disabling cautious cap passes speeds through unchanged.
+    cfg_off = {**cfg, "cautious_speed_cap_enabled": False}
+    assert tfv6_guard.apply_cautious_cap(15.0, cfg_off) == pytest.approx(15.0)
 
     # Decision mode disables hard_route_spread so spatial spread is vetted by System 1.5 instead of waking on turns.
     assert cfg["hard_route_spread"] == 0.0
@@ -121,6 +120,56 @@ def test_relative_cautious_cap_and_hard_route_spread():
         speed_mps=10.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=tfv6_guard.EXCEPTION_GUARD_CFG,
     )
     assert trig_exc == "route_uncertain" and "4.20m" in det
+
+
+def test_curvature_speed_limit_ttc_hazard_and_off_route():
+    import numpy as np
+    from reins import tfv6_control
+
+    # Straight road and gentle highway curve (R=80 m) -> no cap.
+    straight = np.array([[float(i), 0.0] for i in range(1, 11)])
+    assert tfv6_control.curvature_speed_limit(straight) is None
+    gentle = np.array([[float(i), (i * i) / (2.0 * 80.0)] for i in range(1, 11)])
+    assert tfv6_control.curvature_speed_limit(gentle) is None
+
+    # Sharp 90-deg urban turn (R=10 m) -> capped around sqrt(4.2 * 10) ~= 6.48 m/s.
+    sharp = np.array([[float(i), (i * i) / (2.0 * 10.0)] for i in range(1, 11)])
+    v_lim = tfv6_control.curvature_speed_limit(sharp)
+    assert v_lim is not None and 5.5 < v_lim < 7.5
+
+    # TTC hazard: crossing vehicle into our straight path -> triggers protective brake.
+    cfg = tfv6_guard.DECISION_GUARD_CFG
+    hit = tfv6_guard.predict_ttc_hazard(
+        straight, 8.0,
+        [{"class": "vehicle", "fwd": 8.0, "left": -4.0, "yaw_rel_deg": 90.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 5.0, "score": 0.85}],
+        cfg,
+    )
+    assert hit is not None and hit[0] <= 1.15
+
+    # TTC hazard: parallel adjacent-lane oncoming car (left=+3.6 m) -> no false brake.
+    no_hit = tfv6_guard.predict_ttc_hazard(
+        straight, 10.0,
+        [{"class": "vehicle", "fwd": 12.0, "left": 3.6, "yaw_rel_deg": 180.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 10.0, "score": 0.90}],
+        cfg,
+    )
+    assert no_hit is None
+
+    # TTC hazard: matched-speed lead car 10 m ahead -> no false brake.
+    no_hit_lead = tfv6_guard.predict_ttc_hazard(
+        straight, 10.0,
+        [{"class": "vehicle", "fwd": 10.0, "left": 0.0, "yaw_rel_deg": 0.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 10.0, "score": 0.90}],
+        cfg,
+    )
+    assert no_hit_lead is None
+
+    # Off-route: curved-highway chord (route_lat=14 m, tp_curr straight ahead) -> NO false wake.
+    assert tfv6_guard.check_off_route(14.0, [45.0, 4.0], cfg) is None
+    # Missed turn (route_lat=11.5 m, tp_curr behind ego) -> wakes immediately.
+    off_det = tfv6_guard.check_off_route(-11.5, [-8.0, -10.0], cfg)
+    assert off_det is not None and "-11.5m" in off_det
+    # Wrong highway fork (route_lat=19 m, tp_curr 40 deg off-axis) -> wakes.
+    fork_det = tfv6_guard.check_off_route(19.0, [20.0, -18.0], cfg)
+    assert fork_det is not None and "+19.0m" in fork_det
 
 
 def test_decision_stall_patience_and_emergency_box_filter():

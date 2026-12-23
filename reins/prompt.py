@@ -143,17 +143,52 @@ in routine moving traffic.
 GUARDED_CRUISE_EXCEPTION_SHORT = """- **Exception-Only Autopilot (`tfv6_cruise`):** Default immediately to `tfv6_cruise(max_ticks=600, percept=true, why=...)` with NO `max_speed` cap. System 1 runs at 20 Hz with native stop-sign/traffic handling and is safer than manual `apply_plan` in moving traffic. On any wake (`hazard_ahead`, `route_uncertain`, `ensemble_uncertain`, `stalled`), check `CAM_FRONT` + `CAM_BACK`: if no genuine exception exists, immediately resume `tfv6_cruise`; otherwise resolve ONLY that exception and hand back to `tfv6_cruise(max_ticks=600, percept=true)` on the very first clear tick.
 """
 
-GUARDED_CRUISE_DECISION = GUARDED_CRUISE_EXCEPTION + """- **System-1.5 Multimodal Watchdog (`decision_wake`):** A calibrated vision-language decision watchdog
-  also monitors `CAM_FRONT` + `CAM_BACK` at 1 Hz (and vets speed uncertainty). It mildly moderates
-  System 1 speed in tight corridors without waking you, and wakes you with
-  `reason: "tfv6_guard:decision_wake"` + calibrated probabilities (`result.tfv6_cruise.trigger_detail`)
-  ONLY for high-confidence semantic exceptions (emergency vehicles, OOD obstacles, physically blocked
-  lanes, or unusual detour/road-closed message boards). Verify `trigger_detail` in the cameras; if it is
-  a false alarm in normal traffic, resume `tfv6_cruise` immediately; otherwise resolve the single
-  exception cleanly and hand straight back to `tfv6_cruise(max_ticks=600, percept=true)`.
+GUARDED_CRUISE_DECISION = """
+## 3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog)
+This session provides a 3-tier driving stack:
+- **System 1 (`tfv6_cruise`):** Full 3-seed TransFuser v6 LiDAR+Radar+camera ensemble running at **20 Hz**
+  with LEAD's native controller, sequential route planner, sharp-turn lateral-acceleration speed protection,
+  and 20 Hz TTC protective yield braking. It handles lane following, car following, traffic lights, stop
+  signs, turns, merges, and highway speeds far more reliably than open-loop manual `apply_plan` in moving
+  traffic.
+- **System 1.5 (Multimodal Watchdog):** Monitors `CAM_FRONT` + `CAM_BACK` at 1 Hz (plus immediate checks on
+  ensemble uncertainty or persistent TTC conflicts). It trims excessive speed in tight corridors without
+  waking you, and wakes you (`reason: "tfv6_guard:decision_wake"`) ONLY for high-confidence semantic
+  exceptions (emergency vehicles, OOD obstacles/animals, physically blocked lanes, or unusual detour/road-closed
+  message boards). Local 20 Hz guards also wake you on `hazard_ahead` (close emergency vehicle), `stalled`
+  (stopped >= 12 s without a red light, or 30 s at a red light), or `off_route` (missed turn or wrong fork).
+
+### Hard Operating Rules (CRITICAL)
+1. **ALWAYS default to long, event-driven `tfv6_cruise(max_ticks=1800, percept=true)`:**
+   - **NEVER shorten `max_ticks` to 100–250 ticks to "check in" before intersections, red lights, stop signs,
+     turns, or merges!** System 1 and System 1.5 already monitor continuously at 20 Hz / 1 Hz. Passing short
+     `max_ticks` wastes tokens and causes unnecessary manual takeovers.
+   - **Do NOT cap `max_speed`** for routine driving (leave `max_speed` unset so highway speeds match traffic).
+   - **Do NOT override `wake_on_signal`, `wake_on_maneuver`, or `wake_on_hazard` to `true`.**
+   - **Defer writing `analyze.py` until an exception wakes you:** On routine starts, inspect `CAM_FRONT.jpg`
+     (and `CAM_BACK.jpg` if relevant) and engage `tfv6_cruise(max_ticks=1800, percept=true)` immediately.
+2. **On a routine `reason="ticks"` wakeup (no guard trigger):**
+   - **Do NOT switch to manual `apply_plan`, `set_control`, or `hold` for normal intersections, stop signs,
+     red lights, or routine traffic!** Immediately call `tfv6_cruise(max_ticks=1800, percept=true)` unless
+     there is an unmistakable emergency vehicle, OOD/static lane blocker, or off-route error (`|lateral_offset_m| > 8 m`).
+3. **On a guard wake — match the tool to the hazard (Static/OOD vs. Dynamic Traffic):**
+   - First check `CAM_FRONT.jpg` and **`CAM_BACK.jpg`** to verify `trigger_detail`. If it is a false alarm in
+     normal moving traffic, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)`.
+   - **Static / OOD / Blocked-Lane / Emergency-Yield exceptions** (animals, walls, debris, stalled behind a
+     double-parked car/construction zone, or yielding to a flashing emergency vehicle): inspect clearance
+     with `lib/scene.py` / `lib/lanes.py`, execute a clean surgical `apply_plan` (or `hold` while yielding),
+     and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` the very first tick you are clear!
+   - **Moving dynamic traffic** (unprotected turns, busy 4-way stops, merging cars): **NEVER chain multi-turn
+     manual `apply_plan` or raw `set_control` through moving vehicles!** Instead use a brief `hold(ticks=20..40)`
+     to let a fast conflict pass, or a temporary speed-capped `tfv6_cruise(max_ticks=200, max_speed=5.0)`,
+     then return to unconstrained `tfv6_cruise(max_ticks=1800, percept=true)`.
+   - **Off-route (`off_route`) or physically wedged recovery:** Check `nav.route_points_ego` and cameras,
+     rejoin the route cleanly, and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)`.
+     **Never use raw `set_control` at speed (`> 1 m/s`)**; use `set_control(..., reverse=true)` ONLY at
+     speed ≈ 0 if wedged nose-first against a curb/pole/barrier to back out cleanly in 15–30 ticks.
 """
 
-GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Default immediately to `tfv6_cruise(max_ticks=600, percept=true, why=...)` with NO `max_speed` cap. System 1 runs at 20 Hz; System 1.5 monitors `CAM_FRONT`+`CAM_BACK` at 1 Hz and wakes you (`decision_wake`, `route_uncertain`, `hazard_ahead`, or `stalled`) ONLY for high-confidence exceptions. On any wake, verify the cameras: if normal traffic, resume `tfv6_cruise` immediately; otherwise resolve ONLY that exception and immediately hand back to `tfv6_cruise(max_ticks=600, percept=true)`.
+GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Always use `tfv6_cruise(max_ticks=1800, percept=true, why=...)` with NO `max_speed` cap — **NEVER shorten `max_ticks` to 100–250 to check in before turns/lights/stop signs**. On routine `reason="ticks"` wakeups, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)` unless there is an unmistakable OOD/static blocker, emergency vehicle, or off-route error. On guard wakes (`decision_wake`, `hazard_ahead`, `stalled`, `off_route`), verify `CAM_FRONT` + `CAM_BACK`: use `apply_plan` ONLY for static/OOD/blocked-lane/emergency-yield/off-route recovery (and `set_control(..., reverse=true)` ONLY at speed ≈ 0 if wedged), never chain manual plans in moving traffic (use short `hold` or temporary `tfv6_cruise(max_speed=5.0)`), and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` immediately once clear.
 """
 
 PRIVILEGED = """
