@@ -120,6 +120,22 @@ def test_order_footprint_rectangle():
     assert math.isclose(abs(e1[0] * e2[1] - e1[1] * e2[0]), 4.0)
 
 
+def test_order_footprint_pitched_box_is_convex_hull():
+    """On a hill/slope, top and bottom 3D corners project to 8 distinct 2D points; order_footprint
+    must return their convex hull (strictly CCW convex, dropping interior vertices)."""
+    # Bottom rectangle + top rectangle shifted by pitch and roll (both interior & exterior corners)
+    bottom = np.array([[2.0, 1.0], [2.0, -1.0], [-2.0, -1.0], [-2.0, 1.0]])
+    top = bottom + np.array([-0.4, 0.25])
+    pts = np.vstack([bottom, top])
+    fp = g.order_footprint(pts)
+    assert len(fp) == 6  # octagon-minus-2-interior-corners = convex hexagon
+    # Every consecutive edge turn must be strictly CCW (cross product > 0)
+    for i in range(len(fp)):
+        a, b, c = fp[i], fp[(i + 1) % len(fp)], fp[(i + 2) % len(fp)]
+        cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        assert cross > 1e-9, (i, fp)
+
+
 # --------------------------------------------------------------------------- the ego's own body
 #
 # These pin the arithmetic the driver was getting wrong: it read a distance off a camera image and

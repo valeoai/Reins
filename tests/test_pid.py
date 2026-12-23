@@ -149,3 +149,70 @@ def test_a_cruise_target_inside_the_hunting_band_moves_to_its_nearer_edge():
     assert c.cruise_target(5.5) == pytest.approx(4.9) and c.cruise_target(6.2) == pytest.approx(6.8)
     assert c.cruise_target(4.0) == 4.0 and c.cruise_target(8.0) == 8.0
     assert PIDController(_cfg()).cruise_target(6.0) == 6.0           # off by default
+
+
+@pytest.mark.parametrize("preset", ["stock_adaptive", "plus", "pursuit"])
+def test_straight_road_passing_waypoints_never_swerves(preset):
+    """Regression test for P0-1: passing a waypoint on a straight plan must interpolate strictly
+    forward from the ego's projection and never create a backward segment that slams full lock."""
+    if preset == "plus":
+        c = _ctrl_with(steer_mode="adaptive", avoid_speed_band=[5.0, 6.7], launch_throttle=1.0,
+                       cruise_brake_ratio=1.25, cruise_brake=0.4, speed_scale=0.5, speed_offset=2.0,
+                       lookahead_min=2.0, lookahead_max=8.0)
+    elif preset == "pursuit":
+        c = _ctrl_with(steer_mode="pursuit")
+    else:
+        c = _ctrl_with(steer_mode="adaptive")
+
+    # Simulate ego advancing straight along x through waypoints at [5, 10, 20, 40]
+    world_wps = [[5.0, 0.0], [10.0, 0.0], [20.0, 0.0], [40.0, 0.0]]
+    x = 0.0
+    for _tick in range(150):
+        # Include the passed waypoint behind ego (the exact P0-1 trigger when x is 5..7.5 or 10..15)
+        ego_wps = [[wx - x, 0.0] for wx, _wy in world_wps]
+        steer, _thr, _brk, meta = c.control(ego_wps, 4.0, 5.0, 0.5)
+        assert abs(steer) < 1e-6, (preset, x, steer, meta)
+        assert meta["aim_fwd"] > 0.0, (preset, x, meta)
+        x += 0.25
+        if x > 35.0:
+            break
+
+
+def test_rear_left_bearing_angle_steers_left_not_right():
+    """Regression test for P1-1: aim point in rear-left quadrant (-0.5, +5.0) must steer LEFT (< 0)."""
+    c = _ctrl_with(steer_mode="fixed", aim_dist=5.0)
+    steer, _t, _b, meta = c.control([[-0.5, 5.0], [-1.0, 5.5]], 2.0, 3.0, 0.5)
+    assert meta["angle"] < -1.0
+    assert steer < 0.0
+
+
+def test_cruise_target_never_exceeds_max_speed():
+    c = _ctrl_with(avoid_speed_band=[5.0, 6.7], max_speed=6.75)
+    assert c.cruise_target(6.2) == pytest.approx(6.75)
+    _s, _t, _b, meta = c.control([[3, 0], [6, 0], [9, 0]], 5.0, 6.2, 0.5)
+    assert meta["desired_speed"] <= 6.75 + 1e-9
+
+
+def test_brake_zero_steer_ignores_gentle_cruise_brake():
+    plan = [[3, -1.0], [6, -2.0], [9, -3.5], [12, -5.0]]
+    c = _ctrl_with(brake_zero_steer=True, cruise_brake_ratio=1.25, cruise_brake=0.4)
+    # 33% over target -> gentle cruise_brake=0.4 (NOT a stop): steering must stay active!
+    steer, _t, brake, meta = c.control(plan, 8.0, 6.0, 0.5)
+    assert brake == pytest.approx(0.4)
+    assert abs(meta["angle"]) > 0.05 and steer > 0.0
+    # Full stop brake -> steering error zeroed
+    c2 = _ctrl_with(brake_zero_steer=True, cruise_brake_ratio=1.25, cruise_brake=0.4)
+    steer2, _t2, brake2, meta2 = c2.control(plan, 5.0, 0.0, 0.5)
+    assert brake2 == pytest.approx(1.0) and meta2["angle"] == 0.0 and steer2 == 0.0
+
+
+def test_non_finite_inputs_raise():
+    c = _ctrl()
+    with pytest.raises(ValueError):
+        c.control([[float("nan"), 0.0], [5.0, 0.0]], 2.0, 5.0, 0.5)
+    with pytest.raises(ValueError):
+        c.control([[3.0, 0.0], [6.0, 0.0]], float("inf"), 5.0, 0.5)
+    with pytest.raises(ValueError):
+        c.control([[3.0, 0.0], [6.0, 0.0]], 2.0, float("nan"), 0.5)
+    with pytest.raises(ValueError):
+        c.control([[3.0, 0.0], [6.0, 0.0]], 2.0, 5.0, 0.0)

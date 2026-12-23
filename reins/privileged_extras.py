@@ -183,7 +183,17 @@ def _stop_check(scenario) -> Optional[Dict[str, Any]]:
     return None
 
 
-def scenarios_on_route(scenario, ahead_fn, lookahead_m: float) -> List[Dict[str, Any]]:
+def _json_safe(v: Any) -> Any:
+    if v is None or isinstance(v, (bool, int, float, str)):
+        return v
+    if isinstance(v, (list, tuple)):
+        return [_json_safe(x) for x in v]
+    if isinstance(v, dict):
+        return {str(k): _json_safe(val) for k, val in v.items()}
+    return str(v)
+
+
+def scenarios_on_route(scenario, ahead_fn, lookahead_m: Optional[float]) -> List[Dict[str, Any]]:
     """Each scenario of the route with its trigger distance along the route ahead (None = behind
     or far off the route), whether it has been built yet, its parameters and what to do."""
     if scenario is None:
@@ -194,12 +204,21 @@ def scenarios_on_route(scenario, ahead_fn, lookahead_m: float) -> List[Dict[str,
         cfgs = [getattr(s, "config", None) for s in built.values() if getattr(s, "config", None) is not None]
     out = []
     for c in cfgs:
-        loc = c.trigger_points[0].location if getattr(c, "trigger_points", None) else None
-        ahead = ahead_fn((loc.x, loc.y)) if loc is not None else None
-        if ahead is not None and ahead > lookahead_m:
+        tp = c.trigger_points[0] if getattr(c, "trigger_points", None) else None
+        loc = tp.location if tp is not None else None
+        rot = getattr(tp, "rotation", None)
+        yaw = float(rot.yaw) if rot is not None and hasattr(rot, "yaw") else None
+        if loc is not None:
+            try:
+                ahead = ahead_fn((loc.x, loc.y), yaw)
+            except TypeError:
+                ahead = ahead_fn((loc.x, loc.y))
+        else:
+            ahead = None
+        if lookahead_m is not None and (ahead is None or ahead > lookahead_m):
             continue
         inst = built.get(c.name)
-        params = {k: (v.get("value") if isinstance(v, dict) and "value" in v else v)
+        params = {k: _json_safe(v.get("value") if isinstance(v, dict) and "value" in v else v)
                   for k, v in (getattr(c, "other_parameters", {}) or {}).items()}
         out.append({"type": c.type, "name": c.name, "trigger_ahead_m": None if ahead is None else round(ahead, 1),
                     "started": inst is not None, "task": SCENARIO_TASKS.get(c.type, ""),

@@ -56,20 +56,29 @@ def render_bev(
     width = int(round(2 * side_m * ppm))
     height = int(round((forward_m + back_m) * ppm))
 
+    def _is_finite(pts: np.ndarray) -> bool:
+        p = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+        return len(p) > 0 and bool(np.all(np.isfinite(p)))
+
     def to_px(pts: np.ndarray) -> np.ndarray:
         p = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
-        col = (side_m - p[:, 1]) * ppm
-        row = (forward_m - p[:, 0]) * ppm
+        if not np.all(np.isfinite(p)):
+            raise ValueError("render_bev: non-finite coordinates")
+        col = np.clip((side_m - p[:, 1]) * ppm, -1e6, 1e6)
+        row = np.clip((forward_m - p[:, 0]) * ppm, -1e6, 1e6)
         return np.round(np.stack([col, row], axis=-1)).astype(np.int32).reshape(-1, 1, 2)
 
-    def pt(fwd: float, left: float) -> Tuple[int, int]:
+    def pt(fwd: float, left: float) -> Optional[Tuple[int, int]]:
+        if not (np.isfinite(fwd) and np.isfinite(left)):
+            return None
         q = to_px(np.array([[fwd, left]]))[0, 0]
         return int(q[0]), int(q[1])
 
     canvas = np.full((height, width, 3), _BG, dtype=np.uint8)
 
     for is_junction, poly in lanes:
-        cv2.fillPoly(canvas, [to_px(poly)], _JUNCTION if is_junction else _LANE)
+        if _is_finite(poly):
+            cv2.fillPoly(canvas, [to_px(poly)], _JUNCTION if is_junction else _LANE)
 
     for g in range(-int(back_m // 10) * 10, int(forward_m) + 1, 10):
         r = int(round((forward_m - g) * ppm))
@@ -78,10 +87,12 @@ def render_bev(
         c = int(round((side_m - g) * ppm))
         cv2.line(canvas, (c, 0), (c, height), _GRID, 1)
 
-    if route is not None and len(route) >= 2:
+    if route is not None and len(route) >= 2 and _is_finite(route):
         cv2.polylines(canvas, [to_px(route)], False, _ROUTE, max(2, int(0.8 * ppm)))
 
     for kind, poly in actors:
+        if not _is_finite(poly):
+            continue
         pp = to_px(poly)
         cv2.fillPoly(canvas, [pp], _ACTOR.get(kind, _ACTOR["static"]))
         cv2.polylines(canvas, [pp], True, (30, 30, 30), 1)
@@ -89,24 +100,34 @@ def render_bev(
     radius = max(4, int(0.6 * ppm))
     for state, fwd, left in traffic_lights:
         c = pt(fwd, left)
+        if c is None:
+            continue
         cv2.circle(canvas, c, radius, _TL.get(state, (120, 120, 120)), -1)
         cv2.circle(canvas, c, radius, (0, 0, 0), 1)
     for fwd, left in stop_signs:
-        cv2.drawMarker(canvas, pt(fwd, left), _STOP, cv2.MARKER_TRIANGLE_DOWN, max(10, int(1.0 * ppm)), 2)
+        c = pt(fwd, left)
+        if c is None:
+            continue
+        cv2.drawMarker(canvas, c, _STOP, cv2.MARKER_TRIANGLE_DOWN, max(10, int(1.0 * ppm)), 2)
 
     if route_points is not None:
-        for fwd, left in np.asarray(route_points).reshape(-1, 2):
-            cv2.drawMarker(canvas, pt(fwd, left), _ROUTE_PT, cv2.MARKER_TILTED_CROSS, max(8, int(0.7 * ppm)), 2)
+        for fwd, left in np.asarray(route_points, dtype=np.float64).reshape(-1, 2):
+            c = pt(fwd, left)
+            if c is not None:
+                cv2.drawMarker(canvas, c, _ROUTE_PT, cv2.MARKER_TILTED_CROSS, max(8, int(0.7 * ppm)), 2)
 
-    if plan is not None and len(plan) >= 1:
-        path = np.vstack([np.zeros((1, 2)), np.asarray(plan).reshape(-1, 2)])
+    if plan is not None and len(plan) >= 1 and _is_finite(plan):
+        path = np.vstack([np.zeros((1, 2)), np.asarray(plan, dtype=np.float64).reshape(-1, 2)])
         cv2.polylines(canvas, [to_px(path)], False, _PLAN, 2)
         for fwd, left in path[1:]:
-            cv2.circle(canvas, pt(fwd, left), 3, _PLAN, -1)
+            c = pt(fwd, left)
+            if c is not None:
+                cv2.circle(canvas, c, 3, _PLAN, -1)
 
-    ep = to_px(ego_poly)
-    cv2.fillPoly(canvas, [ep], _EGO)
-    cv2.polylines(canvas, [ep], True, (0, 0, 0), 1)
+    if _is_finite(ego_poly):
+        ep = to_px(ego_poly)
+        cv2.fillPoly(canvas, [ep], _EGO)
+        cv2.polylines(canvas, [ep], True, (0, 0, 0), 1)
 
     cv2.rectangle(canvas, (0, 0), (width, 24), (255, 255, 255), -1)
     cv2.putText(canvas, header, (6, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
@@ -116,7 +137,8 @@ def render_bev(
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_path), canvas)
+    if not cv2.imwrite(str(out_path), canvas):
+        raise RuntimeError(f"render_bev: failed to write {out_path}")
     return str(out_path.resolve())
 
 

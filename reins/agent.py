@@ -29,6 +29,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import traceback
 from collections import Counter, deque
@@ -209,9 +210,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         # run stays the run the 2026-11-18 corpus was scored with.
         self._extras = self._access == "privileged" and bool(cfg["privileged_extras"]["enabled"])
         self._scenario_lookahead = float(cfg["privileged_extras"]["scenario_lookahead_m"])
-        # Info extras (camera tracks): the same rules text and scenario list, plus predict / plan_check
-        # on obstacles the driver supplies -- the Privileged+ information that needs no ground-truth
-        # perception, so a camera arm can be given it without being given the scene.
+        # Info extras (camera tracks): the static scorer rules text plus predict / plan_check on
+        # obstacles the driver supplies -- never route-XML scenarios or ground-truth world state.
         self._info_extras = self._sensors_only and bool((cfg.get("info_extras") or {}).get("enabled", False))
         self._motion: Optional[MotionModel] = None
         self._next_notices: List[str] = []
@@ -227,7 +227,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             if not table.is_absolute():
                 table = Path(__file__).resolve().parents[1] / table
             self._motion = MotionModel.load(table, name, float(pid_cfg["brake_speed"]), float(pid_cfg["brake_ratio"]),
-                                            cruise_target=PIDController(pid_cfg).cruise_target)
+                                            cruise_target=PIDController(pid_cfg).cruise_target,
+                                            max_speed=float(pid_cfg["max_speed"]))
         self._pred_log = None
         self._bev = {k: cfg["bev"][k] for k in ("forward_m", "back_m", "side_m", "px_per_m", "draw_lanes",
                                                 "lane_step_m", "lane_max_nodes")}
@@ -294,6 +295,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._last_input: Optional[dict] = None
         self._mode = "hold"
         self._plan_world: Optional[np.ndarray] = None
+        self._plan_start_world: Optional[np.ndarray] = None
+        self._plan_spacing_speed: Optional[float] = None
+        self._plan_seg = 0
         # dead_reckon: the pose the plan is tracked from, seeded from the believed pose at the
         # re-plan and carried by speed + compass alone. None whenever `gnss` tracking is in use.
         self._track_pose: Optional[Dict[str, float]] = None
@@ -303,6 +307,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._last_control = {"steer": 0.0, "throttle": 0.0, "brake": 1.0}
         self._advance: Optional[Dict[str, Any]] = None
         self._collisions: List[Dict[str, Any]] = []
+        self._collisions_lock = threading.Lock()
         self._collision_sensor = None
         self._stopped_run = 0
         self._scenario = None
@@ -310,6 +315,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._route_options: List[str] = []
         self._route_cum: Optional[np.ndarray] = None
         self._route_idx, self._route_s, self._route_lat = 0, 0.0, 0.0
+        self._truth_route: Optional[np.ndarray] = None
+        self._truth_route_cum: Optional[np.ndarray] = None
         self._lat_ref, self._lon_ref = 0.0, 0.0
         self._last_t: Optional[float] = None
         if getattr(self, "_dense_world_plan", None) is not None:
@@ -437,6 +444,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._last_input = input_data
         self._frame = int(input_data["SPEED"][0])  # the CARLA frame this tick's sensor data belongs to
         speed = float(input_data["SPEED"][1]["speed"])
+        if not math.isfinite(speed):
+            speed = float(self._ego["speed"]) if self._ego is not None else 0.0
         self._record_score_events()
         if self._sensors_only:
             self._ego = self._estimate_pose(input_data, speed)
@@ -475,12 +484,22 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 raise RuntimeError("probe shutdown requested by client (route scored as an agent failure)")
             except Exception:
                 reply = {"ok": False, "error": traceback.format_exc(limit=5)}
-            if cmd.get("cmd") in _DRIVING_COMMANDS and (reply is None or reply.get("ok")):
-                self._log_decision(cmd, None if reply is None else reply.get("result", {"mode": self._mode}))
-            self._log({**cmd, "advancing": reply is None, "ok": None if reply is None else bool(reply.get("ok"))})
-            if reply is not None:
-                reply.setdefault("status", self._status())
-                self._server.send(reply)
+            try:
+                if cmd.get("cmd") in _DRIVING_COMMANDS and (reply is None or reply.get("ok")):
+                    self._log_decision(cmd, None if reply is None else reply.get("result", {"mode": self._mode}))
+                self._log({**cmd, "advancing": reply is None, "ok": None if reply is None else bool(reply.get("ok"))})
+                if reply is not None:
+                    try:
+                        reply.setdefault("status", self._status())
+                    except Exception as exc:
+                        reply.setdefault("status_error", repr(exc)[:200])
+                    self._server.send(reply)
+            except Exception:
+                err_reply = {"ok": False, "error": traceback.format_exc(limit=5)}
+                try:
+                    self._server.send(err_reply)
+                except Exception as exc:
+                    print(f"[PROBE] failed to send reply: {exc!r}", flush=True)
 
         control = self._compute_control()
         self._last_control = {"steer": _r(control.steer, 3), "throttle": _r(control.throttle, 3), "brake": _r(control.brake, 3)}
@@ -490,19 +509,31 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _estimate_pose(self, input_data: dict, speed: float) -> Dict[str, float]:
         """Ego pose from GNSS + IMU compass only (sensors access), in the CARLA world frame."""
         lat, lon = float(input_data["GPS"][1][0]), float(input_data["GPS"][1][1])
-        meas = geo.gps_to_world(lat, lon, self._lat_ref, self._lon_ref)
+        meas: Optional[Tuple[float, float]] = None
+        if math.isfinite(lat) and math.isfinite(lon) and abs(lat) < 89.9:
+            cand = geo.gps_to_world(lat, lon, self._lat_ref, self._lon_ref)
+            if math.isfinite(cand[0]) and math.isfinite(cand[1]):
+                meas = cand
         compass = float(input_data["IMU"][1][-1])
         prev = self._ego
-        yaw = prev["yaw"] if (math.isnan(compass) and prev) else geo.compass_to_yaw_deg(0.0 if math.isnan(compass) else compass)
+        yaw = (prev["yaw"] if (not math.isfinite(compass) and prev)
+               else geo.compass_to_yaw_deg(0.0 if not math.isfinite(compass) else compass))
         dt = 0.0 if self._last_t is None else self._sim_time - self._last_t
         if self._gnss_filter in ("dr_offset", "dr_trend"):
             x, y = self._dr_anchor_estimate(meas, speed, yaw, dt)
+        elif meas is None:
+            if prev is not None:
+                r = math.radians(yaw)
+                x = prev["x"] + speed * dt * math.cos(r)
+                y = prev["y"] + speed * dt * math.sin(r)
+            else:
+                x, y = 0.0, 0.0
         else:
             x, y = geo.predict_blend(None if prev is None else (prev["x"], prev["y"]),
                                      speed, yaw, dt, meas, self._gnss_gain)
         return {"x": x, "y": y, "yaw": yaw, "speed": speed}
 
-    def _dr_anchor_estimate(self, meas: Tuple[float, float], speed: float, yaw: float,
+    def _dr_anchor_estimate(self, meas: Optional[Tuple[float, float]], speed: float, yaw: float,
                             dt: float) -> Tuple[float, float]:
         """Dead-reckon the path, and use GNSS only for the one thing dead reckoning cannot supply.
 
@@ -530,7 +561,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             r = math.radians(yaw)
             self._dr_xy = (self._dr_xy[0] + speed * dt * math.cos(r),
                            self._dr_xy[1] + speed * dt * math.sin(r))
-        self._gnss_window.append((meas[0] - self._dr_xy[0], meas[1] - self._dr_xy[1]))
+        if meas is not None:
+            self._gnss_window.append((meas[0] - self._dr_xy[0], meas[1] - self._dr_xy[1]))
+        if not self._gnss_window:
+            return self._dr_xy
         res = np.asarray(self._gnss_window, dtype=np.float64)   # (n, 2) GNSS minus dead reckoning
         n = len(res)
         if self._gnss_filter == "dr_trend" and n >= 4:
@@ -562,11 +596,38 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                             "yaw": self._ego["yaw"]}
 
     # ------------------------------------------------------------------ advancing
+    def _validate_percept_args(self, cmd: Dict[str, Any], check_waypoints: bool = True) -> None:
+        """Validate percept arguments upfront before starting an advance or mutating state."""
+        ids = [c["id"] for c in self._cameras]
+        if "cams" in cmd and cmd["cams"] is not None:
+            cams = cmd["cams"]
+            if isinstance(cams, str):
+                cams = [cams]
+            else:
+                assert isinstance(cams, (list, tuple)), "cams must be a camera id or list of camera ids"
+                cams = list(cams)
+            for cam in cams:
+                assert isinstance(cam, str) and cam in ids, f"unknown camera {cam!r} (have {ids})"
+        if "k" in cmd and cmd["k"] is not None:
+            k = int(cmd["k"])
+            assert k >= 0, "percept: k must be >= 0"
+        if cmd.get("points") is not None:
+            pts = np.asarray(cmd["points"], dtype=np.float64)
+            if pts.size:
+                assert pts.ndim == 2 and pts.shape[1] == 2 and np.all(np.isfinite(pts)), \
+                    "points must be finite [[fwd,left], ...]"
+        if check_waypoints and cmd.get("waypoints") is not None:
+            wps = np.asarray(cmd["waypoints"], dtype=np.float64)
+            assert wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 1 and np.all(np.isfinite(wps)), \
+                "waypoints must be finite [[fwd,left], ...]"
+
     def _start_advance(self, kind: str, cmd: Dict[str, Any], **extra: Any) -> None:
+        with self._collisions_lock:
+            coll0 = len(self._collisions)
         self._advance = {
             "kind": kind,
             "ticks": 0,
-            "coll0": len(self._collisions),
+            "coll0": coll0,
             "inf0": Counter(_event_key(ev) for ev in self._infraction_events()),
             "stop_on_collision": bool(cmd.get("stop_on_collision", False)),
             # percept.on_advance decides the default; percept=true/false on the command overrides.
@@ -579,7 +640,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _advance_reason(self) -> Optional[str]:
         a = self._advance
         assert a is not None
-        if a["stop_on_collision"] and len(self._collisions) > a["coll0"]:
+        with self._collisions_lock:
+            n_coll = len(self._collisions)
+        if a["stop_on_collision"] and n_coll > a["coll0"]:
             return "collision"
         if a["kind"] == "ticks":
             return "ticks" if a["ticks"] >= a["n"] else None
@@ -588,7 +651,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if a.get("max_ticks") and a["ticks"] >= a["max_ticks"]:
             return "max_ticks"
         event = a["event"]
-        if event == "collision" and len(self._collisions) > a["coll0"]:
+        if event == "collision" and n_coll > a["coll0"]:
             return "collision"
         if event == "stopped" and self._stopped_run >= self._stopped_min_ticks:
             return "stopped"
@@ -601,25 +664,41 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _finish_advance(self, reason: str) -> None:
         a = self._advance
         assert a is not None
-        result: Dict[str, Any] = {"reason": reason, "ticks_advanced": a["ticks"]}
-        if a.get("notices"):
-            result["notices"] = a["notices"]
-        if not self._sensors_only:
-            score = self._live_score(detail=True)
-            result["collisions_during"] = self._collisions[a["coll0"]:]
-            result["new_infractions"] = _new_events(score["events"] if score else [], a["inf0"])
-        reply: Dict[str, Any] = {"ok": True, "result": result, "status": self._status()}
-        # Not on route_end: that call comes from `destroy`, mid-teardown, where a privileged
-        # `_observe` would touch hero_actor / the map / level bounding boxes the evaluator may
-        # already have torn down -- and the percept would be useless anyway, the route is over.
-        if a["percept"] is not None and reason != "route_end":
-            reply.update(self._percept(a["percept"]))
-        self._server.send(reply)
-        if self._pending_decision is not None:
-            self._write_decision_result(self._pending_decision, {"reason": reason, "ticks_advanced": a["ticks"]})
-            self._pending_decision = None
-        self._log({"event": "advance_done", "reason": reason, "ticks": a["ticks"]})
-        self._advance = None
+        try:
+            result: Dict[str, Any] = {"reason": reason, "ticks_advanced": a["ticks"]}
+            if a.get("notices"):
+                result["notices"] = a["notices"]
+            if not self._sensors_only:
+                score = self._live_score(detail=True)
+                with self._collisions_lock:
+                    result["collisions_during"] = list(self._collisions[a["coll0"]:])
+                result["new_infractions"] = _new_events(score["events"] if score else [], a["inf0"])
+            reply: Dict[str, Any] = {"ok": True, "result": result}
+            try:
+                reply["status"] = self._status()
+            except Exception as exc:
+                reply["status_error"] = repr(exc)[:200]
+            # Not on route_end: that call comes from `destroy`, mid-teardown, where a privileged
+            # `_observe` would touch hero_actor / the map / level bounding boxes the evaluator may
+            # already have torn down -- and the percept would be useless anyway, the route is over.
+            if a["percept"] is not None and reason != "route_end":
+                try:
+                    reply.update(self._percept(a["percept"]))
+                except Exception:
+                    reply["percept_error"] = traceback.format_exc(limit=5)
+            # Flush trajectory logs BEFORE sending the reply so clients reading trajectory.jsonl
+            # immediately upon receiving the reply see every tick of the completed advance.
+            if self._traj_log is not None:
+                self._traj_log.flush()
+            if self._truth_traj is not None:
+                self._truth_traj.flush()
+            self._server.send(reply)
+            if self._pending_decision is not None:
+                self._write_decision_result(self._pending_decision, {"reason": reason, "ticks_advanced": a["ticks"]})
+                self._pending_decision = None
+            self._log({"event": "advance_done", "reason": reason, "ticks": a["ticks"]})
+        finally:
+            self._advance = None
 
     # ------------------------------------------------------------------ dispatch
     def _denied(self, name: str, cmd: Dict[str, Any]) -> Optional[str]:
@@ -655,26 +734,42 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if name == "tick":
             n = int(cmd["n"])
             assert n >= 1, "tick: n must be >= 1"
+            assert not (cmd.get("stop_on_collision") and not self._want_collision_sensor), \
+                "collision_sensor is off in config"
+            if cmd.get("percept", self._percept_on_advance):
+                self._validate_percept_args(cmd)
             self._start_advance("ticks", cmd, n=n)
             return None
         if name == "run_until_frame":
             target = int(cmd["frame"])
             if self.step >= target:
                 return {"ok": True, "result": {"reason": "already_at_frame"}}
+            assert not (cmd.get("stop_on_collision") and not self._want_collision_sensor), \
+                "collision_sensor is off in config"
+            if cmd.get("percept", self._percept_on_advance):
+                self._validate_percept_args(cmd)
             self._start_advance("frame", cmd, target=target)
             return None
         if name == "run_until_event":
             event = str(cmd["event"])
             assert event in _ADVANCE_EVENTS, f"event must be one of {_ADVANCE_EVENTS}"
-            assert not (event == "collision" and not self._want_collision_sensor), "collision_sensor is off in config"
-            max_ticks = cmd.get("max_ticks")
-            self._start_advance("event", cmd, event=event, max_ticks=int(max_ticks) if max_ticks else None)
+            assert not ((event == "collision" or cmd.get("stop_on_collision")) and not self._want_collision_sensor), \
+                "collision_sensor is off in config"
+            raw_max = cmd.get("max_ticks")
+            max_ticks = None
+            if raw_max is not None:
+                max_ticks = int(raw_max)
+                assert max_ticks >= 1, "run_until_event: max_ticks must be >= 1"
+            if cmd.get("percept", self._percept_on_advance):
+                self._validate_percept_args(cmd)
+            self._start_advance("event", cmd, event=event, max_ticks=max_ticks)
             return None
         if name == "get_state":
             return {"ok": True, "state": self._sensor_state() if self._sensors_only else self._extract_state()}
         if name == "get_score":
             return {"ok": True, "score": self._live_score(detail=True)}
         if name == "percept":
+            self._validate_percept_args(cmd)
             return {"ok": True, **self._percept(cmd)}
         if name == "clearance":
             return {"ok": True, "clearance": self._clearance(cmd)}
@@ -689,22 +784,40 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if name == "apply_plan":
             wps = np.asarray(cmd["waypoints"], dtype=np.float64)
             assert wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2, "waypoints must be [[fwd,left], ...] with >= 2 points"
+            assert np.all(np.isfinite(wps)), "apply_plan: waypoints must be finite"
             ticks = int(cmd["ticks"])
             assert ticks >= 1, "apply_plan: ticks must be >= 1"
+            assert not (cmd.get("stop_on_collision") and not self._want_collision_sensor), \
+                "collision_sensor is off in config"
+            ts = cmd.get("target_speed")
+            plan_speed = None if ts is None else float(ts)
+            if plan_speed is not None:
+                assert math.isfinite(plan_speed), "apply_plan: target_speed must be finite"
+            if cmd.get("percept", self._percept_on_advance):
+                self._validate_percept_args(cmd, check_waypoints=False)
             e = self._ego
             assert e is not None
-            self._plan_world = geo.ego_to_world((e["x"], e["y"]), e["yaw"], wps)
+            pred = None
+            if self._pred_log is not None and self._motion is not None:
+                pred = self._motion.predict(wps, e["speed"], plan_speed, self._plan_interval_s, ticks)
+            plan_world = geo.ego_to_world((e["x"], e["y"]), e["yaw"], wps)
+            spacing = float(np.linalg.norm(np.diff(wps, axis=0), axis=1).sum())
+            spacing_speed = spacing / (self._plan_interval_s * (len(wps) - 1))
+            # All validation succeeded: commit state mutations atomically.
+            self._plan_world = plan_world
+            self._plan_start_world = np.array([[e["x"], e["y"]]], dtype=np.float64)
+            self._plan_spacing_speed = spacing_speed
+            self._plan_seg = 0
             self._track_pose = {"x": e["x"], "y": e["y"], "yaw": e["yaw"]} if self._dead_reckon_plan else None
-            ts = cmd.get("target_speed")
-            self._plan_speed = None if ts is None else float(ts)
+            self._plan_speed = plan_speed
             if self._plan_speed is not None:
-                eff = float(self.pid.cruise_target(min(max(self._plan_speed, 0.0), self.pid.max_speed)))
-                if abs(eff - min(max(self._plan_speed, 0.0), self.pid.max_speed)) > 0.05:
+                clamped_ts = min(max(self._plan_speed, 0.0), self.pid.max_speed)
+                eff = float(self.pid.cruise_target(clamped_ts))
+                if abs(eff - clamped_ts) > 0.05:
                     self._next_notices.append(
                         f"target_speed {self._plan_speed:g} m/s is inside the band where the automatic gearbox hunts "
                         f"(pid.avoid_speed_band); the controller cruises at {eff:.2f} m/s instead")
-            if self._pred_log is not None and self._motion is not None:
-                pred = self._motion.predict(wps, e["speed"], self._plan_speed, self._plan_interval_s, ticks)
+            if pred is not None and self._pred_log is not None:
                 self._pred_log.write(json.dumps({"step": self.step, "decision": self._decision_i + 1, "ticks": ticks,
                                                  "ego_world": [e["x"], e["y"], e["yaw"]], "poses": pred["poses"]}) + "\n")
                 self._pred_log.flush()
@@ -714,21 +827,36 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             return None
         if name == "set_control":
             raw = {k: float(cmd[k]) for k in ("steer", "throttle", "brake")}
+            assert all(math.isfinite(v) for v in raw.values()), "set_control: steer/throttle/brake must be finite"
+            ticks = int(cmd["ticks"])
+            assert ticks >= 1, "set_control: ticks must be >= 1"
+            assert not (cmd.get("stop_on_collision") and not self._want_collision_sensor), \
+                "collision_sensor is off in config"
+            if cmd.get("percept", self._percept_on_advance):
+                self._validate_percept_args(cmd)
             if raw["throttle"] < 0:
                 self._next_notices.append(
                     "throttle below 0 is applied as 0: this car has no reverse (the leaderboard keeps the gearbox "
                     "automatic). To get unstuck, steer away from the contact and use positive throttle; do not "
                     "steer hard while stopped against something")
-            ticks = int(cmd["ticks"])
-            assert ticks >= 1, "set_control: ticks must be >= 1"
             self._raw, self._mode = raw, "raw"
             self._start_advance("ticks", cmd, n=ticks)
             return None
         if name == "hold":
+            raw_ticks = cmd.get("ticks")
+            ticks = None
+            if raw_ticks is not None:
+                ticks = int(raw_ticks)
+                assert ticks >= 1, "hold: ticks must be >= 1"
+                assert not (cmd.get("stop_on_collision") and not self._want_collision_sensor), \
+                    "collision_sensor is off in config"
+                if cmd.get("percept", self._percept_on_advance):
+                    self._validate_percept_args(cmd)
             self._mode, self._plan_world, self._plan_speed = "hold", None, None
+            self._plan_start_world, self._plan_spacing_speed, self._plan_seg = None, None, 0
             self._track_pose = None
-            if cmd.get("ticks"):
-                self._start_advance("ticks", cmd, n=int(cmd["ticks"]))
+            if ticks is not None:
+                self._start_advance("ticks", cmd, n=ticks)
                 return None
             return {"ok": True}
         if name == "record":
@@ -756,15 +884,41 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
 
         p = self._track_pose or e
         plan_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_world)
+        if self._plan_start_world is not None:
+            start_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_start_world)
+            track_ego = np.vstack([start_ego, plan_ego])
+        else:
+            track_ego = plan_ego
+        a, b = track_ego[:-1], track_ego[1:]
+        ab = b - a
+        len2 = np.sum(ab * ab, axis=1)
+        seg_lens = np.sqrt(len2)
+        cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+        lo = min(max(0, self._plan_seg - 1), len(seg_lens) - 1)
+        denom = np.maximum(len2[lo:], 1e-12)
+        t = np.clip(np.sum(-a[lo:] * ab[lo:], axis=1) / denom, 0.0, 1.0)
+        proj = a[lo:] + t[:, None] * ab[lo:]
+        k = int(np.argmin(np.sum(proj * proj, axis=1)))
+        seg = lo + k
+        self._plan_seg = seg
+        s_ego = float(cum[seg] + t[k] * seg_lens[seg])
+        remaining_s = float(cum[-1] - s_ego)
+        on_final_seg = seg >= len(track_ego) - 2
         last = plan_ego[-1]
-        if last[0] < 0.0 or float(np.hypot(last[0], last[1])) < 1.5:
+        if remaining_s < 1.5 or (on_final_seg and (last[0] < 0.0 or float(np.hypot(last[0], last[1])) < 1.5)):
             self._plan_done = True
         if self._plan_done:
             control.brake = 1.0
             return control
-        # Drop the driven prefix: points behind the ego have unsigned norms and would hijack the aim.
-        i0 = min(int(np.argmin(np.linalg.norm(plan_ego, axis=1))), len(plan_ego) - 2)
-        steer, throttle, brake, _meta = self.pid.control(plan_ego[i0:], e["speed"], self._plan_speed, self._plan_interval_s)
+        if self.pid.steer_mode == "fixed":
+            i0 = min(int(np.argmin(np.linalg.norm(plan_ego, axis=1))), len(plan_ego) - 2)
+            pid_plan = plan_ego[i0:]
+            plan_spd = self._plan_speed
+        else:
+            # Slice from ego's current projected segment (never creating a backward segment).
+            pid_plan = track_ego[seg:]
+            plan_spd = self._plan_speed if self._plan_speed is not None else self._plan_spacing_speed
+        steer, throttle, brake, _meta = self.pid.control(pid_plan, e["speed"], plan_spd, self._plan_interval_s)
         control.steer, control.throttle, control.brake = steer, throttle, brake
         gear = self.pid.gear(_meta["desired_speed"], e["speed"])
         if gear is not None:
@@ -779,10 +933,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._route, (self._ego["x"], self._ego["y"]), hint_idx=self._route_idx, window=self._route_window
         )
 
-    def _route_ahead_distance(self, xy: Tuple[float, float], yaw_deg: float, max_offset_m: float) -> Optional[float]:
+    def _route_ahead_distance(self, xy: Tuple[float, float], yaw_deg: Optional[float], max_offset_m: float) -> Optional[float]:
         """Arclength from the ego to ``xy`` along the route, if ``xy`` lies on the route ahead within
-        ``max_offset_m`` (true distance, so points beyond either route end don't count) and its lane
-        heading ``yaw_deg`` runs the same way as the route."""
+        ``max_offset_m`` (true distance, so points beyond either route end don't count) and (when
+        ``yaw_deg`` is given) its lane heading runs the same way as the route."""
         if self._route is None:
             return None
         seg, s, _lat = geo.project_on_route(self._route, xy, hint_idx=self._route_idx, window=self._route_window)
@@ -790,16 +944,20 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         on_route = geo.point_at_arclength(self._route, s)
         if math.hypot(on_route[0] - xy[0], on_route[1] - xy[1]) > max_offset_m or ahead < -1.0:
             return None
-        if abs(geo.wrap_deg(yaw_deg - geo.route_heading_deg(self._route, seg))) > 90.0:
+        if yaw_deg is not None and abs(geo.wrap_deg(yaw_deg - geo.route_heading_deg(self._route, seg))) > 90.0:
             return None
         return _r(ahead, 1)
 
-    def _route_stop_ahead(self, center: Tuple[float, float], extent: Tuple[float, float]) -> Optional[float]:
+    def _route_stop_ahead(self, center: Tuple[float, float], extent: Tuple[float, float], yaw_deg: float = 0.0) -> Optional[float]:
         """Arclength from the ego to where the route enters a stop sign's trigger box, the way
-        RunningStopTest decides a stop applies (world axis-aligned box, extent x1.2)."""
+        RunningStopTest decides a stop applies (world axis-aligned box enclosing rotated extent x1.2)."""
         if self._route is None:
             return None
-        half = (_STOP_BOX_MULTIPLIER * extent[0], _STOP_BOX_MULTIPLIER * extent[1])
+        rad = math.radians(yaw_deg)
+        c, s_ang = abs(math.cos(rad)), abs(math.sin(rad))
+        wx = abs(extent[0]) * c + abs(extent[1]) * s_ang
+        wy = abs(extent[0]) * s_ang + abs(extent[1]) * c
+        half = (_STOP_BOX_MULTIPLIER * wx, _STOP_BOX_MULTIPLIER * wy)
         s = geo.route_box_entry_s(self._route, center, half, self._route_s - 1.0,
                                   hint_idx=self._route_idx, window=self._route_window)
         return None if s is None else _r(max(s - self._route_s, 0.0), 1)
@@ -929,8 +1087,12 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         }
         if not self._sensors_only:
             hero = self.hero_actor
-            status["speed_limit_mps"] = _r(hero.get_speed_limit() / 3.6, 1) if hero is not None else None
-            status["collision_contacts"] = len(self._collisions)
+            try:
+                status["speed_limit_mps"] = _r(hero.get_speed_limit() / 3.6, 1) if hero is not None else None
+            except RuntimeError:
+                status["speed_limit_mps"] = None
+            with self._collisions_lock:
+                status["collision_contacts"] = len(self._collisions)
             status["score"] = self._live_score(detail=False)
         return status
 
@@ -971,9 +1133,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _write_cameras(self, out_dir: Path, cams: Optional[List[str]], scale: float, suffix: str = "") -> List[str]:
         assert self._last_input is not None
         ids = [c["id"] for c in self._cameras]
-        cams = list(cams) if cams else ids
         if isinstance(cams, str):
             cams = [cams]
+        cams = list(cams) if cams else ids
         out_dir.mkdir(parents=True, exist_ok=True)
         files = []
         for cam in cams:
@@ -1007,7 +1169,37 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self.get_hero()
         tdir = self._out / "truth" / f"frame_{self.step:05d}"
         tdir.mkdir(parents=True, exist_ok=True)
-        st = self._extract_state()
+        if self._sensors_only:
+            # On sensors sessions, self._ego is the noisy GNSS estimate and self._route is the
+            # sparse GPS plan. Temporarily compute _extract_state() against the TRUE hero transform
+            # and dense world plan, then restore everything cleanly.
+            tf = self.hero_actor.get_transform()
+            vel = self.hero_actor.get_velocity()
+            true_ego = {"x": float(tf.location.x), "y": float(tf.location.y),
+                        "yaw": float(tf.rotation.yaw), "speed": float(math.hypot(vel.x, vel.y))}
+            if self._truth_route is None and getattr(self, "_dense_world_plan", None):
+                pts: List[Tuple[float, float]] = []
+                for t_wp, _o in self._dense_world_plan:
+                    p = (float(t_wp.location.x), float(t_wp.location.y))
+                    if pts and math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) < 0.05:
+                        continue
+                    pts.append(p)
+                if len(pts) >= 2:
+                    self._truth_route = np.asarray(pts, dtype=np.float64)
+                    self._truth_route_cum = geo.cumulative_arclength(self._truth_route)
+            saved = (self._ego, self._route, self._route_cum, self._route_idx, self._route_s, self._route_lat)
+            try:
+                self._ego = true_ego
+                if self._truth_route is not None:
+                    self._route = self._truth_route
+                    self._route_cum = self._truth_route_cum
+                    self._route_idx, self._route_s, self._route_lat = geo.project_on_route(
+                        self._truth_route, (true_ego["x"], true_ego["y"]), hint_idx=0, window=-1)
+                st = self._extract_state()
+            finally:
+                self._ego, self._route, self._route_cum, self._route_idx, self._route_s, self._route_lat = saved
+        else:
+            st = self._extract_state()
         truth = {k: st[k] for k in ("step", "sim_time", "ego", "ego_body", "lane", "traffic_lights", "stop_signs",
                                     "actors", "parked_vehicles", "route_truth", "collisions")}
         if not truth.get("route_truth"):
@@ -1128,10 +1320,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         """
         b = self._ego_body
         f, r, w = b["front_m"], b["rear_m"], b["half_width_m"]
-        pts = np.asarray(cmd.get("points") or [], dtype=np.float64).reshape(-1, 2)
+        raw_pts = cmd.get("points") or []
+        pts = np.asarray(raw_pts, dtype=np.float64).reshape(-1, 2)
+        assert len(pts) == 0 or np.all(np.isfinite(pts)), "clearance: points must be finite"
         given = cmd.get("waypoints")
         if given is not None:
             path, source = np.asarray(given, dtype=np.float64).reshape(-1, 2), "given"
+            assert len(path) == 0 or np.all(np.isfinite(path)), "clearance: waypoints must be finite"
         else:
             path, source = self._plan_ego(), "in_flight"
         if path is None or len(path) < 1:
@@ -1166,6 +1361,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         builder that already branches on `_sensors_only`, never read off `hero_actor` or the world.
         """
         cams = cmd.get("cams", self._percept_cams)
+        if isinstance(cams, str):
+            cams = [cams]
+        elif cams is not None:
+            cams = list(cams)
         # Image scale is NOT a driver argument: it is the harness's cost/detail control, and a
         # driver-supplied value silently overrode whatever the config asked for, so it could not be
         # varied experimentally at all. Set it in config.yaml; a `scale` in the command is ignored.
@@ -1382,13 +1581,15 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 continue
             trigger = tf.transform(sign.trigger_volume.location)
             ext = sign.trigger_volume.extent
+            tv_rot = getattr(sign.trigger_volume, "rotation", None)
+            trig_yaw = float(tf.rotation.yaw) + (float(tv_rot.yaw) if tv_rot is not None else 0.0)
             fwd, left = self._ego_frame(tf.location.x, tf.location.y)
             out.append({
                 "id": int(sign.id),
                 "distance_m": _r(dist, 1),
                 "ego": {"fwd": _r(fwd, 1), "left": _r(left, 1)},
                 "trigger_ego": [_r(v, 1) for v in self._ego_frame(trigger.x, trigger.y)],
-                "trigger_on_route_ahead_m": self._route_stop_ahead((trigger.x, trigger.y), (ext.x, ext.y)),
+                "trigger_on_route_ahead_m": self._route_stop_ahead((trigger.x, trigger.y), (ext.x, ext.y), trig_yaw),
             })
         return sorted(out, key=lambda s: s["distance_m"])
 
@@ -1420,7 +1621,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 {"ego": {"fwd": _r(f, 1), "left": _r(l, 1), "yaw_rel_deg": _r(y, 0)}, "length_m": _r(2 * hl, 1), "width_m": _r(2 * hw, 1)}
                 for f, l, y, hl, hw in parked
             ],
-            "collisions": self._collisions[-5:],
+            "collisions": self._recent_collisions(5),
             "score": self._live_score(detail=False),
             "route_truth": self._route_truth(),
         }
@@ -1512,26 +1713,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "collisions": px.RULES_TEXT["collisions"]}
 
     def _info_view(self) -> Dict[str, Any]:
-        """Camera tracks with info_extras: the scorer's rules as text and the route's scenarios. No live
-        scorer state and nothing about other actors: those need ground truth."""
+        """Camera tracks with info_extras: static scorer rules text only. No live scorer state,
+        no private route-XML scenarios and nothing about other actors: those are privileged."""
         rules = {key: px.RULES_TEXT[key] for key in ("stop_sign", "traffic_light", "emergency_vehicle", "collisions", "min_speed")}
-        e = self._ego
-
-        def ahead(xy):
-            fwd = float(geo.world_to_ego((e["x"], e["y"]), e["yaw"], np.asarray([xy], float))[0][0])
-            return fwd if fwd > -5.0 else None
-        try:
-            scen = px.scenarios_on_route(self._scenario, ahead, self._scenario_lookahead)
-        except Exception as exc:  # noqa: BLE001
-            scen = [{"error": repr(exc)[:200]}]
-        return {"rules": rules, "scenarios": scen,
-                "scenarios_legend": ("trigger_ahead_m here is the straight-line forward distance from your GNSS "
-                                     "pose estimate to where the scenario starts, approximate")}
+        return {"rules": rules}
 
     def _scenarios(self) -> List[Dict[str, Any]]:
-        e = self._ego
-        def ahead(xy):
-            return self._route_ahead_distance(xy, e["yaw"], max_offset_m=40.0)
+        def ahead(xy, yaw=None):
+            return self._route_ahead_distance(xy, yaw, max_offset_m=40.0)
         try:
             return px.scenarios_on_route(self._scenario, ahead, self._scenario_lookahead)
         except Exception as exc:  # never let a reporting aid break a drive
@@ -1540,11 +1729,15 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _predict(self, cmd: Dict[str, Any], check: bool) -> Dict[str, Any]:
         wps = np.asarray(cmd["waypoints"], dtype=np.float64)
         assert wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2, "waypoints must be [[fwd,left], ...] with >= 2 points"
+        assert np.all(np.isfinite(wps)), "waypoints must be finite"
         ticks = int(cmd.get("ticks", 40))
         assert 1 <= ticks <= 200, "ticks must be 1..200"
         ts = cmd.get("target_speed")
+        ts_val = None if ts is None else float(ts)
+        if ts_val is not None:
+            assert math.isfinite(ts_val), "target_speed must be finite"
         e = self._ego
-        pred = self._motion.predict(wps, e["speed"], None if ts is None else float(ts), self._plan_interval_s, ticks)
+        pred = self._motion.predict(wps, e["speed"], ts_val, self._plan_interval_s, ticks)
         out = {k: v for k, v in pred.items() if k != "poses"}
         every = max(1, ticks // 10)
         out["poses"] = [p for i, p in enumerate(pred["poses"]) if (i + 1) % every == 0 or i == len(pred["poses"]) - 1]
@@ -1564,6 +1757,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             for i, o in enumerate(obs):
                 o = [float(v) for v in o]
                 assert len(o) in (4, 6, 7), "each obstacle is [fwd,left,length,width] (+ [v_fwd,v_left] (+ yaw_rel_deg))"
+                assert all(math.isfinite(v) for v in o), "obstacle entries must be finite"
+                assert o[2] > 0.0 and o[3] > 0.0, "obstacle length and width must be > 0"
                 vf, vl = (o[4], o[5]) if len(o) >= 6 else (0.0, 0.0)
                 yaw = o[6] if len(o) == 7 else 0.0
                 others.append((i, "your obstacle", "unknown", o[0], o[1], vf, vl, yaw, o[2] / 2, o[3] / 2))
@@ -1576,26 +1771,29 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         p["length_m"] / 2, p["width_m"] / 2) for p in st["parked_vehicles"]
                        if math.hypot(p["ego"]["fwd"], p["ego"]["left"]) <= 60]
         rows = []
-        t_first = pred["poses"][0]["t"] if pred["poses"] else 0.0
+        t0_pose = {"t": 0.0, "fwd": 0.0, "left": 0.0, "yaw_rel_deg": 0.0, "speed": e["speed"], "band_m": 0.0}
+        check_poses = [t0_pose] + list(pred["poses"])
+        t_first = 0.0
         for oid, typ, reacts, f0, l0, vf, vl, yaw, hl, hw in others:
-            best = (math.inf, None, 0.0, None)
-            for p in pred["poses"]:
+            best = (math.inf, math.inf, None, 0.0, None)  # (worst_case, raw_d, t, band_m, pose)
+            for p in check_poses:
                 ego_box = box_corners(p["fwd"], p["left"], p["yaw_rel_deg"], b["front_m"], b["half_width_m"], rear=b["rear_m"])
                 oth = box_corners(f0 + vf * p["t"], l0 + vl * p["t"], yaw, hl, hw)
                 d = poly_distance(ego_box, oth)
-                if d < best[0]:
-                    best = (d, p["t"], p["band_m"], p)
-            if best[1] is None:
+                wc = d - p["band_m"]
+                if wc < best[0] - 1e-9 or (abs(wc - best[0]) <= 1e-9 and d < best[1]):
+                    best = (wc, d, p["t"], p["band_m"], p)
+            if best[2] is None:
                 continue
-            p = best[3]
+            p = best[4]
             # where the other is, seen from the ego's predicted pose at the closest moment
             dx, dy = f0 + vf * p["t"] - p["fwd"], l0 + vl * p["t"] - p["left"]
             h = math.radians(p["yaw_rel_deg"])
             rf, rl = dx * math.cos(h) + dy * math.sin(h), -dx * math.sin(h) + dy * math.cos(h)
             side = ("left" if rl > 0 else "right") if abs(rl) > b["half_width_m"] else ("ahead" if rf > 0 else "behind")
-            rows.append({"id": oid, "type": typ, "reacts_to_you": reacts, "min_clearance_m": _r(best[0], 2),
-                         "at_t_s": best[1], "worst_case_m": _r(best[0] - best[2], 2), "side": side,
-                         "trend": "closest now, opening" if best[1] <= t_first + 1e-6 else "closing"})
+            rows.append({"id": oid, "type": typ, "reacts_to_you": reacts, "min_clearance_m": _r(best[1], 2),
+                         "at_t_s": best[2], "worst_case_m": _r(best[0], 2), "side": side,
+                         "trend": "closest now, opening" if best[2] <= t_first + 1e-6 else "closing"})
         rows.sort(key=lambda r: r["worst_case_m"])
         out["clearances"] = rows[:12]
         out["worst_case_m"] = rows[0]["worst_case_m"] if rows else None
@@ -1620,7 +1818,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "clears both -- change the timing or speed, or wait for one to move")
         move = {"left": "shift the path RIGHT", "right": "shift the path LEFT",
                 "ahead": "slow down or stop earlier", "behind": "keep moving or speed up"}[r["side"]]
-        return f"{r['type']} {r['id']} on your {r['side']} binds (worst_case {r['worst_case_m']} m at {r['at_t_s']} s): {move}"
+        label = r["type"] if r["id"] is None else f"{r['type']} {r['id']}"
+        return f"{label} on your {r['side']} binds (worst_case {r['worst_case_m']} m at {r['at_t_s']} s): {move}"
 
     def _plan_warnings(self, wps: np.ndarray, pred: Dict[str, Any]) -> List[str]:
         out = []
@@ -1632,7 +1831,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             end_yaw = poses[-1]["yaw_rel_deg"]
             d = np.diff(np.vstack([[0.0, 0.0], wps]), axis=0)
             plan_end = math.degrees(math.atan2(d[-1][1], d[-1][0]))
-            if not pred.get("reaches_plan_end") and abs(end_yaw - plan_end) > 10:
+            if not pred.get("reaches_plan_end") and abs(geo.wrap_deg(end_yaw - plan_end)) > 10:
                 out.append(f"the burst ends mid-manoeuvre, turned {end_yaw:.0f} deg while the plan ends at "
                            f"{plan_end:.0f} deg: use more ticks, or a plan whose early points already straighten")
             pts = np.vstack([[0.0, 0.0], wps])
@@ -1782,6 +1981,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             img = self._last_input[self._record_cam_id][1][:, :, :3]
             cv2.imwrite(str(cam_dir / f"step_{self.step:05d}.jpg"), np.ascontiguousarray(img))
 
+    def _recent_collisions(self, n: int) -> List[Dict[str, Any]]:
+        with self._collisions_lock:
+            return list(self._collisions[-n:])
+
     def _ensure_collision_sensor(self) -> None:
         if not self._want_collision_sensor or self._collision_sensor is not None:
             return
@@ -1790,15 +1993,28 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         sensor = world.spawn_actor(bp, carla.Transform(), attach_to=self.hero_actor)
 
         def _on_collision(event) -> None:
-            other = event.other_actor
-            imp = event.normal_impulse
-            self._collisions.append({
+            other_type, other_id = "unknown", None
+            try:
+                other = event.other_actor
+                if other is not None:
+                    other_type = str(other.type_id)
+                    other_id = int(other.id)
+            except RuntimeError:
+                pass
+            try:
+                imp = event.normal_impulse
+                impulse = _r(math.sqrt(imp.x ** 2 + imp.y ** 2 + imp.z ** 2), 1)
+            except RuntimeError:
+                impulse = 0.0
+            row = {
                 "frame": int(event.frame),
                 "step": self.step,
-                "other_type": str(other.type_id) if other is not None else "unknown",
-                "other_id": int(other.id) if other is not None else None,
-                "impulse": _r(math.sqrt(imp.x ** 2 + imp.y ** 2 + imp.z ** 2), 1),
-            })
+                "other_type": other_type,
+                "other_id": other_id,
+                "impulse": impulse,
+            }
+            with self._collisions_lock:
+                self._collisions.append(row)
 
         sensor.listen(_on_collision)
         self._collision_sensor = sensor

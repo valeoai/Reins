@@ -63,19 +63,23 @@ class DenseRig:
         self._latest: Dict[str, Any] = {}
         self._actors = []
         lib = world.get_blueprint_library()
-        for cam in cameras:
-            w, h = int(round(cam["width"] * scale)), int(round(cam["height"] * scale))
-            for kind in self.KINDS:
-                bp = lib.find(f"sensor.camera.{kind}")
-                bp.set_attribute("image_size_x", str(w))
-                bp.set_attribute("image_size_y", str(h))
-                bp.set_attribute("fov", str(cam["fov"]))
-                tf = carla.Transform(carla.Location(x=cam["x"], y=cam["y"], z=cam["z"]),
-                                     carla.Rotation(roll=cam["roll"], pitch=cam["pitch"], yaw=cam["yaw"]))
-                actor = world.spawn_actor(bp, tf, attach_to=hero)
-                key = f"{cam['id']}:{kind}"
-                actor.listen(lambda img, key=key: self._store(key, img))
-                self._actors.append(actor)
+        try:
+            for cam in cameras:
+                w, h = int(round(cam["width"] * scale)), int(round(cam["height"] * scale))
+                for kind in self.KINDS:
+                    bp = lib.find(f"sensor.camera.{kind}")
+                    bp.set_attribute("image_size_x", str(w))
+                    bp.set_attribute("image_size_y", str(h))
+                    bp.set_attribute("fov", str(cam["fov"]))
+                    tf = carla.Transform(carla.Location(x=cam["x"], y=cam["y"], z=cam["z"]),
+                                         carla.Rotation(roll=cam["roll"], pitch=cam["pitch"], yaw=cam["yaw"]))
+                    actor = world.spawn_actor(bp, tf, attach_to=hero)
+                    self._actors.append(actor)
+                    key = f"{cam['id']}:{kind}"
+                    actor.listen(lambda img, key=key: self._store(key, img))
+        except Exception:
+            self.destroy()
+            raise
         self.keys = [f"{c['id']}:{k}" for c in cameras for k in self.KINDS]
 
     def _store(self, key: str, img) -> None:
@@ -85,8 +89,8 @@ class DenseRig:
 
     def wait_frame(self, frame: int, timeout_s: float = 10.0) -> bool:
         """True once every clone has delivered an image of `frame` or later."""
-        t0 = time.time()
-        while time.time() - t0 < timeout_s:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
             with self._lock:
                 if all(k in self._latest and self._latest[k][0] >= frame for k in self.keys):
                     return True

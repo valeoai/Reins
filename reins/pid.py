@@ -136,6 +136,17 @@ class PIDController:
         """Returns ``(steer, throttle, brake, meta)``; ``plan_ego`` is (N>=2, 2) [forward, left]."""
         wps = np.asarray(plan_ego, dtype=np.float64).reshape(-1, 2)
         assert len(wps) >= 2, "plan needs >= 2 waypoints"
+        if not np.all(np.isfinite(wps)):
+            raise ValueError("plan_ego waypoints must be finite")
+        speed = float(speed)
+        if not math.isfinite(speed):
+            raise ValueError("speed must be finite")
+        if not math.isfinite(plan_interval_s) or plan_interval_s <= 0.0:
+            raise ValueError("plan_interval_s must be positive and finite")
+        if target_speed is not None:
+            target_speed = float(target_speed)
+            if not math.isfinite(target_speed):
+                raise ValueError("target_speed must be finite")
         num_pairs = len(wps) - 1
 
         spacing = float(np.linalg.norm(np.diff(wps, axis=0), axis=1).sum())
@@ -144,8 +155,8 @@ class PIDController:
         if target_speed is None:
             desired = spacing / (plan_interval_s * num_pairs)
         else:
-            desired = float(target_speed)
-        desired = self.cruise_target(min(max(desired, 0.0), self.max_speed))
+            desired = target_speed
+        desired = min(max(self.cruise_target(min(max(desired, 0.0), self.max_speed)), 0.0), self.max_speed)
 
         throttle, brake, delta = self._longitudinal(speed, desired)
 
@@ -158,11 +169,11 @@ class PIDController:
 
         # Bearing of the aim point, 0 = straight ahead, + = to the RIGHT (CARLA steer sign).
         right = -aim[1]
-        angle = math.degrees(math.pi / 2.0 - math.atan2(aim[0], right)) / 90.0
-        # Anti-windup: hold the steering error at zero while braking or stopped, so the turn
-        # integral drains at a red light instead of pre-loading a saturated steer for the first
-        # ticks after it goes green.
-        if self.brake_zero_steer and (brake or speed < 0.01):
+        angle = math.degrees(math.atan2(right, aim[0])) / 90.0
+        # Anti-windup: hold the steering error at zero while stopped or under full stop braking,
+        # so the turn integral drains at a red light instead of pre-loading a saturated steer for
+        # the first ticks after it goes green (gentle cruise braking keeps steering active).
+        if self.brake_zero_steer and (float(brake) >= 0.99 or speed < 0.01):
             angle = 0.0
         steer = float(np.clip(self.turn.step(angle), -1.0, 1.0))
         steer = self._rate_limit(steer)
@@ -185,11 +196,12 @@ class PIDController:
     def cruise_target(self, desired: float) -> float:
         """The target actually held: one inside avoid_speed_band moves to the nearer edge of it."""
         if self.avoid_band is None:
-            return desired
+            return min(max(desired, 0.0), self.max_speed)
         lo, hi = self.avoid_band
         if lo < desired < hi:
-            return lo - 0.1 if desired - lo < hi - desired else hi + 0.1
-        return desired
+            val = lo - 0.1 if desired - lo < hi - desired else hi + 0.1
+            return min(max(val, 0.0), self.max_speed)
+        return min(max(desired, 0.0), self.max_speed)
 
     def gear(self, desired: float, speed: float) -> Optional[int]:
         """The gear to hold at cruise, or None for the automatic gearbox."""
@@ -201,18 +213,38 @@ class PIDController:
         return None
 
     # ------------------------------------------------------------------ lateral
+    @staticmethod
+    def _project_and_interp(pts: np.ndarray, lookahead: float) -> np.ndarray:
+        """Project the origin (0, 0) onto the polyline ``pts`` to find arc-length ``s_ego``, then
+        interpolate strictly forward at ``s_ego + lookahead`` (clamped to ``pts[-1]``).
+
+        Never prepends ``(0, 0)`` in front of ``pts[0]``, so a passed waypoint behind the ego
+        cannot create a backward segment that pulls the aim point behind the car."""
+        a, b = pts[:-1], pts[1:]
+        ab = b - a
+        len2 = np.sum(ab * ab, axis=1)
+        seg = np.sqrt(len2)
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        if cum[-1] <= 1e-9:
+            return pts[-1]
+        denom = np.maximum(len2, 1e-12)
+        t = np.clip(np.sum(-a * ab, axis=1) / denom, 0.0, 1.0)
+        proj = a + t[:, None] * ab
+        d2 = np.sum(proj * proj, axis=1)
+        k = int(np.argmin(d2))
+        s_ego = float(cum[k] + t[k] * seg[k])
+        target_s = s_ego + max(float(lookahead), 0.0)
+        if target_s >= cum[-1]:
+            return pts[-1]
+        j = int(np.searchsorted(cum, target_s, side="right")) - 1
+        j = min(max(j, 0), len(seg) - 1)
+        frac = (target_s - cum[j]) / max(float(seg[j]), 1e-9)
+        return pts[j] + frac * (pts[j + 1] - pts[j])
+
     def _pursuit(self, wps: np.ndarray, speed: float):
         la = float(np.clip(self.pursuit_gain * speed + self.pursuit_offset, self.pursuit_min, self.pursuit_max))
         rear = wps + np.array([self.rear_axle, 0.0])           # the plan as seen from the rear axle
-        pts = np.vstack([np.zeros((1, 2)), rear])
-        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-        cum = np.cumsum(seg)
-        if cum[-1] <= la:
-            aim = rear[-1]
-        else:
-            j = int(np.searchsorted(cum, la))
-            prev = cum[j - 1] if j > 0 else 0.0
-            aim = pts[j] + (la - prev) / max(float(seg[j]), 1e-6) * (pts[j + 1] - pts[j])
+        aim = self._project_and_interp(rear, la)
         ld = max(float(np.hypot(aim[0], aim[1])), 1e-3)
         alpha = math.atan2(aim[1], aim[0])                     # + = aim point to the LEFT
         wheel = math.atan2(2.0 * self.wheelbase * math.sin(alpha), ld)
@@ -248,18 +280,9 @@ class PIDController:
 
     @staticmethod
     def _interp_aim(wps: np.ndarray, lookahead: float) -> np.ndarray:
-        """The point `lookahead` metres along the plan from the ego, linearly interpolated between
-        the bracketing waypoints -- so the lookahead is independent of how the driver spaced them.
-        Returns the last waypoint when the whole plan is shorter than the lookahead."""
-        pts = np.vstack([np.zeros((1, 2)), wps])  # arc length is measured from the ego, not wps[0]
-        seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-        cum = np.cumsum(seg)
-        if cum[-1] <= lookahead:
-            return wps[-1]
-        j = int(np.searchsorted(cum, lookahead))
-        prev = cum[j - 1] if j > 0 else 0.0
-        frac = (lookahead - prev) / max(float(seg[j]), 1e-6)
-        return pts[j] + frac * (pts[j + 1] - pts[j])
+        """The point ``lookahead`` metres strictly forward along ``wps`` from the ego's projection
+        onto the polyline. Returns the last waypoint when the remaining plan is shorter."""
+        return PIDController._project_and_interp(wps, lookahead)
 
     # ------------------------------------------------------------------ longitudinal
     def _longitudinal(self, speed: float, desired: float) -> Tuple[float, bool, float]:

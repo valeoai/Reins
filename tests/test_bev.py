@@ -31,3 +31,22 @@ def test_render_synthetic_scene(tmp_path):
 def test_box_polygon_heading():
     poly = box_polygon(0.0, 0.0, np.pi / 2, 2.0, 1.0)  # rotated to point along +left
     assert np.isclose(poly[:, 1].max(), 2.0) and np.isclose(poly[:, 0].max(), 1.0)
+
+
+def test_render_bev_guards_non_finite_and_huge_coords(tmp_path):
+    path = render_bev(
+        tmp_path / "bev_nan.png",
+        forward_m=50.0, back_m=20.0, side_m=35.0, px_per_m=4.0,
+        lanes=[(False, np.array([[np.nan, 0.0], [1.0, 1.0], [2.0, 0.0]]))],
+        route=np.array([[0.0, 0.0], [np.inf, 0.0]]),
+        actors=[("vehicle", np.array([[1e12, -1e12], [1e12, 1e12], [-1e12, 1e12], [-1e12, -1e12]])),
+                ("walker", np.array([[np.nan, np.nan], [1.0, 1.0], [2.0, 2.0]]))],
+        traffic_lights=[("Red", float("nan"), 0.0)],
+        stop_signs=[(float("inf"), 0.0)],
+        route_points=np.array([[5.0, 0.0], [np.nan, 0.0]]),
+        plan=np.array([[3.0, 0.0], [np.nan, 1.0]]),
+        ego_poly=box_polygon(0.0, 0.0, 0.0, 2.4, 1.0),
+        header="nan-guard",
+    )
+    img = cv2.imread(path)
+    assert img is not None and img.shape == (int(70 * 4), int(70 * 4), 3)

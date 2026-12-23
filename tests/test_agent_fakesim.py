@@ -239,7 +239,7 @@ def _install_stubs(world):
 @pytest.fixture
 def make_session(tmp_path, monkeypatch):
     saved = {k: sys.modules.get(k) for k in _STUBBED}
-    opened = []
+    sessions = []
 
     def _make(access, gnss_noise=0.0, hero_extent=None, **cfg_overrides):
         """``gnss_noise`` (m, per axis, seeded) makes the fake GNSS behave like the leaderboard's,
@@ -247,6 +247,10 @@ def make_session(tmp_path, monkeypatch):
         the truth. ``cfg_overrides`` sets top-level config keys. ``hero_extent`` is
         ``(extent_x, extent_y, bbox_offset_x)`` for the ego's bounding box, for the footprint check.
         """
+        # Give each session its own subdirectory so two sessions in one test never share
+        # trajectory.jsonl or config.yaml.
+        session_dir = tmp_path / f"session_{len(sessions)}"
+        session_dir.mkdir(parents=True, exist_ok=True)
         # The real Bench2Drive hero, measured off the blueprint: a Lincoln MKZ 2020. Using its
         # actual box means config's `ego:` is exercised against the vehicle it claims to describe.
         ex, ey, lx = hero_extent or (2.4462, 0.9184, -0.0063)
@@ -283,12 +287,12 @@ def make_session(tmp_path, monkeypatch):
         from reins.agent import ProbeAgent
 
         cfg = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())
-        cfg["output_dir"] = str(tmp_path)
+        cfg["output_dir"] = str(session_dir)
         cfg["access"] = access
         cfg.update(cfg_overrides)
         for cam in cfg["cameras"]:
             cam["width"], cam["height"] = 64, 32
-        cfg_path = tmp_path / "config.yaml"
+        cfg_path = session_dir / "config.yaml"
         cfg_path.write_text(yaml.safe_dump(cfg))
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -357,14 +361,24 @@ def make_session(tmp_path, monkeypatch):
             return raw_call(cmd, **kw)
 
         client.call = call
-        opened.append(client)
-        return types.SimpleNamespace(c=client, hero=hero, world=world, out=tmp_path, thread=thread, state=state,
-                                     scenario=scenario)
+        sess = types.SimpleNamespace(c=client, hero=hero, world=world, out=session_dir, thread=thread, state=state,
+                                     scenario=scenario, agent=agent)
+        sessions.append(sess)
+        return sess
 
     yield _make
 
-    for client in opened:
-        client.close()
+    for sess in sessions:
+        try:
+            if sess.thread.is_alive():
+                sess.c.call("shutdown")
+                sess.thread.join(timeout=5)
+        except Exception:
+            pass
+        try:
+            sess.c.close()
+        except Exception:
+            pass
     for k, mod in saved.items():
         if mod is None:
             sys.modules.pop(k, None)
@@ -665,8 +679,11 @@ def test_dead_reckoning_filters_beat_the_blend(make_session):
     rms = {}
     for mode in ("blend", "dr_offset", "dr_trend"):
         s = make_session("sensors", gnss_noise=GNSS_SD, gnss_filter=mode)
-        e = _drive_straight(s)
-        rms[mode] = math.sqrt(sum(v * v for v in e) / len(e))
+        try:
+            e = _drive_straight(s)
+            rms[mode] = math.sqrt(sum(v * v for v in e) / len(e))
+        finally:
+            _finish(s)
     assert rms["dr_offset"] < 0.6 * rms["blend"], rms
     assert rms["dr_trend"] < rms["blend"], rms
 
@@ -676,10 +693,13 @@ def test_dead_reckon_plan_tracking_steadies_the_steering(make_session):
     command must stop chattering. Measured the way the wheel is felt: mean |change| per tick."""
     def chatter(**over):
         s = make_session("sensors", gnss_noise=GNSS_SD, **over)
-        n0 = _traj_len(s)
-        _drive_straight(s, plans=10)
-        st = [r["steer"] for r in _traj(s, n0) if r.get("speed", 0) > 1.0]
-        return sum(abs(b - a) for a, b in zip(st, st[1:])) / max(len(st) - 1, 1)
+        try:
+            n0 = _traj_len(s)
+            _drive_straight(s, plans=10)
+            st = [r["steer"] for r in _traj(s, n0) if r.get("speed", 0) > 1.0]
+            return sum(abs(b - a) for a, b in zip(st, st[1:])) / max(len(st) - 1, 1)
+        finally:
+            _finish(s)
 
     assert chatter(plan_tracking="dead_reckon") < 0.5 * chatter(plan_tracking="gnss")
 
@@ -690,10 +710,15 @@ def test_plan_tracking_is_ignored_under_privileged(make_session):
     tick, not merely similar."""
     def steers(tracking):
         s = make_session("privileged", plan_tracking=tracking)
-        n0 = _traj_len(s)
-        for _ in range(6):
-            s.c.call("apply_plan", waypoints=[[5, 0], [10, 1], [20, 2], [40, 2]], ticks=20, target_speed=6.0)
-        return [r["steer"] for r in _traj(s, n0)]
+        try:
+            n0 = _traj_len(s)
+            for _ in range(6):
+                s.c.call("apply_plan", waypoints=[[5, 0], [10, 1], [20, 2], [40, 2]], ticks=20, target_speed=6.0)
+            rows = _traj(s, n0)
+            assert len(rows) == 120
+            return [r["steer"] for r in rows]
+        finally:
+            _finish(s)
 
     assert steers("dead_reckon") == steers("gnss")
 
@@ -703,27 +728,36 @@ def test_the_footprint_is_checked_against_the_car_that_was_actually_spawned(make
     is worse than none: it would be confidently wrong. Only a privileged session can read the real
     bounding box; a sensors session inherits the guarantee because the same hero is spawned."""
     s = make_session("privileged", hero_extent=(2.0, 1.4, 0.0))     # not the MKZ 2020
-    s.c.call("tick", n=1, why="settle")
-    assert "does not match the spawned" in capsys.readouterr().out
-    logged = [json.loads(l) for l in (s.out / "commands.jsonl").read_text().splitlines()
-              if '"ego_body_check"' in l]
-    assert logged and logged[-1]["off_m"]["half_width_m"] == pytest.approx(0.48)  # measured - config
-    # ...and it warns without changing what is reported: config stays the source of truth.
-    assert s.c.call("get_state")["state"]["ego_body"]["half_width_m"] == 0.92
+    try:
+        s.c.call("tick", n=1, why="settle")
+        assert "does not match the spawned" in capsys.readouterr().out
+        logged = [json.loads(l) for l in (s.out / "commands.jsonl").read_text().splitlines()
+                  if '"ego_body_check"' in l]
+        assert logged and logged[-1]["off_m"]["half_width_m"] == pytest.approx(0.48)  # measured - config
+        # ...and it warns without changing what is reported: config stays the source of truth.
+        assert s.c.call("get_state")["state"]["ego_body"]["half_width_m"] == 0.92
+    finally:
+        _finish(s)
 
 
 def test_the_real_vehicle_passes_the_footprint_check(make_session, capsys):
     s = make_session("privileged")                                   # the measured MKZ 2020 box
-    s.c.call("tick", n=1, why="settle")
-    assert "does not match the spawned" not in capsys.readouterr().out
+    try:
+        s.c.call("tick", n=1, why="settle")
+        assert "does not match the spawned" not in capsys.readouterr().out
+    finally:
+        _finish(s)
 
 
 def test_clearance_reads_the_plan_in_flight_when_none_is_given(make_session):
     s = make_session("sensors")
-    s.c.call("apply_plan", waypoints=[[4.0, 0.0], [8.0, 4.0]], ticks=1, why="turn out")
-    cl = s.c.call("clearance", points=[[3.5, -1.4]])["clearance"]
-    assert cl["plan"] == "in_flight"
-    assert cl["points"][0]["along_plan"]["min_m"] < 0.0
+    try:
+        s.c.call("apply_plan", waypoints=[[4.0, 0.0], [8.0, 4.0]], ticks=1, why="turn out")
+        cl = s.c.call("clearance", points=[[3.5, -1.4]])["clearance"]
+        assert cl["plan"] == "in_flight"
+        assert cl["points"][0]["along_plan"]["min_m"] < 0.0
+    finally:
+        _finish(s)
 
 
 # ----------------------------------------------------------------------------- dense
@@ -841,9 +875,15 @@ def test_extras_are_off_by_default_and_never_reach_sensors(make_session, tmp_pat
 def test_info_extras_on_camera_tracks(make_session, tmp_path):
     ex = _extras_cfg(tmp_path)
     s = make_session("sensors", privileged_extras={**ex, "enabled": False}, info_extras={"enabled": True})
+    # Populate private RouteScenario XML configs on s.scenario to prove info_extras NEVER leaks them.
+    s.scenario.config = types.SimpleNamespace(scenario_configs=[
+        types.SimpleNamespace(type="ParkingCrossingPedestrian", name="Scen_1",
+                              trigger_points=[TF(V(0.0, 25.0), Rot(90.0))], other_parameters={"speed": 5}),
+    ])
     c = s.c
     obs = c.call("percept")["observe"]
-    assert {"stop_sign", "traffic_light", "min_speed"} <= set(obs["rules"]) and isinstance(obs["scenarios"], list)
+    assert {"stop_sign", "traffic_light", "min_speed"} <= set(obs["rules"])
+    assert "scenarios" not in obs and "scenarios_legend" not in obs
     assert isinstance(obs["rules"]["stop_sign"], str)            # text only: no live scorer state
     assert c.call("predict", waypoints=[[5, 0], [10, 0], [20, 0]], target_speed=6, ticks=40)["ok"]
     r = c.call("plan_check", waypoints=[[5, 0], [10, 0], [20, 0]], target_speed=6, ticks=40)
@@ -860,6 +900,104 @@ def test_info_extras_on_camera_tracks(make_session, tmp_path):
                    obstacles=[[12, 2.0, 4.0, 1.8], [12, -2.0, 4.0, 1.8]])["plan_check"]
     assert pinch["binding"].startswith("pinched")
     _finish(s)
+
+
+def test_straight_plan_waypoint_passing_no_swerve_e2e(make_session):
+    """End-to-end P0-1 regression: driving past [5, 0] and [10, 0] on a straight plan without
+    re-planning must stay dead straight (never slamming steer=+1.0)."""
+    base_pid = yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["pid"]
+    plus_pid = {**base_pid, "avoid_speed_band": [5.0, 6.7], "launch_throttle": 1.0,
+                "cruise_brake_ratio": 1.25, "cruise_brake": 0.4, "speed_scale": 0.5,
+                "speed_offset": 2.0, "lookahead_min": 2.0, "lookahead_max": 8.0}
+    s = make_session("privileged", pid=plus_pid)
+    try:
+        r = s.c.call("apply_plan", waypoints=[[5, 0], [10, 0], [20, 0], [40, 0]], target_speed=5.0, ticks=120)
+        assert r["ok"] and r["result"]["reason"] == "ticks"
+        rows = _traj(s, 0)
+        assert len(rows) == 120
+        assert max(abs(row["steer"]) for row in rows) < 1e-4
+        assert abs(s.hero.tf.location.x) < 0.05 and s.hero.tf.location.y > 15.0
+    finally:
+        _finish(s)
+
+
+def test_uturn_plan_does_not_abort_on_tick_zero(make_session):
+    """Regression for P1-8: a U-turn plan whose final waypoint has fwd < 0 must NOT abort at tick 0."""
+    s = make_session("privileged")
+    try:
+        r = s.c.call("apply_plan", waypoints=[[5, 0], [8, 4], [4, 8], [-2, 8]], target_speed=4.0, ticks=25)
+        assert r["ok"] and r["result"]["reason"] == "ticks"
+        assert r["status"]["plan_done"] is False
+        assert s.hero.tf.location.y > 1.0
+    finally:
+        _finish(s)
+
+
+def test_dispatch_validation_and_nan_rejection(make_session):
+    """Regression for P1-3, P1-7, P2-15, P2-16: invalid args/NaN rejected BEFORE mutating state;
+    string cams works; percept_error handled gracefully."""
+    s = make_session("privileged")
+    try:
+        c = s.c
+        # String cams must work without splitting into characters
+        r = c.call("percept", cams="CAM_FRONT")
+        assert r["ok"] and r["files"] == ["CAM_FRONT.jpg"]
+        # Bad cams on apply_plan(percept=True) rejected BEFORE changing mode
+        bad = c.call("apply_plan", waypoints=[[5, 0], [10, 0]], ticks=5, percept=True, cams=["NO_SUCH_CAM"])
+        assert bad["ok"] is False and bad["status"]["mode"] == "hold" and bad["status"]["step"] == 0
+        # NaN in apply_plan and set_control rejected before mutating state/notices
+        assert c.call("apply_plan", waypoints=[[float("nan"), 0], [5, 0]], ticks=5)["ok"] is False
+        assert c.call("set_control", steer=0.0, throttle=-0.5, brake=0.0, ticks=0)["ok"] is False
+        # Failed set_control(throttle=-0.5, ticks=0) must NOT have leaked a notice onto the next command
+        ok_r = c.call("hold", ticks=1)
+        assert ok_r["ok"] and "notices" not in ok_r["result"]
+        # Invalid hold ticks=0 / -5 and run_until_event max_ticks=0 rejected
+        assert c.call("hold", ticks=0)["ok"] is False
+        assert c.call("hold", ticks=-5)["ok"] is False
+        assert c.call("run_until_event", event="stopped", max_ticks=0)["ok"] is False
+    finally:
+        _finish(s)
+
+
+def test_truth_log_on_sensors_uses_true_hero_pose(make_session, monkeypatch):
+    """Regression for P1-6: TRUTH_LOG=1 on a noisy sensors session must write truth.json in the
+    TRUE hero pose, not offset by GNSS noise."""
+    monkeypatch.setenv("TRUTH_LOG", "1")
+    monkeypatch.setenv("TRUTH_DENSE", "0")
+    s = make_session("sensors", gnss_noise=5.0)
+    try:
+        s.c.call("percept")
+        truth = json.loads((s.out / "truth" / "frame_00000" / "truth.json").read_text())
+        lead = next(a for a in truth["actors"] if a["id"] == 2)
+        # Hero is at (0, 0, yaw=90), lead is at (-5, 20) -> exact ego coords are fwd=20.0, left=-5.0
+        assert lead["ego"]["fwd"] == pytest.approx(20.0, abs=0.1)
+        assert lead["ego"]["left"] == pytest.approx(-5.0, abs=0.1)
+    finally:
+        _finish(s)
+
+
+def test_scenarios_lookahead_around_turn_and_filter_none(make_session, tmp_path):
+    """Regression for P1-5: _scenarios() passes trigger yaw (not ego yaw) and filters ahead=None."""
+    s = make_session("privileged", privileged_extras=_extras_cfg(tmp_path))
+    try:
+        # Build a route that turns 180 deg: north along x=0 (y=0..40), east (x=0..10, y=40), south (x=10, y=40..0)
+        pts = np.array([[0.0, 0.0], [0.0, 40.0], [10.0, 40.0], [10.0, 0.0]], dtype=float)
+        s.agent._route = pts
+        s.agent._route_cum = geo.cumulative_arclength(pts)
+        s.agent._route_idx, s.agent._route_s = 0, 0.0
+        s.scenario.config = types.SimpleNamespace(scenario_configs=[
+            # Trigger on the southbound leg (yaw=-90, >90 deg from ego yaw=+90), ~60 m ahead along route
+            types.SimpleNamespace(type="DynamicObjectCrossing", name="AfterTurn",
+                                  trigger_points=[TF(V(10.0, 30.0), Rot(-90.0))], other_parameters={}),
+            # Trigger far off route -> ahead is None -> MUST be filtered out when lookahead_m is set
+            types.SimpleNamespace(type="ControlLoss", name="OffRoute",
+                                  trigger_points=[TF(V(500.0, 500.0), Rot(90.0))], other_parameters={}),
+        ])
+        scens = s.agent._scenarios()
+        assert [sc["name"] for sc in scens] == ["AfterTurn"]
+        assert scens[0]["trigger_ahead_m"] == pytest.approx(60.0, abs=0.5)
+    finally:
+        _finish(s)
 
 
 def test_notices_for_speed_band_and_negative_throttle(make_session, tmp_path):
