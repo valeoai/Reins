@@ -1,4 +1,4 @@
-"""Routes driven side by side, their CARLAs in one job on an HPC cluster (docs/HPC.md).
+"""Routes or AlpaSim scenes driven side by side, their simulators in one job on an HPC cluster (docs/HPC.md).
 
     reins batch routes.txt --hpc-lanes 4 --out sessions/b2d --agent claude --config bev [--benchmark fail2drive]
 
@@ -6,7 +6,7 @@ Each of the lanes first-lane .. first-lane + hpc-lanes - 1 of the job drives one
 `reins run --hpc-pool` (session OUT/<route>, its output in OUT/logs/). How many lanes share a GPU is set where
 the job is submitted (scripts/hpc_pool.sbatch POOL LANES_PER_GPU). The same command again drives only the
 routes without a scored result: a failed attempt is moved to OUT/failed/ first. A route the leaderboard scored
-counts as done, whatever its score. Needs HPC_HOST, HPC_CODE and HPC_POOL (or --hpc-pool among the run options).
+counts as done, whatever its score, and an AlpaSim scene that ran to its end. Needs HPC_HOST, HPC_CODE and HPC_POOL (or --hpc-pool among the run options).
 """
 
 from __future__ import annotations
@@ -26,10 +26,13 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def completed(session: Path) -> bool:
-    """The leaderboard recorded the route (a failed route is scored too)."""
+    """The leaderboard recorded the route (a failed route is scored too), or the AlpaSim scene ran to its end."""
     try:
-        return bool(json.loads((session / "result.json").read_text())["_checkpoint"]["records"])
-    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+        result = json.loads((session / "result.json").read_text())
+        if result.get("benchmark") == "alpasim":
+            return result["status"] == "completed"
+        return bool(result["_checkpoint"]["records"])
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return False
 
 
@@ -120,5 +123,6 @@ def run(routes: List[str], lanes: int, out: Path, rest: List[str], first_lane: i
     done = [r for r in routes if completed(out / r)]
     print(f"BATCH_DONE {len(done)} of {len(routes)} routes scored", flush=True)
     if done:
-        subprocess.run([sys.executable, str(REPO / "tools/summarize_results.py"), *(str(out / r) for r in done)])
+        summary = "tools/alpasim_cost.py" if option(rest, "--benchmark") == "alpasim" else "tools/summarize_results.py"
+        subprocess.run([sys.executable, str(REPO / summary), *(str(out / r) for r in done)])
     return 0 if len(done) == len(routes) else 1

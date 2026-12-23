@@ -1,13 +1,13 @@
-# CARLA on an HPC cluster, the agent elsewhere
+# The simulator on an HPC cluster, the agent elsewhere
 
 A full benchmark is 220 Bench2Drive routes or 200 Fail2Drive routes. An HPC cluster has the GPUs to run many
 CARLAs at once, but you may not be allowed to run an agent CLI there, and many clusters refuse ssh port forwarding.
-Reins can run CARLA in a SLURM job on the cluster, while the agent, the code it writes and the perception services
+Reins can run CARLA, or AlpaSim ([ALPASIM.md](ALPASIM.md)), in a SLURM job on the cluster, while the agent, the code it writes and the perception services
 stay on your machine. Every driving command then travels as one ordinary ssh command.
 
 | Where | What |
 |---|---|
-| A SLURM job on the cluster | CARLA, the leaderboard and the probe daemon, in *lanes* that each run one route after another |
+| A SLURM job on the cluster | CARLA and the leaderboard, or AlpaSim, and the probe daemon, in *lanes* that each run one route after another |
 | Your machine | `reins run` or `reins batch`, the agent CLI, its scripts, the perception services |
 
 The simulation is paused while the agent thinks, so the distance costs wall-clock time, not score. It was tested
@@ -107,3 +107,27 @@ port to Reins (with the same relay and the same session script):
   the simulator advancing. The V100 had 17 of 32 GB used and was 13% busy; the job took 0.27 V100-hours.
 
 Not tried yet: a batch over several chained jobs, and more than 2 CARLAs on one V100.
+
+## AlpaSim
+
+A lane runs whichever benchmark the agent asks for (`reins run --benchmark alpasim --hpc-pool ...`), with
+`scripts/run_session_alpasim.sh` as in a local run. The site file sets `ALPASIM_GARAGE` (and, if AlpaSim lives
+outside Alpasim_garage, `ALPASIM_ENV_SH` / `ALPASIM_SITE_ENV` and `PROJECT`). Each lane gets its own AlpaSim port
+range from `alpasim_garage.ports`, and `Alpasim_garage`'s `Stack` builds a per-session `alpasim/scene_root` with
+the ego hood overlays and per-stack `/tmp` bind. AlpaSim's rollout images (~350 MB a scene) and `scene_root` are
+deleted when the scene ends unless `RELAY_KEEP_ROLLOUTS=1`.
+
+```bash
+sbatch -A <account> -p gpu_p6 -C h100 --gres=gpu:4 --cpus-per-task=96 --time=01:00:00 \
+    --export=ALL,HPC_SITE=<site file>,RELAY_MIN_LEFT_S=1500 scripts/hpc_pool.sbatch <POOL> 3
+.venv/bin/reins batch scenes.txt --hpc-lanes 12 --out sessions/alpasim --benchmark alpasim --agent claude --config bev
+```
+
+Measured on Jean Zay's H100s before the port to Reins / Alpasim_garage, with the agent outside the cluster:
+
+- The commands of a local drive, replayed on Jean Zay, gave the same trajectory on all 362 ticks and the same
+  score.
+- 12 scenes at once on 4 H100s (3 lanes per GPU), Claude Opus 5.5 in the `bev` configuration: all completed,
+  with no ssh retries. Mean score 0.75, $1.47 a drive, 1.07 GPU-hours. A simulator step took 0.99 s (0.54 s with
+  one lane on a GPU), and the relay added 1.4 s to a command (median). The GPUs were 35% busy, 24 of 80 GB used.
+  More than 3 lanes per GPU has not been tried; each lane also needs CPU cores.

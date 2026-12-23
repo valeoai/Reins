@@ -1,8 +1,8 @@
-"""The driver's side of a CARLA session that runs on an HPC cluster (docs/HPC.md).
+"""The driver's side of a CARLA or AlpaSim session that runs on an HPC cluster (docs/HPC.md).
 
     python -m reins.hpc_relay ROUTE SESSION_DIR
 
-reins/run.py starts it in place of scripts/run_session.sh when --hpc-pool is given. It answers on
+reins/run.py starts it in place of scripts/run_session.sh (or run_session_alpasim.sh) when --hpc-pool is given. It answers on
 127.0.0.1:$PROBE_PORT as the probe daemon would, so the MCP server and the agent do not change. Each command becomes one ssh command (reins/hpc_mailbox.py on a login node), which returns the
 reply and the photos it names; these land in SESSION_DIR and the reply's paths are rewritten to it. Exits when
 the session has ended and its result.json is here, with the session's exit code.
@@ -10,7 +10,7 @@ the session has ended and its result.json is here, with the session's exit code.
 Env: HPC_HOST (ssh alias, e.g. jz3)  HPC_POOL (the job's pool directory on the cluster)
      HPC_CODE (this repo on the cluster)  HPC_LANE (0)  PROBE_PORT (8790)
      HPC_NAME (SESSION_DIR's name): the session's on the cluster, new for each attempt
-     BENCHMARK (bench2drive): bench2drive or fail2drive
+     BENCHMARK (bench2drive): bench2drive, fail2drive or alpasim
      hpc_mailbox.PASSED_ON (ACCESS, TFV6_CAMERAS, PID_PRESET...): passed on to the session
 """
 

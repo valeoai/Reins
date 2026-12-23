@@ -1,4 +1,4 @@
-"""CARLA sessions on an HPC cluster, driven from elsewhere over plain ssh commands (docs/HPC.md).
+"""CARLA and AlpaSim sessions on an HPC cluster, driven from elsewhere over plain ssh commands (docs/HPC.md).
 
 This is the cluster side; reins/hpc_relay.py is the other. No port is forwarded: a request is a file in
 the session's relay/in/, its reply a file in relay/out/, both on the cluster's shared file system.
@@ -23,6 +23,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -40,10 +41,11 @@ LANE_IDLE_S = float(os.environ.get("RELAY_LANE_IDLE_S", 900))   # no session for
 MIN_LEFT_S = float(os.environ.get("RELAY_MIN_LEFT_S", 2700))    # a route load and a drive: no new one later than this
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 REPO = Path(__file__).resolve().parents[1]
-SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2drive": REPO / "scripts" / "run_session.sh"}
+SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2drive": REPO / "scripts" / "run_session.sh",
+                   "alpasim": REPO / "scripts" / "run_session_alpasim.sh"}
 # What the driver's side may set for a session: the session scripts' own switches. Their values reach sed
 # and the shell there, hence the short alphabet.
-PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "TM_SEED", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
+PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
              "RECORD_CAMERA_EVERY", "SIM_RECORD", "AGENT_MAX_TICKS", "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE")
 VALUE = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
 
@@ -160,6 +162,8 @@ def session_env(spec: Dict[str, Any]) -> Dict[str, str]:
     bad = {k: v for k, v in env.items() if k not in PASSED_ON or not isinstance(v, str) or not VALUE.match(v)}
     if bad:
         raise ValueError(f"refused session settings {bad}")
+    if spec.get("benchmark") == "alpasim" and env.get("ACCESS", "sensors") != "sensors":
+        raise ValueError("AlpaSim sessions are on the sensors track only")
     return env
 
 
@@ -194,9 +198,10 @@ def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
         write_atomic(session / "relay" / "ended.json", json.dumps({"rc": 2, "error": repr(e)}))
         return 2
     try:
-        carla = carla_port(k)
-        # GPU_RANK: the Vulkan device CARLA renders on, the lane's GPU counted among the job's (hpc_pool.sbatch)
-        env.update(CARLA_PORT=str(carla), TM_PORT=str(carla + 20000), GPU_RANK=os.environ.get("LANE_GPU_INDEX", "0"))
+        if benchmark != "alpasim":
+            carla = carla_port(k)
+            # GPU_RANK: the Vulkan device CARLA renders on, the lane's GPU counted among the job's (hpc_pool.sbatch)
+            env.update(CARLA_PORT=str(carla), TM_PORT=str(carla + 20000), GPU_RANK=os.environ.get("LANE_GPU_INDEX", "0"))
         with open(session / "launcher.log", "w") as log:
             p = subprocess.Popen(["bash", str(script), spec["route"], str(session)],
                                  env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -206,6 +211,13 @@ def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
             except subprocess.TimeoutExpired:
                 rc = -1
             finally:
+                if benchmark == "alpasim" and p.poll() is None:
+                    # alpasim_session handles SIGTERM by calling env.close() -> stack.stop() on NRE's process group
+                    try:
+                        os.kill(p.pid, signal.SIGTERM)
+                        p.wait(timeout=60)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
                 try:
                     os.killpg(p.pid, signal.SIGKILL)     # whatever the session left running
                 except ProcessLookupError:
@@ -216,6 +228,10 @@ def run_one(pool: Path, spec: Dict[str, Any], k: int = 0) -> int:
         write_atomic(session / "relay" / "ended.json", json.dumps({"rc": 1, "error": repr(e)}))
         return 1
     write_atomic(session / "relay" / "ended.json", json.dumps({"rc": rc}))
+    if benchmark == "alpasim" and os.environ.get("RELAY_KEEP_ROLLOUTS", "0") != "1":
+        # AlpaSim's rollout images (~350 MB) and staged ego-hood copies
+        shutil.rmtree(session / "alpasim" / "rollouts", ignore_errors=True)
+        shutil.rmtree(session / "alpasim" / "scene_root", ignore_errors=True)
     return rc
 
 
@@ -342,7 +358,7 @@ def finish(pool: Path, name: str) -> int:
     if ended is None:
         return NOT_YET
     files = [str(f.relative_to(session)) for f in sorted(session.rglob("*")) if f.is_file()]
-    skip = ("frames/", "relay/")                                  # sent already, and ours
+    skip = ("frames/", "relay/", "alpasim/rollouts/", "alpasim/scene_root/")   # sent already, ours, bulky logs / hoods
     small = [f for f in files if not f.startswith(skip) and (session / f).stat().st_size < 50e6]
     return send(session, {"rc": ended["rc"]}, small)
 
