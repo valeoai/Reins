@@ -84,7 +84,7 @@ def scene_box_bounds(obj: Dict) -> Tuple[float, float, float, float]:
     cx, cy = float(obj["fwd"]), float(obj["left"])
     hl = float(obj["length_m"]) / 2.0
     hw = float(obj["width_m"]) / 2.0
-    th = math.radians(float(obj.get("yaw_rel_deg", 0.0)))
+    th = math.radians(float(obj.get("yaw_rel_deg") or 0.0))
     c, s = math.cos(th), math.sin(th)
     fs, ls = [], []
     for dx in (-hl, hl):
@@ -320,7 +320,7 @@ def from_objects(
             for ri, f in enumerate(fwds):
                 if f < -2.0 or f > 32.0:
                     continue
-                lv = l0 + sl * f + curv * f * f
+                lv = l0 + sl * f + 0.5 * curv * f * f
                 ci = int(round((lefts[0] - lv) / left_step))
                 if 0 <= ci < len(lefts) and prio[ri, ci] < 2:
                     grid[ri, ci] = "|"

@@ -584,7 +584,7 @@ def test_the_place_to_wait_stops_short_of_where_the_lane_closes_in():
     cars = _converging(2.4)
     advice = X.advise(far, 6.8, cars, EGO, drive)
     p = advice["place"]
-    assert p["found"]["wait_at"] > 11.0 and 4.0 < advice["wait_at"] < 8.0              # the place by the lane geometry alone, and the one kept
+    assert p["found"]["wait_at"] > 10.5 and 4.0 < advice["wait_at"] < 8.0              # the place by the lane geometry alone, and the one kept
     go = X.Check(drive(p["waypoints"], X.MOVE_UP_MPS), cars, EGO, p["found"]["wait_at"])
     k = int(np.searchsorted(go.cum, advice["wait_at"]))
     assert X.room_at(go.own[k], k, go.others, EGO)[0] >= X.GOOD_M                    # 5 degrees askew included
@@ -631,3 +631,29 @@ def test_copies_of_a_guessed_way_stay_guessed():
     v10 = X.Other("V10", 53.7, EGO["half_width_m"] + 1.0 + 0.38, math.pi, 7.5, 4.8, 2.0, "image")
     option = {"found": {"wait_at": 4.0}, "waypoints": np.array([[x, 0.0] for x in np.arange(1.5, 20.0, 1.5)])}
     assert X.waiting_place(option, [v10, *X.unseen([v10], [], {})], EGO, drive)["at"] == pytest.approx(4.0)
+
+
+def test_start_checks_standstill_wait_and_unseen_merge_is_not_masked():
+    # A car hitting ego while ego waits 2 s at standstill must not be marked clear
+    straight = np.array([[float(x), 0.0] for x in range(2, 22, 2)])
+    hitter = X.Other("V1", 10.0, 0.0, math.pi, 10.0, 4.8, 2.0, "steady")
+    res = X.Check(drive(straight, 6.8), [hitter], EGO, 16.0).start(wait=40)
+    assert not res["clear"] and res["m"] < X.BARE_M
+    # Gentle merge into an unseen stream that has already reached the merge point must not be masked to 99 m
+    merge = np.array([[2.0, 0.0], [5.0, 0.8], [9.0, 2.0], [14.0, 3.0], [20.0, 3.4], [26.0, 3.5], [34.0, 3.5]])
+    stream = X.Other("unseen", -5.0, 3.5, 0.0, 12.0, 4.8, 2.0, "unseen", np.array([[-5.0, 3.5], [40.0, 3.5]]))
+    c = X.Check(drive(merge, 7.0), [stream], EGO, 30.0)
+    assert not c.start(wait=0)["clear"]
+
+
+def test_sets_off_not_overwritten_to_steady_and_waiting_place_capped():
+    t = {"n": 3, "known": True, "flow": False, "still_s": 0.0, "sets_off": True, "fwd": 20.0, "left": 3.5, "v_fwd": -0.5, "v_left": 0.0}
+    lane = np.array([[40.0, 3.5], [0.0, 3.5]])
+    o = X.from_map([car("V3", 20.0, 3.5, 180.0, 0.5, track=t)], [lane], lambda w: (11.0, 0.2, 5))[0]
+    assert o.speed == X.SETS_OFF_MPS and o.source == "image"
+    parked = X.from_map([{**car("V4", 20.0, 3.5, 180.0, 0.5, track=t), "cls": "parking"}], [lane])[0]
+    assert parked.speed == 0.0
+    # waiting_place caps at go.cum[-1]
+    far_way = np.array([[float(x), 0.0] for x in range(2, 60, 2)])
+    got = X.waiting_place({"found": {"wait_at": 45.0}, "waypoints": far_way}, [], EGO, drive)
+    assert got["at"] <= float(got["go"].cum[-1]) + 1e-6

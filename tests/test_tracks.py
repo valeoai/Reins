@@ -181,3 +181,23 @@ def test_a_near_car_is_not_lost_while_transfuser_is_silent():
     assert len(b.live([], [], 3.25)) == 1
     b.seen_t = 2.75                                              # an image that does not show it: gone 0.6 s after it was seen
     assert len(b.live([], [], 3.0)) == 1 and b.live([], [], 3.25) == []
+
+
+def test_exiting_past_far_m_archives_trail_and_stale_halts_and_spacings_expire():
+    tr = Tracker()
+    for step in range(1, 8):
+        tr.update(step * 0.5, [box(25.0 + step * 2.0, 0.0, 4.0, yaw=0.0)], Pose())
+    assert len(tr.tracks[0].trail) >= 5 and len(tr.gone) == 0
+    tr.update(4.0, [box(42.0, 0.0, 4.0, yaw=0.0)], Pose())      # single sighting past FAR_M
+    assert len(tr.gone) == 1 and len(tr.gone[0][1]) >= 5
+    # Stale halt cleared once moving traffic flows past it
+    tr2 = Tracker()
+    for i in range(6):
+        tr2.update(i * 0.5, [box(10.0, 3.5, 0.0, yaw=0.0)], Pose())
+    assert tr2.halt_ahead(0.0, 3.5, 0.0) == pytest.approx(10.0, abs=0.5)
+    for i in range(6, 12):
+        tr2.update(i * 0.5, [box(4.0 + (i - 6) * 2.5, 3.5, 5.0, yaw=0.0)], Pose())
+    assert tr2.halt_ahead(0.0, 3.5, 0.0) is None
+    # Spacings ignore distant corridors (> 80 m away)
+    tr2.spacing[(1, 2)] = (10.0, 150.0, 3.5, 0.0, 20.0, 10.0)
+    assert tr2.spacings(0.0, 3.5, 0.0) == []

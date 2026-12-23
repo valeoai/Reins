@@ -92,13 +92,15 @@ def map_settings(environ, lidar):
     sources = s["MAP_SOURCES"].split(",")
     if not sources or set(sources) - {"tfv6", "sam3"} or len(set(sources)) != len(sources):
         raise ValueError("MAP_SOURCES must be tfv6, sam3 or tfv6,sam3")
-    if not re.fullmatch(r"(lanes|cuts|ascii)(\+(lanes|cuts|ascii))*", s["MAP_FORMAT"]):
-        raise ValueError("MAP_FORMAT must be lanes, cuts or ascii, or several joined with +")
+    parts = s["MAP_FORMAT"].split("+")
+    if not re.fullmatch(r"(lanes|cuts|ascii)(\+(lanes|cuts|ascii))*", s["MAP_FORMAT"]) or len(set(parts)) != len(parts):
+        raise ValueError("MAP_FORMAT must be lanes, cuts or ascii, or several distinct parts joined with +")
     for k in ("MAP_GATE", "MAP_STOP_ZONES"):
         if s[k] not in ("0", "1"):
             raise ValueError(f"{k} must be 0 or 1")
-    if not s["MAP_TRACKS"].isdigit():
+    if not (s["MAP_TRACKS"].isascii() and s["MAP_TRACKS"].isdigit()):
         raise ValueError("MAP_TRACKS must be a number of ticks (0 = off)")
+    s["MAP_TRACKS"] = str(int(s["MAP_TRACKS"]))
     if "tfv6" not in sources:
         if lidar:
             raise ValueError("map-lidar needs tfv6 in MAP_SOURCES")
@@ -131,6 +133,7 @@ def install_map_library(lib: Path, stop_zones=True, tfv6=True, tracks=True, lida
                            "Typical errors: speeds from one image are rough; ")
                   .replace(" Zones keep their id from look to look; object ids (V1, ...) do not.",
                            " Zones keep their id from look to look."))
+    readme = section(readme, "tfv6", tfv6)
     readme = section(readme, "tracks", tracks)
     readme = section(readme, "stop zones", stop_zones)
     readme = section(readme, "lidar", lidar)
@@ -266,28 +269,38 @@ def main(argv=None):
     load_timeout = (3600 if a.hpc_pool else 900) if a.load_timeout is None else a.load_timeout
     cfg = CONFIGS[a.config]
     alpasim = a.benchmark == "alpasim"
+    map_first = cfg.get("map_first", False)
     if alpasim and cfg["track"] != "sensors":
         sys.exit("AlpaSim scenes are on the sensors track only: configs cam, depseg, bev")
+    if alpasim and map_first:
+        sys.exit(f"--config {a.config} is for CARLA (bench2drive, fail2drive), not AlpaSim")
+    if a.hpc_pool and map_first:
+        sys.exit(f"--hpc-pool does not support --config {a.config} yet (map-first runs perception from the daemon and reads maps from the local code dir)")
 
     route_label = Path(a.route).stem
     session = (a.session or REPO / "sessions" /
                f"{datetime.datetime.now():%Y%m%d_%H%M%S}_route_{route_label}_{a.config}").resolve()
     if (session / "result.json").exists():
         sys.exit(f"{session} already has a result.json")
-    session.mkdir(parents=True, exist_ok=True)
     addr = f"127.0.0.1:{a.probe_port}"
-    map_first = cfg.get("map_first", False)
+    map_cfg = None
+    if map_first:
+        try:
+            map_cfg = map_settings(os.environ, cfg["lidar"])
+        except ValueError as e:
+            sys.exit(str(e))
+    needs_bev = cfg["bev"] and (not map_first or "tfv6" in map_cfg["MAP_SOURCES"].split(","))
     service = a.perception_addr if cfg["perception"] else ""   # the perception service of the session
     perception = "" if map_first else service                  # ... and of the driver's scripts
     if service and not healthy(service):
         sys.exit(f"no perception service at {service}: start scripts/run_perception_server.sh"
-                 + (" with the BEV segmentation service" if cfg["bev"] else ""))
-    if cfg["bev"] and not has_scene(service):
+                 + (" with the BEV segmentation service" if needs_bev else ""))
+    if needs_bev and not has_scene(service):
         sys.exit(f"the perception service at {service} has no BEV segmentation service (--tfv6-addr)")
-    if cfg["bev"] and alpasim != is_flexfuser(service):
+    if needs_bev and alpasim != is_flexfuser(service):
         sys.exit(f"the scene service behind {service} must be " + ("reins/flexfuser_server.py on AlpaSim"
                  if alpasim else "TransFuser (reins/tfv6_server.py) on CARLA, not FlexFuser"))
-    if cfg["bev"] and not alpasim:
+    if needs_bev and not alpasim:
         used = lidar_used(service)
         if cfg.get("lidar") and not used:
             sys.exit(f"--config {a.config} needs a TransFuser that reads LiDAR behind {service}: start "
@@ -295,12 +308,6 @@ def main(argv=None):
         if used and not cfg.get("lidar"):
             sys.exit(f"the TransFuser behind {service} reads LiDAR and --config {a.config} has none: start "
                      "reins/tfv6_server.py with a camera-only checkpoint (visiononly_resnet34)")
-    map_cfg = None
-    if map_first:
-        try:
-            map_cfg = map_settings(os.environ, cfg["lidar"])
-        except ValueError as e:
-            sys.exit(str(e))
 
     agent = agents.get(a.agent) if a.agent != "none" else None
     if agent and not agent.available():
@@ -308,6 +315,7 @@ def main(argv=None):
     if map_first and agent is None:
         sys.exit(f"--config {a.config} needs an agent: every command that moves the car names a refined map")
 
+    session.mkdir(parents=True, exist_ok=True)
     print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}\n    session: {session}")
     work = Path(tempfile.mkdtemp(prefix="reins-code-"))
     code = work / "code"
@@ -316,7 +324,7 @@ def main(argv=None):
            "CARLA_PORT": str(a.carla_port), "TM_PORT": str(a.carla_port + 20000),
            "PROBE_PORT": str(a.probe_port), "PID_PRESET": "plus",
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
-           "TFV6_CAMERAS": "1" if cfg["bev"] and not alpasim else "0", "FLEXFUSER": "1" if cfg["bev"] and alpasim else "0"}
+           "TFV6_CAMERAS": "1" if needs_bev and not alpasim else "0", "FLEXFUSER": "1" if needs_bev and alpasim else "0"}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
     for k in MAP_ENV:
         env.pop(k, None)
@@ -449,7 +457,7 @@ def main(argv=None):
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
         confinement_check(session, code, perception, alpasim=alpasim) or abort("the code tool is not confined")
         if map_first:
-            service_hidden(session, code, service) or abort("map-first: the driver's scripts can reach the perception service")
+            service_hidden(session, code, service, perception) or abort("map-first: the driver's scripts can reach the perception service")
         try:
             rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
         except IsolationError as e:
@@ -536,7 +544,7 @@ def tree_sha256(root: Path) -> str:
     return h.hexdigest()
 
 
-def service_hidden(session, code, service):
+def service_hidden(session, code, service, perception=""):
     """Map-first: the perception service must be out of the driver's reach, by socket, through OpenCV and urllib."""
     from reins.mcp_server import code_env
     host, port = service.rsplit(":", 1)
@@ -550,7 +558,7 @@ def service_hidden(session, code, service):
         "    try: go(); print('SERVICE_REACHED')\n"
         "    except Exception as e: print('refused', type(e).__name__, e)\n")
     out = subprocess.run([sys.executable, "-m", "reins.code_runner", str(leak)], capture_output=True, text=True,
-                         env=code_env(session / "frames", code, ""), cwd=REPO)
+                         env=code_env(session / "frames", code, perception), cwd=REPO)
     leak.unlink()
     text = out.stdout + out.stderr
     ok = text.count("code tool: denied") == 3 and "SERVICE_REACHED" not in text

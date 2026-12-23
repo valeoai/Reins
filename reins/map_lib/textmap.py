@@ -317,10 +317,12 @@ def _facing(o: Dict) -> str:
 
 # ------------------------------------------------------------------------------ your traffic light
 def _in_your_lane(m: Dict, o: Dict) -> Optional[float]:
-    """How much a TransFuser traffic_light box lies in your lane, when that is the lane it mostly lies in (the box of the
-    lane beside yours reaches into yours): its overlap, or minus its gap to your route line where your lane is not known.
-    None when it is not in your lane."""
+    """How much a TransFuser traffic_light box lies in your lane, when it is ahead of ego and mostly in your lane (the
+    box of the lane beside yours reaches into yours): its overlap, or minus its gap to your route line where your lane
+    is not known. None when it is behind you or not in your lane."""
     if o["cls"] != "traffic_light" or "TransFuser" not in str(o.get("by") or ""):
+        return None
+    if spans(o)[1] <= 0.0:
         return None
     ls = lanes_of(m, o)
     if ls is None:
@@ -334,19 +336,37 @@ def own_light(m: Dict, o: Dict) -> bool:
     """TransFuser's traffic_light box in your lane. It is not a signal head: TransFuser draws it where your lane stops
     for a red or amber light of its own (never for a green one), around the stop line. Drivers took it for a head on
     the mast above, dropped it, and watched the cross road's head instead. TransFuser draws one box per lane: of those
-    in your lane, only the one that lies most in it is yours."""
+    at the nearest stop line ahead in your lane, only the one that lies most in it is yours."""
     mine = _in_your_lane(m, o)
     if mine is None:
         return False
+    my_fwd = float(o["fwd"])
     before = True
     for q in m.get("objects") or []:
         if q is o:
             before = False
             continue
         other = _in_your_lane(m, q)
-        if other is not None and (other > mine or (before and other == mine)):     # of equals, the first
+        if other is None:
+            continue
+        df = float(q["fwd"]) - my_fwd
+        if df < -6.0:                               # another stop line clearly nearer ahead beats this one
+            return False
+        if abs(df) <= 6.0 and (other > mine or (before and other == mine)):   # same stop line: most in lane, then first
             return False
     return True
+
+
+def _light_in_your_lane(m: Dict, d: Dict) -> bool:
+    sp = _spot(d)
+    if sp["fwd"] <= 0.0:
+        return False
+    ls = lanes_of(m, sp)
+    if ls is None:
+        g = route_gap(m, sp)
+        return g is not None and g < 1.0
+    k, _ = max(ls, key=lambda q: q[1], default=(None, 0.0))
+    return k == 0
 
 
 def _box_state(m: Dict, o: Dict) -> str:
@@ -365,7 +385,7 @@ def draft_light(m: Dict) -> Optional[Dict]:
             st = _box_state(m, o)
             return {"state": "RED or AMBER" if st.startswith("RED or AMBER") else st, "where": f"its stop line at fwd {f0:.1f}..{f1:.1f}, in your lane"}
     for d in m.get("lights") or []:
-        if not d.get("by") and d["state"] in STOP_STATES and _where(m, _spot(d)) == "in your lane":
+        if not d.get("by") and d["state"] in STOP_STATES and _light_in_your_lane(m, d):
             return {"state": d["state"].upper(), "where": f"at fwd {d['fwd']:.1f}, in your lane"}
     return None
 
@@ -376,13 +396,23 @@ def light_doubt(m: Dict) -> Optional[str]:
     was = m.get("draft_light")
     if not m.get("checked") or not was:
         return None
-    states = [str(d.get("state", "")).lower() for d in m.get("lights") or []]
-    green = any("green" in x for x in states)
-    if any(s in x for x in states for s in STOP_STATES) or (not green and any(own_light(m, o) for o in m["objects"])):
-        return None
-    if any(str(d.get("head") or "").strip() for d in m.get("lights") or []):
-        return None
-    now = "says green" if green else f"says {states[0]}" if states and states[0] else "has no light"
+    lights = m.get("lights") or []
+    by_driver = [d for d in lights if d.get("by")]
+    if by_driver:
+        states = [str(d.get("state", "")).lower() for d in by_driver]
+        if any(s in x for x in states for s in STOP_STATES):
+            return None
+        if any(str(d.get("head") or "").strip() for d in by_driver):
+            return None
+        green = any("green" in x for x in states)
+        now = "says green" if green else f"says {states[0]}" if states and states[0] else "has no light"
+    else:
+        own_draft = [d for d in lights if _light_in_your_lane(m, d)]
+        own_states = [str(d.get("state", "")).lower() for d in own_draft]
+        if any(own_light(m, o) for o in m["objects"]) or any(s in x for x in own_states for s in STOP_STATES):
+            return None
+        green = any("green" in x for x in own_states)
+        now = "says green" if green else f"says {own_states[0]}" if own_states and own_states[0] else "has no light"
     return (f"!! YOUR LIGHT: the draft read {was['state']} for your lane ({was['where']}) and this map {now}. Your head hangs "
             "over YOUR lane or faces you square-on; a head you see side-on, or on the near corner for the cross road, is not "
             "yours. Go on green only once you see it on your own head, and say which: m.light(\"green\", fwd, left, "
@@ -763,6 +793,7 @@ class TextMap:
                 at0 = _at(old, 0.0)
                 d = float(centre) - (old[0][1] if at0 is None else at0)
                 ln["path"] = [[f, round(x + d, 2)] for f, x in old]
+                ln.pop("extended_from", None)
             else:
                 ln["path"] = sorted([float(f), float(x)] for f, x in centre)
                 if len(ln["path"]) < 2:
@@ -899,6 +930,8 @@ class TextMap:
         checked: which camera views you compared it with, and what you concluded."""
         if not str(checked or "").strip():
             raise ValueError("save(checked=...): say which camera views you compared the map with, and what you found")
+        if fmt and not all(p in FORMATS for p in str(fmt).split("+")):
+            raise ValueError(f"save(fmt=...): unknown format {fmt!r}, expected from {FORMATS}")
         self.data["checked"] = " ".join(str(checked).split())
         if fmt:
             self.data["format"] = fmt

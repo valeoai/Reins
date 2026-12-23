@@ -176,7 +176,10 @@ class Tracker:
                 out[i] = k
                 taken.add(k.n)
                 k.face, k.fast = face, (k.fast + 1 if v > SETS_OFF[0] else 0)
-                k.update(z, noise, math.hypot(boxes[i]["fwd"], boxes[i]["left"]), *self._first(boxes[i], g, z, face, v))
+                rng = math.hypot(boxes[i]["fwd"], boxes[i]["left"])
+                if rng > FAR_M and k.group == "vehicle" and len(k.trail) >= 5:
+                    self.gone.append((k.seen, list(k.trail)))
+                k.update(z, noise, rng, *self._first(boxes[i], g, z, face, v))
         for i, m in enumerate(meas):
             if m and out[i] is None:
                 g, z, noise, face, v = m
@@ -193,7 +196,22 @@ class Tracker:
         for k in self.tracks:
             if k.group == "vehicle" and k.seen == t and k.hits >= 3 and t - k.anchor[2] >= HALT_S and float(np.hypot(*k.s[2:])) < STILL_MPS:
                 self.halts[k.n] = (t, float(k.s[0]), float(k.s[1]), math.atan2(float(k.face[1]), float(k.face[0])))
-        self.halts = {n: v for n, v in self.halts.items() if t - v[0] < KEEP_TRAILS_S}
+        # Clear stale halts once moving traffic flows past them without stopping (e.g. light turned green).
+        flowing = [(k.n, float(k.s[0]), float(k.s[1]), math.atan2(float(k.s[3]), float(k.s[2])))
+                   for k in self.tracks if k.group == "vehicle" and k.seen == t and k.hits >= 3 and float(np.hypot(*k.s[2:])) > 3.0]
+        def _cleared(hn, hv):
+            ht, px, py, hh = hv
+            if t - ht <= 0.5:
+                return False
+            c, s = math.cos(hh), math.sin(hh)
+            for fn, fx, fy, fh in flowing:
+                if fn != hn and math.cos(fh - hh) > 0.9:
+                    along = (fx - px) * c + (fy - py) * s
+                    side = -(fx - px) * s + (fy - py) * c
+                    if -3.0 <= along <= 3.0 and abs(side) < 1.5:
+                        return True
+            return False
+        self.halts = {n: v for n, v in self.halts.items() if t - v[0] < KEEP_TRAILS_S and not _cleared(n, v)}
         return out
 
     def halt_ahead(self, x: float, y: float, heading: float, n: Optional[int] = None, at_line: bool = False) -> Optional[float]:
@@ -259,13 +277,15 @@ class Tracker:
             if back:
                 m, b = min(back, key=lambda q: q[0])
                 self.spacing[(a.n, b.n)] = (t, float(a.s[0]), float(a.s[1]), math.atan2(u[1], u[0]), m, float(a.s[2:] @ u))
+        self.spacing = {pair: v for pair, v in self.spacing.items() if t - v[0] < KEEP_TRAILS_S}
 
     def spacings(self, x: float, y: float, heading: float) -> List[Tuple[float, float]]:
         """(metres, speed) between following cars measured so far in the lane through this place (world frame)."""
         out = []
         for _, px, py, h, m, v in self.spacing.values():
+            along = (x - px) * math.cos(h) + (y - py) * math.sin(h)
             side = -(x - px) * math.sin(h) + (y - py) * math.cos(h)
-            if math.cos(h - heading) > 0.85 and abs(side) < 3.0:
+            if math.cos(h - heading) > 0.85 and abs(side) < 3.0 and abs(along) < 80.0:
                 out.append((m, v))
         return out
 

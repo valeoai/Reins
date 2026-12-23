@@ -116,3 +116,18 @@ def test_from_objects_without_tfv6():
     assert "[ 1] car" in out
     assert "@" in out and "W" in out and "V" in out and "|" in out and "*" in out
     assert len(out) < 5000
+
+
+def test_from_objects_uses_half_curvature_and_handles_none_yaw():
+    # curvature = 2*c2 = 0.02 -> at f=20m, lateral shift is 0.5*0.02*400 = +4.0 m (NOT +8.0 m)
+    lane_info = {
+        "cam": "CAM_FRONT", "n_lines": 1, "centre_left": 0.0, "width": 3.5, "heading_deg": 0.0,
+        "lines": [{"left0": 0.0, "left_at_10": 1.0, "slope": 0.0, "curvature": 0.02, "colour": "white", "coverage": 0.9}],
+    }
+    out = ascii_bev.from_objects([], lane_info=lane_info, ahead_m=24.0, back_m=0.0, left_m=10.0, right_m=10.0, fwd_step=2.0, left_step=1.0)
+    row_20 = [r for r in out.splitlines() if r.startswith(" +20m |")][0]
+    body = row_20.split(" | ", 1)[1]
+    bar_idx = body.index("|")                                # column 0 = +10m, step 1m -> +4m is col 6 (NOT col 2)
+    assert 5 <= bar_idx <= 7
+    b = ascii_bev.scene_box_bounds({"fwd": 10.0, "left": 0.0, "length_m": 4.0, "width_m": 2.0, "yaw_rel_deg": None})
+    assert all(abs(a - e) < 1e-6 for a, e in zip(b, (8.0, 12.0, -1.0, 1.0)))

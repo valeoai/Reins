@@ -285,3 +285,25 @@ def test_stop_point_brakes_in_time(v0, target, travel):
 
 def test_stop_point_already_reached_brakes_at_once():
     assert StopPoint(-1.0, "Z1").allowed_speed(4.0) == 0.0 and StopPoint(0.3, "x").allowed_speed(4.0) == 0.0
+
+
+def test_creeping_accumulates_distinct_zone_looks():
+    z = StopZones(done_m=3.5, aim_m=2.0, stand_s=0.5)
+    for step in range(1, 12):
+        for _ in range(10):
+            z.tick(1.5, 0.0, 0.05)                           # 0.75 m per look (< SAME_SPOT_M = 1.0)
+        z.look(step, [{"fwd": 20.0 - z.odo.pose.driven, "left": 0.0, "score": 0.9}])
+    v, = z.view(11)
+    assert v["looks"] >= 4
+
+
+def test_real_stop_zone_ahead_of_done_ghost_is_not_deleted():
+    z = StopZones(done_m=3.5, aim_m=2.0, stand_s=0.5)
+    z.look(1, [{"fwd": 5.0, "left": 0.0, "score": 0.9}])
+    for _ in range(100):
+        z.tick(1.0, 0.0, 0.05)
+    for _ in range(20):
+        z.tick(0.0, 0.0, 0.05)                               # Z1 is now done
+    for step in (2, 3):
+        z.look(step, [{"fwd": 4.5, "left": 0.0, "score": 0.95}])
+    assert any(v["state"] == "owed" and v["fwd"] == pytest.approx(4.5, abs=0.3) for v in z.view(3))

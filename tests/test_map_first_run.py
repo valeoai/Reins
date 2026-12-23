@@ -17,7 +17,9 @@ def test_map_settings_defaults_and_checks():
     assert run.map_settings({}, lidar=True)["MAP_LIDAR"] == "1"
     with pytest.raises(ValueError):
         run.map_settings({"MAP_SOURCES": "sam3"}, lidar=True)                           # the LiDAR check needs TransFuser
-    for bad in ({"MAP_SOURCES": "yolo"}, {"MAP_FORMAT": "grid"}, {"MAP_GATE": "yes"}, {"MAP_TRACKS": "-1"}):
+    assert run.map_settings({"MAP_TRACKS": "00"}, lidar=False)["MAP_TRACKS"] == "0"
+    for bad in ({"MAP_SOURCES": "yolo"}, {"MAP_FORMAT": "grid"}, {"MAP_FORMAT": "lanes+lanes"},
+                {"MAP_GATE": "yes"}, {"MAP_TRACKS": "-1"}, {"MAP_TRACKS": "²"}):
         with pytest.raises(ValueError):
             run.map_settings(bad, lidar=False)
 
@@ -36,6 +38,9 @@ def test_map_library_has_no_model_and_only_this_sessions_sections(tmp_path):
     run.install_map_library(lib, stop_zones=True, tfv6=True, tracks=True, lidar=True)
     readme = (lib / "README.md").read_text()
     assert lidar_part in readme and "Ids are given afresh at every look" not in readme
+    assert "## Your traffic light" in readme
+    run.install_map_library(lib, stop_zones=True, tfv6=False, tracks=False, lidar=False)
+    assert "## Your traffic light" not in (lib / "README.md").read_text()
 
 
 def test_bev_library_is_the_papers():
@@ -57,6 +62,7 @@ def test_perception_service_is_hidden_from_the_drivers_scripts(tmp_path):
         pytest.skip("OpenCV does not load in the confined runner here")
     (code / "cv.py").unlink()
     assert run.service_hidden(tmp_path, code, "127.0.0.1:8795")
+    assert not run.service_hidden(tmp_path, code, "127.0.0.1:8795", perception="127.0.0.1:8795")
     assert list(code.iterdir()) == []
 
 
@@ -102,8 +108,8 @@ def test_codex_code_mode_items_pass_and_other_tools_do_not():
     for tool in ("exec", "wait"):
         for kind in ("item.started", "item.completed"):
             assert list(a.events({"type": kind, "item": {"type": "tool_call", "tool": tool}})) == []
-    for item in ({"type": "tool_call", "tool": "apply_patch"}, {"type": "file_change"}):
-        assert [e.tool for e in a.events({"type": "item.completed", "item": item})] == [item["type"]]
+    assert [e.tool for e in a.events({"type": "item.completed", "item": {"type": "tool_call", "tool": "apply_patch"}})] == ["tool_call:apply_patch"]
+    assert [e.tool for e in a.events({"type": "item.completed", "item": {"type": "file_change"}})] == ["file_change"]
 
 
 def test_codex_path_reaches_node_outside_the_default_path(tmp_path, monkeypatch):

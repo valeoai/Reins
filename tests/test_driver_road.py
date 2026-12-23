@@ -92,3 +92,18 @@ def test_a_vehicle_over_the_paint_does_not_end_the_lane():
     lab[r0[0]:r0[1], c0[0]:c0[1]] = 3
     r = road.lanes(m)
     assert r["end"] is None and r["followed_m"] >= 40
+
+
+def test_steep_heading_does_not_crash_or_flatten():
+    # Straight lane at ~30 deg heading offset (slope ~0.58)
+    lab = np.zeros((320, 384), np.int8)
+    rows, cols = lab.shape
+    left = -(np.arange(rows) + 0.5) / scene.PX_PER_M - scene.MIN_RIGHT
+    fwd = (np.arange(cols) + 0.5) / scene.PX_PER_M + scene.MIN_FWD
+    for c, f in enumerate(fwd):
+        sh = 0.58 * f
+        lab[(left >= -5.4 + sh) & (left <= 5.4 + sh), c] = 1
+        for ln in THREE["lines"]:
+            lab[np.abs(left - (ln + sh)) <= 0.15, c] = 2
+    r = road.lanes({"labels": lab, "classes": CLASSES, "objects": []})
+    assert r["found"] and abs(r["heading_deg"]) > 20.0
