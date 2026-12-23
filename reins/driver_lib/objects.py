@@ -36,7 +36,8 @@ from . import camera as _camera
 
 DEFAULT_PROMPTS = ("car", "truck", "bus", "pedestrian", "bicycle", "motorcycle")
 DEFAULT_CAMS = ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK")
-EGO_HALF_LEN, EGO_HALF_WID = 2.5, 1.0        # the ego body box, for dropping its own bonnet / boot
+EGO_HALF_LEN, EGO_HALF_WID = 2.45, 0.95      # ego body half-extents, for dropping its own bonnet / boot
+EGO_LABELS = frozenset({"car", "truck", "bus", "vehicle"})
 
 _pc = None
 
@@ -82,9 +83,33 @@ def _footprint(mask: np.ndarray, cam: "_camera.Camera", bottom_m: float = DEFAUL
             "centre": pts.mean(axis=0), "truncated": truncated}
 
 
-def _is_ego(fp: dict) -> bool:
-    return abs(fp["near_fwd"]) < EGO_HALF_LEN + 0.3 and abs(fp["near_left"]) < EGO_HALF_WID + 0.2 and \
-        abs(fp["fwd_min"]) < EGO_HALF_LEN + 0.6 and abs(fp["fwd_max"]) < EGO_HALF_LEN + 0.6
+def _is_ego(fp: dict, label: str = "car") -> bool:
+    if label.lower() not in EGO_LABELS:
+        return False
+    return (
+        abs(fp["near_fwd"]) < EGO_HALF_LEN + 0.1
+        and abs(fp["near_left"]) < EGO_HALF_WID + 0.08
+        and abs(fp["fwd_min"]) < EGO_HALF_LEN + 0.25
+        and abs(fp["fwd_max"]) < EGO_HALF_LEN + 0.25
+    )
+
+
+def _default_cams(frame_dir: str) -> List[str]:
+    """Derive default cameras from available *_full.jpg files, supporting both standard and TFV6 rigs."""
+    avail = {
+        f[:-len("_full.jpg")]
+        for f in os.listdir(frame_dir)
+        if f.endswith("_full.jpg")
+    } if os.path.isdir(frame_dir) else set()
+    if not avail:
+        return []
+    chosen: List[str] = []
+    for slot in (("CAM_FRONT",), ("CAM_FRONT_LEFT", "TFV6_1"), ("CAM_FRONT_RIGHT", "TFV6_3"), ("CAM_BACK",)):
+        for name in slot:
+            if name in avail and name not in chosen:
+                chosen.append(name)
+                break
+    return chosen or sorted(avail)
 
 
 def scan_camera(frame_dir: str, cam_name: str, prompts: Iterable[str] = DEFAULT_PROMPTS,
@@ -98,8 +123,9 @@ def scan_camera(frame_dir: str, cam_name: str, prompts: Iterable[str] = DEFAULT_
     for s in segs:
         m = labels == s["id"]
         fp = _footprint(m, cam, BODY_BOTTOM_M.get(s["label"].lower(), DEFAULT_BOTTOM_M))
-        if fp is None or _is_ego(fp):
+        if fp is None or _is_ego(fp, s["label"]):
             continue
+        centre = fp.pop("centre")
         o = {"label": s["label"], "score": s["score"], "cam": cam_name, "mask_px": int(m.sum()), **fp}
         if depth is not None:
             v, u = np.nonzero(m)
@@ -108,18 +134,24 @@ def scan_camera(frame_dir: str, cam_name: str, prompts: Iterable[str] = DEFAULT_
             if good.sum() >= 6:
                 p = np.median(cam.point_at_depth(u[good], v[good], z[good]), axis=0)
                 o["depth_fwd"], o["depth_left"] = round(float(p[0]), 2), round(float(p[1]), 2)
-                o["agree_m"] = round(float(np.hypot(*(p[:2] - fp["centre"]))), 2)
+                o["agree_m"] = round(float(np.hypot(*(p[:2] - centre))), 2)
         o["bbox"] = s.get("bbox")
         out.append(o)
     return out
 
 
-def scan(frame_dir: str, cams: Iterable[str] = DEFAULT_CAMS, prompts: Iterable[str] = DEFAULT_PROMPTS,
+def scan(frame_dir: str, cams: Optional[Iterable[str]] = None, prompts: Iterable[str] = DEFAULT_PROMPTS,
          with_depth: bool = True, merge_m: float = 1.5) -> List[dict]:
     """Objects from several cameras, merged where two cameras see the same one (same label, near
     points within merge_m), sorted by distance of the nearest point."""
+    if cams is None:
+        cam_list = _default_cams(frame_dir)
+        if not cam_list:
+            raise FileNotFoundError(f"no *_full.jpg images in {frame_dir!r} (are full_res_frames enabled?)")
+    else:
+        cam_list = list(cams)
     objs: List[dict] = []
-    for c in cams:
+    for c in cam_list:
         if os.path.exists(os.path.join(frame_dir, f"{c}_full.jpg")):
             objs += scan_camera(frame_dir, c, prompts, with_depth)
     objs.sort(key=lambda o: -o["mask_px"])

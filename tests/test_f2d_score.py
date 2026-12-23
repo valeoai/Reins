@@ -50,12 +50,19 @@ def test_route_file_regex_behaves_like_upstream():
 
 
 def test_success_ignores_exactly_two_infractions():
-    assert f2d.is_success({"infractions": {}})
-    assert f2d.is_success({"infractions": {"min_speed_infractions": ["x"], "outside_route_lanes": ["y"],
-                                           "collisions_vehicle": []}})
+    assert f2d.is_success({"status": "Completed", "infractions": {}})
+    assert f2d.is_success({"status": "Perfect", "infractions": {}})
+    assert f2d.is_success({"status": "Completed", "infractions": {
+        "min_speed_infractions": ["x"], "outside_route_lanes": ["y"], "collisions_vehicle": [],
+    }})
     # Bench2Drive ignores only min_speed_infractions; Fail2Drive also ignores outside_route_lanes.
-    assert not f2d.is_success({"infractions": {"collisions_vehicle": ["hit"]}})
-    assert not f2d.is_success({"infractions": {"red_light": ["ran"]}})
+    assert not f2d.is_success({"status": "Completed", "infractions": {"collisions_vehicle": ["hit"]}})
+    assert not f2d.is_success({"status": "Completed", "infractions": {"red_light": ["ran"]}})
+    # Crashed, aborted, Started, or missing statuses are never successes even with empty infractions.
+    assert not f2d.is_success({"status": "Failed - Agent crashed", "infractions": {}})
+    assert not f2d.is_success({"status": "Failed - Simulation crashed", "infractions": {}})
+    assert not f2d.is_success({"status": "Started", "infractions": {}})
+    assert not f2d.is_success({"infractions": {}})
 
 
 @pytest.mark.parametrize("a,b,expected", [
@@ -95,10 +102,11 @@ def test_every_base_route_has_its_generalization_twin():
 
 
 # --------------------------------------------------------------------------- reading sessions
-def _session(tmp_path, name, *, route, record=None, benchmark="fail2drive", write_result=True):
+def _session(tmp_path, name, *, route, record=None, benchmark="fail2drive", access="sensors",
+             write_result=True):
     d = tmp_path / name
     d.mkdir()
-    (d / "session.json").write_text(json.dumps({"benchmark": benchmark, "access": "sensors",
+    (d / "session.json").write_text(json.dumps({"benchmark": benchmark, "access": access,
                                                 "route": route}))
     if write_result:
         (d / "result.json").write_text(json.dumps({"_checkpoint": {"records": [record]}}))
@@ -215,16 +223,102 @@ def test_empty_records_list_is_the_pre_run_stub(tmp_path):
     assert row["usable"] is True and row["DS"] == 0.0 and row["success"] is False
 
 
-@pytest.mark.parametrize("status,usable", [
-    ("Perfect", True), ("Completed", True), ("Failed - Agent crashed", True),
-    ("Failed - Simulation crashed", True),
-    ("Started", True),                                    # counted, as a failure
-    ("Failed - Agent couldn't be set up", False),         # excluded, as upstream does
+@pytest.mark.parametrize("status,usable,expected_success", [
+    ("Perfect", True, True),
+    ("Completed", True, True),
+    ("Failed - Agent crashed", True, False),
+    ("Failed - Simulation crashed", True, False),
+    ("Started", True, False),                                     # counted, as a failure
+    ("Failed - Agent couldn't be set up", False, None),           # excluded, as upstream does
+    ("Failed - Agent's sensors were invalid", False, None),       # excluded
 ])
-def test_status_decides_scorable_vs_excluded(tmp_path, status, usable):
+def test_status_decides_scorable_vs_excluded(tmp_path, status, usable, expected_success):
     row = f2d.read_session(
         _session(tmp_path, status.replace(" ", "_").replace("'", ""), route="Base_Animals_0075",
                  record=_record(75, 70.0, status=status)), f2d.route_map())
     assert row["usable"] is usable
+    assert row["success"] is expected_success
     if status == "Started":
         assert row["DS"] == 0.0 and row["success"] is False   # never the record's own 70.0
+
+
+@pytest.mark.parametrize("bad_score", [float("nan"), float("inf"), float("-inf"), True, False])
+def test_non_finite_and_bool_scores_are_excluded(tmp_path, bad_score):
+    rm = f2d.route_map()
+    d = tmp_path / "bad"
+    d.mkdir()
+    (d / "session.json").write_text(json.dumps({"benchmark": "fail2drive", "access": "sensors",
+                                                "route": "Base_Animals_0075"}))
+    # Write directly via _record (json.dumps allows nan/inf by default; read_session must still reject)
+    (d / "result.json").write_text(json.dumps({"_checkpoint": {"records": [_record(75, bad_score)]}}))
+    row = f2d.read_session(d, rm)
+    assert row["usable"] is False
+
+
+def test_route_id_supports_bare_numeric_route(tmp_path):
+    rm = f2d.route_map()
+    row = f2d.read_session(_session(tmp_path, "bare_str", route="0075", write_result=False), rm)
+    assert row["route_id"] == 75 and row["split"] == "Base" and row["scenario"] == "Animals"
+    row2 = f2d.read_session(_session(tmp_path, "bare_int", route=1075, write_result=False), rm)
+    assert row2["route_id"] == 1075 and row2["split"] == "Generalization" and row2["scenario"] == "Animals"
+
+
+def test_partial_when_no_complete_pairs():
+    """Having Base and Generalization routes from different pairs is still partial."""
+    s = f2d.score(_rows((75, "Base", "Animals", 100.0, True),
+                        (1000, "Generalization", "BadParking", 50.0, False)))
+    assert s["coverage"]["complete_pairs"] == 0
+    assert s["partial"] is True
+
+
+def test_main_refuses_mixed_access_tracks(tmp_path, capsys):
+    s1 = _session(tmp_path, "s1", route="Base_Animals_0075", record=_record(75, 80.0), access="sensors")
+    s2 = _session(tmp_path, "s2", route="Generalization_Animals_1075", record=_record(1075, 70.0), access="privileged")
+    rc = f2d.main([str(s1), str(s2)])
+    assert rc == 1
+    assert "mixed access tracks" in capsys.readouterr().err
+
+
+def test_main_refuses_duplicate_route_ids_by_default(tmp_path, capsys):
+    s1 = _session(tmp_path, "s1", route="Base_Animals_0075", record=_record(75, 80.0))
+    s2 = _session(tmp_path, "s2", route="Base_Animals_0075", record=_record(75, 40.0))
+    rc = f2d.main([str(s1), str(s2)])
+    assert rc == 1
+    assert "duplicate route_id" in capsys.readouterr().err
+    rc2 = f2d.main(["--allow-duplicates", str(s1), str(s2)])
+    assert rc2 == 0
+
+
+def test_main_json_emits_rfc8259_null_not_nan(tmp_path, capsys):
+    s1 = _session(tmp_path, "s1", route="Base_Animals_0075", record=_record(75, 80.0))
+    rc = f2d.main(["--json", str(s1)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "NaN" not in out and "Infinity" not in out
+
+    def reject_const(tok):
+        raise AssertionError(f"non-RFC-8259 JSON token: {tok}")
+
+    parsed = json.loads(out, parse_constant=reject_const)
+    assert parsed["overall"]["Generalization"]["DS"] is None
+    assert parsed["drop"]["DS"] is None
+
+
+@pytest.mark.parametrize("session_raw,result_raw,expect_usable", [
+    ("null", "null", False),
+    ("[]", "[]", False),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', "null", True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', "[]", True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', '{"_checkpoint": null}', True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', '{"_checkpoint": {"records": null}}', True),
+    ('{"benchmark": "fail2drive", "access": "sensors", "route": "Base_Animals_0075"}', '{"_checkpoint": {"records": [null]}}', True),
+])
+def test_read_session_survives_non_dict_json(tmp_path, session_raw, result_raw, expect_usable):
+    d = tmp_path / "malformed"
+    d.mkdir()
+    (d / "session.json").write_text(session_raw)
+    (d / "result.json").write_text(result_raw)
+    row = f2d.read_session(d, f2d.route_map())
+    assert row["usable"] is expect_usable
+    if expect_usable:
+        assert row["status"] == "no result" and row["DS"] == 0.0 and row["success"] is False

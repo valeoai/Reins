@@ -61,7 +61,7 @@ When `agree_m` is large or `truncated` is set, look (`zoom`).
 ```python
 m = lanes.markings(frame_dir)                  # CAM_FRONT; cam="CAM_BACK" looks behind
 print(lanes.describe(m))
-m["lines"]        # each: left0 (m at fwd 0), left_at_10, slope (rad), curvature, colour, coverage
+m["lines"]        # each: left0 (m at fwd 0), left_at_10, slope (d(left)/d(fwd)), curvature, colour, coverage
 m["centre_left"]  # middle of the lane you are in (+ = to your left), None if not found
 m["width"], m["heading_deg"]                   # heading: + = the lane turns left relative to you
 ```
@@ -76,7 +76,7 @@ but `lines` still lists what it saw).
 
 ```python
 t = lanes.LaneTracker()                        # state kept in .lane_tracker.json in your code dir
-est = t.update(m, step=step, speed_mps=speed, yaw_deg=compass_deg)   # yaw optional
+est = t.update(m, step=step, speed_mps=speed, yaw_deg=yaw_deg)   # yaw optional: pose_estimate["yaw_deg"] or math.degrees(compass_rad)
 est  # {"centre_left", "heading_deg", "std_m", "width", "status"}
 t.centre_left_at([5, 10, 15])                  # tracked centre at those distances ahead
 t.reset()                                      # after you change lanes or pass a junction on purpose

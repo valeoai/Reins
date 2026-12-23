@@ -58,7 +58,11 @@ ROUTE_ID_RE = re.compile(r"RouteScenario_(\d+)")
 PAIR_OFFSET = 1000
 
 IGNORED_INFRACTIONS_FOR_SUCCESS = {"min_speed_infractions", "outside_route_lanes"}
-UNSCORABLE_STATUSES = {"Failed - Agent couldn't be set up"}
+SUCCESS_STATUSES = {"Perfect", "Completed"}
+UNSCORABLE_STATUSES = {
+    "Failed - Agent couldn't be set up",
+    "Failed - Agent's sensors were invalid",
+}
 # `RouteRecord.__init__` starts a record at status 'Started' with zeroed scores and EVERY infraction
 # list empty, and `compute_route_statistics` is what replaces it with Perfect / Completed /
 # 'Failed - ...'. So a record still reading 'Started' was never scored, and its zeros and empty
@@ -100,28 +104,60 @@ def route_map(split_dir: Path = SPLIT_DIR) -> Dict[int, Tuple[str, str]]:
     return mapping
 
 
+def _is_finite_number(x: Any) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _json_safe(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return None if not math.isfinite(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def is_success(record: Dict[str, Any]) -> bool:
-    for name, entries in (record.get("infractions") or {}).items():
-        if name not in IGNORED_INFRACTIONS_FOR_SUCCESS and entries:
-            return False
+    if record.get("status") not in SUCCESS_STATUSES:
+        return False
+    inf = record.get("infractions")
+    if isinstance(inf, dict):
+        for name, entries in inf.items():
+            if name not in IGNORED_INFRACTIONS_FOR_SUCCESS and entries:
+                return False
     return True
 
 
 def _route_id(session: Path, record: Optional[Dict[str, Any]]) -> Optional[int]:
     """The route id: from the record's route_id, else from what the launcher recorded."""
-    if record:
+    if isinstance(record, dict):
         m = ROUTE_ID_RE.search(str(record.get("route_id") or ""))
         if m:
             return int(m.group(1))
     meta = session / "session.json"
     if meta.is_file():
         try:
-            stem = str(json.loads(meta.read_text()).get("route") or "")
+            data = json.loads(meta.read_text())
         except json.JSONDecodeError:
             return None
-        m = ROUTE_FILE_RE.match(stem + ".xml")
+        if not isinstance(data, dict):
+            return None
+        raw = data.get("route")
+        if raw is None:
+            return None
+        stem = str(raw).strip()
+        if not stem:
+            return None
+        name = Path(stem).name
+        m = ROUTE_FILE_RE.match(name if name.endswith(".xml") else name + ".xml")
         if m:
             return int(m.group(3))
+        if re.fullmatch(r"\d+", stem):
+            return int(stem)
+        m = ROUTE_ID_RE.search(stem)
+        if m:
+            return int(m.group(1))
     return None
 
 
@@ -134,7 +170,8 @@ def read_session(session: Path, routes: Dict[int, Tuple[str, str]]) -> Dict[str,
     if meta.is_file():
         try:
             m = json.loads(meta.read_text())
-            row["benchmark"], row["access"] = m.get("benchmark"), m.get("access")
+            if isinstance(m, dict):
+                row["benchmark"], row["access"] = m.get("benchmark"), m.get("access")
         except json.JSONDecodeError:
             pass
 
@@ -142,10 +179,14 @@ def read_session(session: Path, routes: Dict[int, Tuple[str, str]]) -> Dict[str,
     records = []
     if result.is_file():
         try:
-            records = json.loads(result.read_text()).get("_checkpoint", {}).get("records") or []
+            data = json.loads(result.read_text())
+            if isinstance(data, dict):
+                cp = data.get("_checkpoint")
+                if isinstance(cp, dict) and isinstance(cp.get("records"), list):
+                    records = cp["records"]
         except json.JSONDecodeError:
             records = []
-    record = records[0] if records else None
+    record = records[0] if records and isinstance(records[0], dict) else None
     row["route_id"] = _route_id(session, record)
     if row["route_id"] is None or row["route_id"] not in routes:
         row["note"] = "route not in the Fail2Drive split"
@@ -166,10 +207,12 @@ def read_session(session: Path, routes: Dict[int, Tuple[str, str]]) -> Dict[str,
                    note="route never scored (status 'Started'): counted as a failure "
                         "(PROTOCOL rule 3)")
         return row
-    scores = record.get("scores") or {}
+    scores = record.get("scores")
+    if not isinstance(scores, dict):
+        scores = {}
     ds, rc = scores.get("score_composed"), scores.get("score_route")
-    if row["status"] in UNSCORABLE_STATUSES or not isinstance(ds, (int, float)) \
-            or not isinstance(rc, (int, float)):
+    if row["status"] in UNSCORABLE_STATUSES or not _is_finite_number(ds) \
+            or not _is_finite_number(rc):
         # CARLA leaves every infraction list empty for a route the agent never ran, so an
         # ungated record here would score as a perfect drive. Drop it from every denominator.
         row["note"] = f"unscorable record ({row['status']}): excluded"
@@ -179,13 +222,13 @@ def read_session(session: Path, routes: Dict[int, Tuple[str, str]]) -> Dict[str,
 
 
 def harmonic_mean(a: float, b: float) -> float:
-    if math.isnan(a) or math.isnan(b) or a < 0 or b < 0:
+    if not math.isfinite(a) or not math.isfinite(b) or a < 0 or b < 0:
         return float("nan")
     return 0.0 if a == 0 or b == 0 else 2.0 / (1.0 / a + 1.0 / b)
 
 
 def pct_change(new: float, old: float) -> float:
-    if old == 0 or math.isnan(new) or math.isnan(old):
+    if not math.isfinite(new) or not math.isfinite(old) or old == 0:
         return float("nan")
     return 100.0 * new / old - 100.0
 
@@ -206,11 +249,14 @@ def _by_split(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
 def score(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     usable = [r for r in rows if r["usable"]]
     overall = _by_split(usable)
+    ids = {r["route_id"] for r in usable}
+    base_ids = {i for i in ids if i < PAIR_OFFSET}
+    complete_pairs = sum(1 for i in base_ids if i + PAIR_OFFSET in ids)
     out: Dict[str, Any] = {
         "overall": overall,
         "drop": {k: pct_change(overall["Generalization"][k], overall["Base"][k])
                  for k in ("DS", "SR", "HM")},
-        "partial": overall["Base"]["n"] == 0 or overall["Generalization"]["n"] == 0,
+        "partial": overall["Base"]["n"] == 0 or overall["Generalization"]["n"] == 0 or complete_pairs == 0,
         "by_class": {}, "by_scenario": {},
     }
     for cls in CLASS_PAPER_ORDER:
@@ -226,11 +272,9 @@ def score(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                                   "drop_HM": pct_change(per["Generalization"]["HM"],
                                                         per["Base"]["HM"])}
 
-    ids = {r["route_id"] for r in usable}
-    base_ids = {i for i in ids if i < PAIR_OFFSET}
     out["coverage"] = {
         "Base": len(base_ids), "Generalization": len(ids) - len(base_ids), "total_routes": 200,
-        "complete_pairs": sum(1 for i in base_ids if i + PAIR_OFFSET in ids),
+        "complete_pairs": complete_pairs,
         "total_pairs": 100,
         "excluded": [{"session": r["session"], "note": r["note"]} for r in rows if not r["usable"]],
     }
@@ -258,9 +302,16 @@ def report(s: Dict[str, Any]) -> None:
     print(f"\n**Drop (Base -> Generalization):** DS {_drop(d['DS'], s['partial'])} · "
           f"SR {_drop(d['SR'], s['partial'])} · HM {_drop(d['HM'], s['partial'])}")
     if s["partial"]:
-        missing = "Generalization" if gen["n"] == 0 else "Base"
-        print(f"\n> drop n/a: the {missing} side has no scored routes. This is a partial run, not a "
-              f"score of zero -- Fail2Drive's headline number needs both sides.")
+        if base["n"] == 0 and gen["n"] == 0:
+            reason = "neither Base nor Generalization has any scored routes"
+        elif gen["n"] == 0:
+            reason = "the Generalization side has no scored routes"
+        elif base["n"] == 0:
+            reason = "the Base side has no scored routes"
+        else:
+            reason = "there are no complete Base/Generalization route pairs"
+        print(f"\n> drop n/a: {reason}. This is a partial run, not a "
+              f"score of zero -- Fail2Drive's headline number needs paired Base and Generalization routes.")
 
     for title, table, key in (("Per class", s["by_class"], "class"),
                               ("Per scenario", s["by_scenario"], "scenario")):
@@ -283,13 +334,15 @@ def report(s: Dict[str, Any]) -> None:
             print(f"- `{e['session']}`: {e['note']}")
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("sessions", nargs="+", type=Path)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--allow-duplicates", action="store_true",
+                    help="allow multiple usable sessions with the same route_id")
     ap.add_argument("--split-dir", type=Path, default=SPLIT_DIR,
                     help="Fail2Drive route XMLs (default %(default)s)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     routes = route_map(args.split_dir)
     rows = [read_session(s, routes) for s in args.sessions if s.is_dir()]
@@ -302,10 +355,27 @@ def main() -> int:
         print("       Bench2Drive and Fail2Drive have different routes, route budgets and success "
               "rules; their scores must never be pooled.", file=sys.stderr)
         return 1
+    accesses = sorted({r["access"] for r in rows if r["access"] is not None})
+    if len(accesses) > 1:
+        print(f"ERROR: mixed access tracks: {', '.join(accesses)}", file=sys.stderr)
+        print("       privileged and sensors-only tracks are separate benchmarks and must never be pooled.",
+              file=sys.stderr)
+        return 1
+    if not args.allow_duplicates:
+        seen: Dict[int, List[str]] = {}
+        for r in rows:
+            if r["usable"] and r["route_id"] is not None:
+                seen.setdefault(r["route_id"], []).append(r["session"])
+        dups = {rid: sess for rid, sess in seen.items() if len(sess) > 1}
+        if dups:
+            detail = "; ".join(f"route {rid:04d} ({', '.join(sess)})" for rid, sess in sorted(dups.items()))
+            print(f"ERROR: duplicate route_id(s): {detail}", file=sys.stderr)
+            print("       Pass one session per route (or --allow-duplicates to override).", file=sys.stderr)
+            return 1
 
     s = score(rows)
     if args.json:
-        print(json.dumps({"routes": rows, **s}, indent=2))
+        print(json.dumps(_json_safe({"routes": rows, **s}), indent=2, allow_nan=False))
         return 0
     report(s)
     return 0
