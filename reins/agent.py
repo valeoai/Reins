@@ -502,6 +502,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         reply.setdefault("status_error", repr(exc)[:200])
                     self._server.send(reply)
             except Exception:
+                self._advance = None
                 err_reply = {"ok": False, "error": traceback.format_exc(limit=5)}
                 try:
                     self._server.send(err_reply)
@@ -625,8 +626,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "points must be finite [[fwd,left], ...]"
         if check_waypoints and cmd.get("waypoints") is not None:
             wps = np.asarray(cmd["waypoints"], dtype=np.float64)
-            assert wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 1 and np.all(np.isfinite(wps)), \
-                "waypoints must be finite [[fwd,left], ...]"
+            if wps.size:
+                assert wps.ndim == 2 and wps.shape[1] == 2 and np.all(np.isfinite(wps)), \
+                    "waypoints must be finite [[fwd,left], ...]"
 
     def _start_advance(self, kind: str, cmd: Dict[str, Any], **extra: Any) -> None:
         with self._coll_lock():
@@ -902,9 +904,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         seg_lens = np.sqrt(len2)
         cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
         lo = min(max(0, self._plan_seg - 1), len(seg_lens) - 1)
-        denom = np.maximum(len2[lo:], 1e-12)
-        t = np.clip(np.sum(-a[lo:] * ab[lo:], axis=1) / denom, 0.0, 1.0)
-        proj = a[lo:] + t[:, None] * ab[lo:]
+        hi = max(lo + 1, min(len(seg_lens), self._plan_seg + 3))
+        denom = np.maximum(len2[lo:hi], 1e-12)
+        t = np.clip(np.sum(-a[lo:hi] * ab[lo:hi], axis=1) / denom, 0.0, 1.0)
+        proj = a[lo:hi] + t[:, None] * ab[lo:hi]
         k = int(np.argmin(np.sum(proj * proj, axis=1)))
         seg = lo + k
         self._plan_seg = seg
@@ -912,7 +915,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         remaining_s = float(cum[-1] - s_ego)
         on_final_seg = seg >= len(track_ego) - 2
         last = plan_ego[-1]
-        if remaining_s < 1.5 or (on_final_seg and (last[0] < 0.0 or float(np.hypot(last[0], last[1])) < 1.5)):
+        if remaining_s < 1.5 or (on_final_seg and float(np.hypot(last[0], last[1])) < 1.5):
             self._plan_done = True
         if self._plan_done:
             control.brake = 1.0
@@ -955,16 +958,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             return None
         return _r(ahead, 1)
 
-    def _route_stop_ahead(self, center: Tuple[float, float], extent: Tuple[float, float], yaw_deg: float = 0.0) -> Optional[float]:
-        """Arclength from the ego to where the route enters a stop sign's trigger box, the way
-        RunningStopTest decides a stop applies (world axis-aligned box enclosing rotated extent x1.2)."""
+    def _route_stop_ahead(self, center: Tuple[float, float], extent: Tuple[float, float]) -> Optional[float]:
+        """Arclength from the ego to where the route enters a stop sign's trigger box, matching
+        CARLA RunningStopTest (unrotated world axis-aligned box, max(0.5, |extent|) x1.2)."""
         if self._route is None:
             return None
-        rad = math.radians(yaw_deg)
-        c, s_ang = abs(math.cos(rad)), abs(math.sin(rad))
-        wx = abs(extent[0]) * c + abs(extent[1]) * s_ang
-        wy = abs(extent[0]) * s_ang + abs(extent[1]) * c
-        half = (_STOP_BOX_MULTIPLIER * wx, _STOP_BOX_MULTIPLIER * wy)
+        half = (_STOP_BOX_MULTIPLIER * max(0.5, abs(extent[0])),
+                _STOP_BOX_MULTIPLIER * max(0.5, abs(extent[1])))
         s = geo.route_box_entry_s(self._route, center, half, self._route_s - 1.0,
                                   hint_idx=self._route_idx, window=self._route_window)
         return None if s is None else _r(max(s - self._route_s, 0.0), 1)
@@ -1588,15 +1588,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 continue
             trigger = tf.transform(sign.trigger_volume.location)
             ext = sign.trigger_volume.extent
-            tv_rot = getattr(sign.trigger_volume, "rotation", None)
-            trig_yaw = float(tf.rotation.yaw) + (float(tv_rot.yaw) if tv_rot is not None else 0.0)
             fwd, left = self._ego_frame(tf.location.x, tf.location.y)
             out.append({
                 "id": int(sign.id),
                 "distance_m": _r(dist, 1),
                 "ego": {"fwd": _r(fwd, 1), "left": _r(left, 1)},
                 "trigger_ego": [_r(v, 1) for v in self._ego_frame(trigger.x, trigger.y)],
-                "trigger_on_route_ahead_m": self._route_stop_ahead((trigger.x, trigger.y), (ext.x, ext.y), trig_yaw),
+                "trigger_on_route_ahead_m": self._route_stop_ahead((trigger.x, trigger.y), (ext.x, ext.y)),
             })
         return sorted(out, key=lambda s: s["distance_m"])
 

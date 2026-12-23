@@ -218,22 +218,36 @@ class PIDController:
         """Project the origin (0, 0) onto the polyline ``pts`` to find arc-length ``s_ego``, then
         interpolate strictly forward at ``s_ego + lookahead`` (clamped to ``pts[-1]``).
 
-        Never prepends ``(0, 0)`` in front of ``pts[0]``, so a passed waypoint behind the ego
-        cannot create a backward segment that pulls the aim point behind the car."""
+        When the polyline starts ahead of the origin (projection lands at ``k == 0, t[0] == 0.0``
+        and ``pts[0, 0] > 0.0``), accounts for the gap ``d0 = hypot(pts[0])`` from the origin to
+        ``pts[0]`` so lookahead is measured from the origin without biasing by ``d0``. Never
+        prepends ``(0, 0)`` when ``pts[0, 0] <= 0.0``, so a passed waypoint behind the ego cannot
+        create a backward segment that pulls the aim point behind the car."""
         a, b = pts[:-1], pts[1:]
         ab = b - a
         len2 = np.sum(ab * ab, axis=1)
         seg = np.sqrt(len2)
         cum = np.concatenate([[0.0], np.cumsum(seg)])
+        la = max(float(lookahead), 0.0)
         if cum[-1] <= 1e-9:
+            if pts[0, 0] > 0.0:
+                d0 = float(np.hypot(pts[0, 0], pts[0, 1]))
+                if la <= d0:
+                    return (la / d0) * pts[0]
             return pts[-1]
         denom = np.maximum(len2, 1e-12)
         t = np.clip(np.sum(-a * ab, axis=1) / denom, 0.0, 1.0)
         proj = a + t[:, None] * ab
         d2 = np.sum(proj * proj, axis=1)
         k = int(np.argmin(d2))
-        s_ego = float(cum[k] + t[k] * seg[k])
-        target_s = s_ego + max(float(lookahead), 0.0)
+        if k == 0 and t[0] == 0.0 and pts[0, 0] > 0.0:
+            d0 = float(np.hypot(pts[0, 0], pts[0, 1]))
+            if la <= d0:
+                return (la / d0) * pts[0]
+            target_s = la - d0
+        else:
+            s_ego = float(cum[k] + t[k] * seg[k])
+            target_s = s_ego + la
         if target_s >= cum[-1]:
             return pts[-1]
         j = int(np.searchsorted(cum, target_s, side="right")) - 1
@@ -262,8 +276,10 @@ class PIDController:
         if self.steer_mode == "lead":
             la = float(np.clip(self.speed_scale * (speed * 3.6) + self.speed_offset, 24.0, 105.0)) / 10.0 - 2.0
             if self.curvature_gain > 0.0:
-                # Mean bearing off straight-ahead; the magnitude is frame-independent.
-                curvature = float(np.mean(np.abs(np.arctan2(wps[:, 1], wps[:, 0]))))
+                # Mean bearing off straight-ahead over forward waypoints only, so a passed
+                # waypoint behind ego (x <= 0, bearing = pi) never triggers a false bonus.
+                fwd = wps[wps[:, 0] > 1e-3]
+                curvature = float(np.mean(np.abs(np.arctan2(fwd[:, 1], fwd[:, 0])))) if len(fwd) else 0.0
                 la += float(np.clip(int(curvature * self.curvature_gain), 0, 2))
             return la
         return self.aim_dist

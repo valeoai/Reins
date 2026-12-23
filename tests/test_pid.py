@@ -216,3 +216,68 @@ def test_non_finite_inputs_raise():
         c.control([[3.0, 0.0], [6.0, 0.0]], 2.0, float("nan"), 0.5)
     with pytest.raises(ValueError):
         c.control([[3.0, 0.0], [6.0, 0.0]], 2.0, 5.0, 0.0)
+
+
+def test_pursuit_lookahead_at_plan_start_not_biased_by_rear_axle():
+    """Regression for BLOCKER 1: at plan start track_ego starts at (0,0), so rear = wps + [rear_axle, 0]
+    starts ahead of the rear axle; actual lookahead distance must equal la (NOT la + rear_axle)."""
+    c = _ctrl_with(steer_mode="pursuit")
+    # Plan starts at ego (0, 0), advancing smoothly past rear_axle=1.389 m
+    world_wps = [[0.0, 0.0], [5.0, 0.0], [10.0, 0.0], [20.0, 0.0]]
+    for x in (0.0, 0.5, 1.0, 1.389, 2.0, 3.0):
+        ego_wps = [[wx - x, 0.0] for wx, _wy in world_wps]
+        steer, _t, _b, meta = c.control(ego_wps, 5.0, 5.0, 0.5)
+        assert abs(steer) < 1e-9
+        # aim returned in meta is in ego frame; from rear axle its x-coord is aim_fwd + rear_axle
+        actual_ld = meta["aim_fwd"] + c.rear_axle
+        assert actual_ld == pytest.approx(meta["lookahead"], abs=1e-6), (x, actual_ld, meta)
+
+
+def test_direct_control_when_polyline_starts_ahead_of_origin():
+    """Regression for BLOCKER 1: direct pid.control([[5,2],[10,2]], ...) must measure lookahead
+    from origin (0,0) along the gap to pts[0] rather than clamping s_ego=0 at pts[0]."""
+    import math
+    wps = [[5.0, 2.0], [10.0, 2.0]]
+    d0 = math.hypot(5.0, 2.0)
+
+    # Adaptive mode: lookahead <= d0 interpolates along (0,0) -> (5,2)
+    c_ad = _ctrl_with(steer_mode="adaptive")
+    _s, _t, _b, meta = c_ad.control(wps, 2.0, 5.0, 0.5)
+    la = meta["lookahead"]
+    assert la < d0
+    assert meta["aim_fwd"] == pytest.approx((la / d0) * 5.0, abs=1e-6)
+    assert meta["aim_left"] == pytest.approx((la / d0) * 2.0, abs=1e-6)
+
+    # Adaptive mode: lookahead > d0 subtracts d0 and continues along pts[0] -> pts[1]
+    c_ad_far = _ctrl_with(steer_mode="adaptive", lookahead_min=7.0, lookahead_max=10.0, speed_offset=7.0)
+    _s2, _t2, _b2, meta2 = c_ad_far.control(wps, 2.0, 5.0, 0.5)
+    la2 = meta2["lookahead"]
+    assert la2 > d0
+    assert meta2["aim_fwd"] == pytest.approx(5.0 + (la2 - d0), abs=1e-6)
+    assert meta2["aim_left"] == pytest.approx(2.0, abs=1e-6)
+
+    # Pursuit mode: strong left steer (negative CARLA steer), not attenuated 4x by shifting aim to (10,2)
+    c_pu = _ctrl_with(steer_mode="pursuit")
+    steer_pu, _tp, _bp, meta_pu = c_pu.control(wps, 2.0, 5.0, 0.5)
+    assert steer_pu < -0.25, (steer_pu, meta_pu)
+    actual_ld = math.hypot(meta_pu["aim_fwd"] + c_pu.rear_axle, meta_pu["aim_left"])
+    assert actual_ld == pytest.approx(meta_pu["lookahead"], abs=1e-6)
+
+
+def test_lead_lookahead_ignores_behind_ego_waypoints():
+    """Regression for BLOCKER 2: a passed waypoint behind ego (x <= 0) on a dead-straight road
+    must NOT trigger the lead-mode curvature lookahead bonus."""
+    c = _ctrl_with(steer_mode="lead", curvature_gain=5.0)
+    fwd_straight = [[5.0, 0.0], [10.0, 0.0], [20.0, 0.0], [40.0, 0.0]]
+    passed_straight = [[-0.1, 0.0], [4.9, 0.0], [9.9, 0.0], [19.9, 0.0], [39.9, 0.0]]
+    all_behind = [[-1.0, 0.0], [-2.0, 0.0]]
+    curved = [[5.0, 2.0], [10.0, 6.0], [15.0, 12.0]]
+
+    la_fwd = c.control(fwd_straight, 5.0, 5.0, 0.5)[3]["lookahead"]
+    la_passed = c.control(passed_straight, 5.0, 5.0, 0.5)[3]["lookahead"]
+    la_behind = c.control(all_behind, 5.0, 5.0, 0.5)[3]["lookahead"]
+    la_curved = c.control(curved, 5.0, 5.0, 0.5)[3]["lookahead"]
+
+    assert la_passed == pytest.approx(la_fwd, abs=1e-9)
+    assert la_behind == pytest.approx(la_fwd, abs=1e-9)
+    assert la_curved > la_fwd

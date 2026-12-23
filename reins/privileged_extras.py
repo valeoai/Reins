@@ -193,6 +193,19 @@ def _json_safe(v: Any) -> Any:
     return str(v)
 
 
+def _scenario_is_active(inst: Any) -> bool:
+    """True if a built scenario instance is currently running/active."""
+    if inst is None:
+        return False
+    tree = getattr(inst, "behavior_tree", None) or getattr(inst, "scenario_tree", None)
+    status = getattr(tree, "status", None) if tree is not None else getattr(inst, "status", None)
+    if status is None:
+        return True
+    name = getattr(status, "name", None)
+    s = (name if isinstance(name, str) else str(status)).upper()
+    return s in ("RUNNING", "STATUS.RUNNING")
+
+
 def scenarios_on_route(scenario, ahead_fn, lookahead_m: Optional[float]) -> List[Dict[str, Any]]:
     """Each scenario of the route with its trigger distance along the route ahead (None = behind
     or far off the route), whether it has been built yet, its parameters and what to do."""
@@ -215,9 +228,10 @@ def scenarios_on_route(scenario, ahead_fn, lookahead_m: Optional[float]) -> List
                 ahead = ahead_fn((loc.x, loc.y))
         else:
             ahead = None
-        if lookahead_m is not None and (ahead is None or ahead > lookahead_m):
-            continue
         inst = built.get(c.name)
+        active = _scenario_is_active(inst)
+        if lookahead_m is not None and not active and (ahead is None or ahead > lookahead_m):
+            continue
         params = {k: _json_safe(v.get("value") if isinstance(v, dict) and "value" in v else v)
                   for k, v in (getattr(c, "other_parameters", {}) or {}).items()}
         out.append({"type": c.type, "name": c.name, "trigger_ahead_m": None if ahead is None else round(ahead, 1),

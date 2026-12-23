@@ -11,10 +11,11 @@ pixels.
 Models (both via transformers, loaded once):
   depth    Depth Anything V2, metric, outdoor (trained on Virtual KITTI 2: synthetic driving, which
            is close to CARLA). Output resized to the input image: metres along the optical axis.
-  segment  SAM 3 when it can be loaded (gated on the Hugging Face hub: needs an approved token in
-           HF_TOKEN) -- open-vocabulary, honours free-text prompts. Otherwise Mask2Former panoptic
-           on Cityscapes -- a fixed label set (car, truck, bus, person, rider, bicycle, motorcycle,
-           ...), and `prompts` only filters it. /health says which one is live.
+  segment  SAM 3 (gated on the Hugging Face hub: needs an approved token in HF_TOKEN) --
+           open-vocabulary, honours free-text prompts. Fails fast rather than silently downgrading;
+           pass `--segmenter panoptic` explicitly for Mask2Former panoptic on Cityscapes (fixed
+           label set: car, truck, bus, person, rider, bicycle, motorcycle, ..., filtered by
+           `prompts`). /health says which one is live.
 
 Runs in its OWN interpreter (torch + recent transformers): the daemon's venv must not grow torch.
 HTTP + JSON, bodies carry base64 .npy, so the client stays stdlib
@@ -70,7 +71,11 @@ def _npy_b64(a: np.ndarray) -> str:
 
 
 def _decode_image(b64: str) -> np.ndarray:
-    arr = np.frombuffer(base64.b64decode(b64), dtype=np.uint8)
+    try:
+        raw = base64.b64decode("".join(b64.split()), validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"invalid base64 image_b64: {exc}") from exc
+    arr = np.frombuffer(raw, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("could not decode the image")
@@ -209,7 +214,8 @@ class StrongModels:
     def _sam_autocast(self):
         if not self.segment_device.startswith("cuda") or not torch.cuda.is_available():
             return contextlib.nullcontext()
-        bf16 = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+        with self._sam_device():
+            bf16 = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
         return torch.autocast("cuda", dtype=torch.bfloat16 if bf16 else torch.float16)
 
     @torch.inference_mode()
@@ -225,20 +231,21 @@ class StrongModels:
         h, w = rgb.shape[:2]
         labels = np.zeros((h, w), dtype=np.int32)
         segs: List[Dict[str, Any]] = []
-        with self.lock, self._sam_device(), self._sam_autocast():
-            state = self.sam_proc.set_image(Image.fromarray(rgb))   # encode once, prompt many times
-            for prompt in prompts or VEHICLE_PROMPTS:
-                self.sam_proc.reset_all_prompts(state)
-                out = self.sam_proc.set_text_prompt(prompt=prompt, state=state)
-                order = torch.argsort(out["scores"], descending=True)
-                for i in order.tolist():
-                    m = out["masks"][i, 0].cpu().numpy().astype(bool)
-                    m &= labels == 0                       # higher-scoring masks keep shared pixels
-                    if m.sum() < 8:
-                        continue
-                    sid = len(segs) + 1
-                    labels[m] = sid
-                    segs.append(Models._seg(sid, prompt, float(out["scores"][i]), m))
+        with self.lock, self._sam_device():
+            with self._sam_autocast():
+                state = self.sam_proc.set_image(Image.fromarray(rgb))   # encode once, prompt many times
+                for prompt in prompts or VEHICLE_PROMPTS:
+                    self.sam_proc.reset_all_prompts(state)
+                    out = self.sam_proc.set_text_prompt(prompt=prompt, state=state)
+                    order = torch.argsort(out["scores"], descending=True)
+                    for i in order.tolist():
+                        m = out["masks"][i, 0].cpu().numpy().astype(bool)
+                        m &= labels == 0                       # higher-scoring masks keep shared pixels
+                        if m.sum() < 8:
+                            continue
+                        sid = len(segs) + 1
+                        labels[m] = sid
+                        segs.append(Models._seg(sid, prompt, float(out["scores"][i]), m))
         return labels, segs
 
 
@@ -316,16 +323,34 @@ def make_handler(models, tfv6_addr: Optional[str] = None):
                 # TransFuser v6 perception (reins/tfv6_server.py), forwarded so the driver's
                 # code tool still talks to exactly one address.
                 return self._forward_scene(t0)
+            if self.path not in ("/depth", "/segment"):
+                return self._send(404, {"ok": False, "error": "unknown path"})
             try:
                 raw = self._read_body()
-                body = json.loads(raw)
+                try:
+                    body = json.loads(raw)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise _BadRequest(400, f"invalid JSON body: {exc}") from exc
                 if not isinstance(body, dict):
                     raise _BadRequest(400, "request body must be a JSON object")
-                if self.path not in ("/depth", "/segment"):
-                    return self._send(404, {"ok": False, "error": "unknown path"})
-                rgb = _decode_image(body["image_b64"])
+                img_b64 = body.get("image_b64")
+                if not isinstance(img_b64, str) or not img_b64:
+                    raise _BadRequest(400, "missing or invalid image_b64")
+                try:
+                    rgb = _decode_image(img_b64)
+                except ValueError as exc:
+                    raise _BadRequest(400, str(exc)) from exc
                 if self.path == "/depth":
-                    d = models.depth(rgb, f_px=body.get("f_px"))
+                    raw_f = body.get("f_px")
+                    f_px = None
+                    if raw_f is not None:
+                        try:
+                            f_px = float(raw_f)
+                        except (TypeError, ValueError) as exc:
+                            raise _BadRequest(400, "f_px must be a finite positive number") from exc
+                        if not np.isfinite(f_px) or f_px <= 0.0:
+                            raise _BadRequest(400, "f_px must be a finite positive number")
+                    d = models.depth(rgb, f_px=f_px)
                     self._send(200, {"ok": True, "depth_npy_b64": _npy_b64(d.astype(np.float16)), "shape": list(d.shape),
                                      "ms": round((time.time() - t0) * 1000, 1)})
                 else:
@@ -384,7 +409,8 @@ def main() -> None:
     ap.add_argument("--segment-device", default="", help="strong backend only: SAM 3's device (default: --device)")
     ap.add_argument("--backend", default="legacy", choices=["legacy", "strong"],
                     help="legacy = Depth Anything V2 + Mask2Former/SAM 3 (transformers); strong = Depth Pro 2 + SAM 3")
-    ap.add_argument("--segmenter", default="auto", choices=["auto", "sam3", "panoptic"], help="legacy backend only")
+    ap.add_argument("--segmenter", default="auto", choices=["auto", "sam3", "panoptic"],
+                    help="legacy backend only: auto/sam3 require SAM 3 (no silent downgrade); pass panoptic for Mask2Former")
     ap.add_argument("--depth-preset", default="depthpro2-h", help="strong backend only: depthpro2-{s,b,l,h}")
     ap.add_argument("--tfv6-addr", default="", help="host:port of reins/tfv6_server.py; enables POST /scene")
     a = ap.parse_args()

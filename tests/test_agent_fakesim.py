@@ -1032,3 +1032,155 @@ def test_behaviour_reader_survives_nested_actor_lists():
     beh = px.actor_behaviours(_t.SimpleNamespace(list_scenarios=[sc]))
     assert beh[11]["reacts_to_you"].startswith("no") and 12 in beh
     assert px.actor_behaviours(_t.SimpleNamespace(list_scenarios=[_t.SimpleNamespace(behavior_tree=1 / 1)])) == {}
+
+
+def test_uturn_final_segment_and_tight_return_leg_do_not_abort(make_session):
+    """Regression for BLOCKER 3:
+    (a) Entering the final segment of a U-turn while heading still lags >90 deg behind `last`
+        (`last[0] < 0`, `remaining_s > 1.5`) must NOT abort or slam full brake.
+    (b) Tight U-turn with close return leg must NOT jump `_plan_seg` unboundedly from 0 -> 3."""
+    s = make_session("privileged")
+    try:
+        # Install a U-turn plan directly in world coords (ego starts at (0, 0, yaw=90 -> +y is fwd, -x is left)):
+        # ego waypoints [[5,0],[8,4],[4,8],[-2,8]] -> world: (0,5), (-4,8), (-8,4), (-8,-2)
+        ag = s.agent
+        ag._mode = "plan"
+        ag._plan_start_world = np.array([[0.0, 0.0]], dtype=float)
+        ag._plan_world = np.array([[0.0, 5.0], [-4.0, 8.0], [-8.0, 4.0], [-8.0, -2.0]], dtype=float)
+        ag._plan_speed = 4.0
+        ag._plan_done = False
+        ag._track_pose = None
+
+        # (a) Place ego just past (-8, 4) heading +85 deg (nearly +y, so final waypoint (-8, -2) is behind in ego x)
+        ag._plan_seg = 3  # on final segment (-8, 4) -> (-8, -2)
+        ag._ego = {"x": -8.0, "y": 3.8, "yaw": 85.0, "speed": 3.0}
+        ctrl = ag._compute_control()
+        assert ag._plan_done is False
+        assert ctrl.brake < 0.99
+
+        # Once ego actually reaches within 1.5 m of the final waypoint (-8, -2), it finishes cleanly
+        ag._ego = {"x": -8.0, "y": -1.0, "yaw": -90.0, "speed": 2.0}
+        ctrl_end = ag._compute_control()
+        assert ag._plan_done is True
+        assert ctrl_end.brake == 1.0
+
+        # (b) Tight U-turn with return leg ~3.5 m away: world coords along +x (yaw=0):
+        # track_ego starts at (0,0) -> (5,0) -> (7,1.75) -> (5,3.5) -> (0,3.5)
+        ag._plan_start_world = np.array([[0.0, 0.0]], dtype=float)
+        ag._plan_world = np.array([[5.0, 0.0], [7.0, 1.75], [5.0, 3.5], [0.0, 3.5]], dtype=float)
+        ag._plan_seg = 0
+        ag._plan_done = False
+        # Ego at (3.5, 1.8) heading 30 deg: closer to return leg seg 3 (1.7 m) than seg 0 (1.8 m)
+        ag._ego = {"x": 3.5, "y": 1.8, "yaw": 30.0, "speed": 3.0}
+        ctrl_tight = ag._compute_control()
+        assert ag._plan_seg < 3, f"jumped to return leg seg={ag._plan_seg}"
+        assert ag._plan_done is False
+        assert ctrl_tight.brake < 0.99
+    finally:
+        _finish(s)
+
+
+def test_scenarios_on_route_retains_active_scenario_past_trigger(make_session, tmp_path):
+    """Regression for BLOCKER 4: an active/running scenario whose trigger is >1 m behind ego
+    (ahead is None) must be retained, while unstarted and finished scenarios with ahead=None are dropped."""
+    s = make_session("privileged", privileged_extras=_extras_cfg(tmp_path))
+    try:
+        pts = np.array([[0.0, 0.0], [0.0, 100.0]], dtype=float)
+        s.agent._route = pts
+        s.agent._route_cum = geo.cumulative_arclength(pts)
+        # Ego is at y=20 (20 m along route)
+        s.agent._route_idx, s.agent._route_s = 0, 20.0
+
+        cfg_active = types.SimpleNamespace(
+            type="ConstructionObstacleTwoWays", name="ActivePastTrigger",
+            trigger_points=[TF(V(0.0, 5.0), Rot(90.0))], other_parameters={"speed": 5},
+        )
+        cfg_done = types.SimpleNamespace(
+            type="DynamicObjectCrossing", name="FinishedPastTrigger",
+            trigger_points=[TF(V(0.0, 2.0), Rot(90.0))], other_parameters={},
+        )
+        cfg_unstarted = types.SimpleNamespace(
+            type="ControlLoss", name="UnstartedPastTrigger",
+            trigger_points=[TF(V(0.0, 10.0), Rot(90.0))], other_parameters={},
+        )
+        cfg_ahead = types.SimpleNamespace(
+            type="ParkingCrossingPedestrian", name="Upcoming",
+            trigger_points=[TF(V(0.0, 50.0), Rot(90.0))], other_parameters={},
+        )
+        s.scenario.config = types.SimpleNamespace(
+            scenario_configs=[cfg_active, cfg_done, cfg_unstarted, cfg_ahead]
+        )
+        s.scenario.list_scenarios = [
+            types.SimpleNamespace(config=cfg_active, behavior_tree=types.SimpleNamespace(status="RUNNING")),
+            types.SimpleNamespace(config=cfg_done, behavior_tree=types.SimpleNamespace(status="SUCCESS")),
+        ]
+
+        scens = s.agent._scenarios()
+        names = [sc["name"] for sc in scens]
+        assert names == ["ActivePastTrigger", "Upcoming"], scens
+        active_row = scens[0]
+        assert active_row["started"] is True and active_row["trigger_ahead_m"] is None
+        assert active_row["task"] != "" and active_row["parameters"] == {"speed": 5}
+    finally:
+        _finish(s)
+
+
+def test_route_stop_ahead_matches_carla_running_stop_test(make_session):
+    """Regression for BLOCKER 5: _route_stop_ahead uses unrotated extent clamped at max(0.5, |ext|) x 1.2,
+    matching CARLA RunningStopTest (atomic_criteria.py)."""
+    s = make_session("privileged")
+    try:
+        # Route runs north along x=0 from y=0 to y=50
+        pts = np.array([[0.0, 0.0], [0.0, 50.0]], dtype=float)
+        s.agent._route = pts
+        s.agent._route_cum = geo.cumulative_arclength(pts)
+        s.agent._route_idx, s.agent._route_s = 0, 0.0
+
+        # Asymmetric stop trigger extent (0.1, 2.0):
+        # Unrotated + max(0.5, |ext|) * 1.2 -> half = (0.6, 2.4).
+        # Center at (0.5, 20.0): x-dist 0.5 <= 0.6 -> hits at y = 20.0 - 2.4 = 17.6 m!
+        # (A rotated extent at yaw=90 would have half=(2.4, 0.12) or un-clamped x-half=0.12 -> miss.)
+        d_hit = s.agent._route_stop_ahead((0.5, 20.0), (0.1, 2.0))
+        assert d_hit == pytest.approx(17.6, abs=0.1)
+
+        # Center at (1.5, 20.0): x-dist 1.5 > 0.6 -> must NOT trigger (rotated box would false-positive!)
+        d_miss = s.agent._route_stop_ahead((1.5, 20.0), (0.1, 2.0))
+        assert d_miss is None
+    finally:
+        _finish(s)
+
+
+def test_percept_accepts_empty_waypoints_and_log_failure_clears_advance(make_session):
+    """Regression for MINORs:
+    (a) _validate_percept_args allows empty waypoints=[] (matching points=[] and _clearance).
+    (b) If _log raises after _start_advance sets self._advance, _advance is cleared so no second
+        reply is sent later and TCP framing stays intact."""
+    s = make_session("privileged")
+    try:
+        # (a) percept with waypoints=[] succeeds (both with empty points and with points for clearance)
+        r0 = s.c.call("percept", waypoints=[], points=[])
+        assert r0["ok"], r0
+        r = s.c.call("percept", waypoints=[], points=[[5.0, 0.0]])
+        assert r["ok"], r
+        assert r["clearance"]["plan"] is None and len(r["clearance"]["points"]) == 1
+
+        # (b) Inject one-shot failure in _log during an advancing command (hold ticks=2)
+        orig_log = s.agent._log
+        boom = {"done": False}
+
+        def flaky_log(rec):
+            if not boom["done"] and rec.get("cmd") == "hold":
+                boom["done"] = True
+                raise OSError("disk full")
+            return orig_log(rec)
+
+        s.agent._log = flaky_log
+        r_err = s.c.call("hold", ticks=2, why="test log failure")
+        assert r_err["ok"] is False and "disk full" in r_err["error"]
+        assert s.agent._advance is None
+
+        # Subsequent command must receive its own cleanly framed reply (not a stale advance reply)
+        r_next = s.c.call("status")
+        assert r_next["ok"] is True and "status" in r_next and "result" not in r_next
+    finally:
+        _finish(s)

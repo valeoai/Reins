@@ -495,3 +495,142 @@ def test_models_no_silent_sam3_downgrade_and_segment_masking():
         assert len(torch_mod._autocast_calls) == prev_n  # nullcontext, no torch.autocast("cuda") call
     finally:
         _restore_mods(saved)
+
+
+def test_http_404_and_400_validation_without_empty_cache():
+    """Regression for perception_server & tfv6_server MINORs:
+    - Unknown POST paths return 404 even without Content-Length.
+    - Invalid JSON, missing image_b64, invalid base64, and undecodable image all return 400 (not 500)
+      and do NOT trigger torch.cuda.empty_cache()."""
+    saved, _, torch_mod = _install_ml_stubs()
+    empty_cache_calls = []
+    torch_mod.cuda.empty_cache = lambda: empty_cache_calls.append(1)
+    try:
+        import reins.perception_server as ps
+        import reins.tfv6_server as tfv6
+
+        class FakeModels:
+            depth_model_name = "test/depth"
+            segment_model_name = "facebook/sam3"
+            open_vocab = True
+
+            def depth(self, rgb, f_px=None):
+                return np.ones(rgb.shape[:2], dtype=np.float32)
+
+            def segment(self, rgb, prompts):
+                return np.zeros(rgb.shape[:2], dtype=np.int32), []
+
+        class FakeTFv6:
+            checkpoint = "/tmp/ckpt"
+            lock = threading.Lock()
+
+            def scene(self, bgr, score_min=0.3):
+                return {"boxes": [], "bev": None}
+
+        p_srv, p_addr = _start_server(ps.make_handler(FakeModels(), tfv6_addr=""))
+        t_srv, t_addr = _start_server(tfv6.make_handler(FakeTFv6()))
+        try:
+            for addr, valid_path in ((p_addr, "/depth"), (p_addr, "/segment"), (t_addr, "/scene")):
+                # Unknown path WITHOUT Content-Length -> 404 (not 400)
+                code, err = _http_req(addr, "POST", "/nonexistent", body=None, headers={})
+                assert code == 404 and err["ok"] is False, (addr, code, err)
+
+                # Invalid JSON -> 400
+                bad_json = b"{not-json"
+                code, err = _http_req(addr, "POST", valid_path, body=bad_json,
+                                      headers={"Content-Length": str(len(bad_json))})
+                assert code == 400 and err["ok"] is False, (addr, valid_path, code, err)
+
+                # Missing image_b64 -> 400
+                no_img = b"{}"
+                code, err = _http_req(addr, "POST", valid_path, body=no_img,
+                                      headers={"Content-Length": str(len(no_img))})
+                assert code == 400 and err["ok"] is False, (addr, valid_path, code, err)
+
+                # Invalid base64 -> 400
+                bad_b64 = json.dumps({"image_b64": "!!!not-base64!!!"}).encode()
+                code, err = _http_req(addr, "POST", valid_path, body=bad_b64,
+                                      headers={"Content-Length": str(len(bad_b64))})
+                assert code == 400 and err["ok"] is False, (addr, valid_path, code, err)
+
+                # Valid base64 but undecodable image -> 400 (not 500!)
+                bad_img = json.dumps({"image_b64": base64.b64encode(b"garbage-bytes").decode()}).encode()
+                code, err = _http_req(addr, "POST", valid_path, body=bad_img,
+                                      headers={"Content-Length": str(len(bad_img))})
+                assert code == 400 and err["ok"] is False, (addr, valid_path, code, err)
+
+            # None of those 400/404 client errors should have triggered CUDA empty_cache()
+            assert empty_cache_calls == []
+        finally:
+            p_srv.shutdown()
+            p_srv.server_close()
+            t_srv.shutdown()
+            t_srv.server_close()
+    finally:
+        _restore_mods(saved)
+
+
+def test_strong_models_segment_queries_bf16_on_target_device():
+    """Regression for MINOR: StrongModels.segment must query is_bf16_supported() inside
+    self._sam_device() so heterogeneous multi-GPU setups pick the target GPU's dtype."""
+    saved, FakeTensor, torch_mod = _install_ml_stubs(bf16_supported=True, cuda_available=True)
+    active_device = ["cuda:0"]
+    bf16_queried_on = []
+
+    @contextlib.contextmanager
+    def _fake_cuda_device(d):
+        prev = active_device[0]
+        active_device[0] = d
+        try:
+            yield
+        finally:
+            active_device[0] = prev
+
+    def _fake_bf16():
+        bf16_queried_on.append(active_device[0])
+        return active_device[0] == "cuda:0"  # cuda:0 has bf16, cuda:1 does NOT
+
+    torch_mod.cuda.device = _fake_cuda_device
+    torch_mod.cuda.is_bf16_supported = _fake_bf16
+
+    fake_pil = types.ModuleType("PIL")
+    fake_pil_image = types.ModuleType("PIL.Image")
+    fake_pil_image.fromarray = lambda arr: arr
+    fake_pil.Image = fake_pil_image
+    old_pil = sys.modules.get("PIL")
+    old_pil_img = sys.modules.get("PIL.Image")
+    sys.modules["PIL"] = fake_pil
+    sys.modules["PIL.Image"] = fake_pil_image
+
+    try:
+        import reins.perception_server as ps
+
+        sm = object.__new__(ps.StrongModels)
+        sm.lock = threading.Lock()
+        sm.segment_device = "cuda:1"
+
+        class _FakeSamProc:
+            def set_image(self, _img):
+                return {}
+
+            def reset_all_prompts(self, _state):
+                pass
+
+            def set_text_prompt(self, prompt, state):
+                return {"scores": FakeTensor([]), "masks": FakeTensor(np.zeros((0, 1, 4, 4), dtype=bool))}
+
+        sm.sam_proc = _FakeSamProc()
+        labels, segs = sm.segment(np.zeros((4, 4, 3), dtype=np.uint8), ["car"])
+        assert labels.shape == (4, 4) and segs == []
+        assert bf16_queried_on == ["cuda:1"]
+        assert torch_mod._autocast_calls[-1] == ("cuda", "float16")
+    finally:
+        if old_pil is None:
+            sys.modules.pop("PIL", None)
+        else:
+            sys.modules["PIL"] = old_pil
+        if old_pil_img is None:
+            sys.modules.pop("PIL.Image", None)
+        else:
+            sys.modules["PIL.Image"] = old_pil_img
+        _restore_mods(saved)

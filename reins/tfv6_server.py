@@ -163,10 +163,21 @@ def make_handler(m: TFv6):
             try:
                 if self.path != "/scene":
                     return self._send(404, {"ok": False, "error": "unknown path"})
-                body = json.loads(self._read_body())
+                raw = self._read_body()
+                try:
+                    body = json.loads(raw)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise _BadRequest(400, f"invalid JSON body: {exc}") from exc
                 if not isinstance(body, dict):
                     raise _BadRequest(400, "request body must be a JSON object")
-                arr = np.frombuffer(base64.b64decode(body["image_b64"]), np.uint8)
+                img_b64 = body.get("image_b64")
+                if not isinstance(img_b64, str) or not img_b64:
+                    raise _BadRequest(400, "missing or invalid image_b64")
+                try:
+                    img_bytes = base64.b64decode("".join(img_b64.split()), validate=True)
+                except (ValueError, TypeError) as exc:
+                    raise _BadRequest(400, f"invalid base64 image_b64: {exc}") from exc
+                arr = np.frombuffer(img_bytes, np.uint8)
                 bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if bgr is None:
                     raise _BadRequest(400, "could not decode image")
@@ -174,7 +185,10 @@ def make_handler(m: TFv6):
                 if h * w > MAX_IMAGE_PIXELS:
                     raise _BadRequest(400, f"image too large ({w}x{h} > {MAX_IMAGE_PIXELS} pixels)")
                 raw_score = body.get("score_min", 0.3)
-                score_min = 0.3 if raw_score is None else float(raw_score)
+                try:
+                    score_min = 0.3 if raw_score is None else float(raw_score)
+                except (TypeError, ValueError) as exc:
+                    raise _BadRequest(400, "score_min must be a finite number") from exc
                 if not math.isfinite(score_min):
                     raise _BadRequest(400, "score_min must be finite")
                 out = m.scene(bgr, score_min)
