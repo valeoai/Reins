@@ -93,8 +93,9 @@ def test_lanes_atan_heading_and_cam_back_describe():
                 paint[i, j - 2:j + 3] = True
     m = lanes.lines_from_paint(paint, yellow, "CAM_FRONT")
     assert m["heading_deg"] is not None
-    # True atan(tan(12 deg)) = 12.0 deg; raw degrees(slope) would be 12.18 deg (and +33.1 vs +30.0 at 30 deg).
-    assert abs(m["heading_deg"] - angle_deg) < 0.3
+    # Allow for 5 cm grid discretization on the synthetic paint raster; describe() below checks
+    # atan(slope) vs raw radians directly at 30 deg (30.0 vs 33.1 deg).
+    assert abs(m["heading_deg"] - angle_deg) < 0.5
 
     # Verify describe() uses atan(slope) and labels CAM_BACK as "at -10 m".
     m_steep = {
