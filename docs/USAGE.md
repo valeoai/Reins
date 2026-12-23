@@ -27,7 +27,8 @@ bash scripts/start_perception.sh
 ```
 
 To drive AlpaSim scenes (real drives, reconstructed) instead of CARLA routes, see [ALPASIM.md](ALPASIM.md)
-(`reins run --benchmark alpasim`).
+(`reins run --benchmark alpasim`). To run CARLA in a job on an HPC cluster while the agent stays on your
+machine, see [HPC.md](HPC.md) (`reins run --hpc-pool`, `reins batch --hpc-lanes`).
 
 ## Configurations
 
