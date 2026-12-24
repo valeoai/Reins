@@ -346,6 +346,22 @@ def test_gemini_events_hook_and_offloads(tmp_path, monkeypatch):
     env = a.environment(home)
     assert "/" not in env["PATH"].split(os.pathsep)
 
+    # agy 1.6+ unified OAuth token and state files are recognized and copied with 0600 perms
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    agy_src = tmp_path / "agy_src"
+    agy_src.mkdir()
+    (agy_src / "antigravity-oauth-token-unified").write_text("tok")
+    (agy_src / "antigravity_state.pbtxt").write_text("state")
+    monkeypatch.setenv("AGY_HOME", str(agy_src))
+    assert a.logged_in()
+    home2 = tmp_path / "home2"
+    home2.mkdir()
+    a.environment(home2)
+    dst = home2 / ".gemini/antigravity-cli"
+    assert (dst / "antigravity-oauth-token-unified").read_text() == "tok"
+    assert (dst / "antigravity_state.pbtxt").read_text() == "state"
+    assert stat.S_IMODE((dst / "antigravity-oauth-token-unified").stat().st_mode) == 0o600
+
 
 def test_run_agent_timeout_broken_pipe_and_init_check(tmp_path):
     class DummyAgent(Agent):
