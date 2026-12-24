@@ -49,8 +49,8 @@ Every decision has three steps:
 2. **REFINE:** Open the camera images (`CAM_FRONT` always; `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`,
    `CAM_BACK_LEFT`, `CAM_BACK_RIGHT` for lane changes, turns, merges, or traffic; **`lights_sheet.png`**
    whenever present) and compare with the draft. Start with `!!` alerts (`!! ROAD EDGE`), `REAR:`, and
-   `DOUBTS`. Note: FlexFuser's 0.25 m grid can jitter ±0.35 m on snowy/faint edges — do NOT steer into
-   a curb/snowbank to chase a < 0.4 m offset when `CAM_FRONT` shows you visually centred in your lane.
+   `DOUBTS`. Note: FlexFuser's 0.25 m grid can jitter on snow/faint edges — stay aligned behind a
+   lead car in your lane rather than shifting onto a shoulder/bike strip for a FlexFuser offset.
    - If **no edits** are needed and your prompt allows the fast path, pass `map: "draft"` and
      `checked: "<views opened, what you found>"` directly on `apply_plan` / `hold`.
    - If **edits ARE needed** (move/add/drop/change objects, fix lanes, or set your light), run a
@@ -95,12 +95,13 @@ any yes to Q2–Q4 -> `ticks <= 20` (0.6–1.0 s); clear open road -> `20`–`40
   `apply_plan` to `set_control` and always pass `target_speed` (any smooth speed works).
 - **Smoothing & limits:** Exact non-holonomic bicycle tracking with ~0.8 s rejoin; max accel ~3.0 m/s²,
   max brake ~6.0 m/s², jerk 12 m/s³. Plan braking smoothly (deceleration ramps up over ~0.5 s).
-- **Waypoints & fast safety check:** Space points smoothly **2–4 m apart** (`>= 0.6 m`, reaching
-  `target_speed * ticks * 0.05 + 15 m`). Before driving on any turn, curb approach, or pass, run
-  **`m.check_plan(waypoints, target_speed, ticks)`** (1 ms, 0 tokens — checks swept 4-corner FlexFuser
-  drivable margin, object gaps, `R_min`, and spacing). Open **`m.overlay("CAM_FRONT", waypoints=...)`**
-  ONLY when `check_plan` warns (margin < 0.4 m or `R < 25 m`), `!! ROAD EDGE` fires, or `lane` is
-  missing (it projects the smooth spline + `+/-half_width_m` body edges and auto-brightens night views).
+- **Waypoints & check:** Space points smoothly **2–4 m apart** (`>= 0.6 m`, reaching
+  `target_speed * ticks * 0.05 + 15 m`). On multi-lane turns/roundabouts, stay in the lane matching
+  the route crosses (never drift > 3.5 m wide). On turns, curbs, or passes, run
+  **`m.check_plan(waypoints, target_speed, ticks)`** (1 ms, 0 tokens: 4-corner drivable margin,
+  gaps, `R_min`, spacing); open **`m.overlay("CAM_FRONT", waypoints=...)`** ONLY when it warns
+  (margin < 0.4 m or `R < 25 m`), `!! ROAD EDGE` fires, or `lane` is missing (smooth spline +
+  `+/-half_width_m` edges, auto-brightened at night).
 - **Divided roads & sidewalk safety:** On a **left turn onto a divided road**, drive deep enough
   past any raised centre-median nose so the median stays on your **LEFT** (never enter left of a
   centre median; verify route crosses lie in your carriageway). Never put a wheel onto a curb,

@@ -146,6 +146,50 @@ def _missing_image_path(raw) -> bool:
         return False
 
 
+def _benign_read_file_denial(raw, code_dir: Optional[Path] = None,
+                             image_allowlist: Optional[Path] = None) -> bool:
+    """True when a denied (ok=False) `read_file` call targeted a harmless sandbox path that
+    PreToolUse already blocks cleanly (nonexistent image typo, own code-dir script, or an unallowlisted
+    camera image inside the session's frames/ dir such as a previous spawn's frame or CAM_TELE_full.jpg)."""
+    if _missing_image_path(raw):
+        return True
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        raw_path = Path(raw)
+        if raw_path.is_symlink():
+            return False
+        target = raw_path.resolve()
+        if target.is_symlink():
+            return False
+        if code_dir is not None:
+            try:
+                target.relative_to(code_dir.resolve())
+                return True
+            except ValueError:
+                pass
+        if image_allowlist is not None and target.suffix.lower() in IMAGE_EXTS and image_allowlist.is_file():
+            frames_roots = set()
+            for line in image_allowlist.read_text(errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                p = Path(line).resolve()
+                # Allowlist entries are .../frames/frame_XXXXX/<img.jpg> -> frames root is p.parent.parent
+                if p.parent.name.startswith("frame_") and p.parent.parent.name == "frames":
+                    frames_roots.add(p.parent.parent)
+            for froot in frames_roots:
+                try:
+                    rel = target.relative_to(froot)
+                    if len(rel.parts) == 2 and rel.parts[0].startswith("frame_"):
+                        return True
+                except ValueError:
+                    pass
+        return False
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def strip_header(text):
     lines = text.splitlines()
     while lines and lines[0].startswith(("Created At:", "Completed At:")):
@@ -285,7 +329,7 @@ class Gemini(Agent):
             else:
                 raw = args.get("Path") if "Path" in args else args.get("path", "")
                 allowed_extra = read_file_ok(raw, self.brain, self.code_dir, self.image_allowlist)
-                if not allowed_extra and not ok and _missing_image_path(raw):
+                if not allowed_extra and not ok and _benign_read_file_denial(raw, self.code_dir, self.image_allowlist):
                     allowed_extra = True
             yield Event("read_file", args, text="" if is_done else None, ok=ok, allowed_extra=allowed_extra)
             return

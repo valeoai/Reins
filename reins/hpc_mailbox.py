@@ -521,17 +521,23 @@ def finish(pool: Path, name: str) -> int:
         return NOT_YET
     skip = ("frames/", "relay/", "alpasim/rollouts/", "alpasim/scene_root/", "carla_home/")   # sent already, ours, bulky logs / hoods / UE cache
     small: List[str] = []
-    for f in sorted(session.rglob("*")):
-        try:
-            if f.is_symlink() or not f.is_file():
-                continue
-            rel = str(f.relative_to(session))
+    # Prune skipped subtrees during walk so concurrent NRE/Lustre teardown under scene_root cannot raise FileNotFoundError
+    for root, dirnames, filenames in os.walk(session, onerror=lambda _e: None):
+        rel_root = os.path.relpath(root, session)
+        prefix = "" if rel_root == "." else rel_root.rstrip("/") + "/"
+        dirnames[:] = sorted(d for d in dirnames if not (prefix + d + "/").startswith(skip))
+        for fname in sorted(filenames):
+            rel = prefix + fname
             if rel.startswith(skip):
                 continue
-            if f.stat().st_size < 50e6:
-                small.append(rel)
-        except OSError:
-            continue
+            fpath = Path(root) / fname
+            try:
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                if fpath.stat().st_size < 50e6:
+                    small.append(rel)
+            except OSError:
+                continue
     return send(session, {"rc": ended["rc"]}, small)
 
 
