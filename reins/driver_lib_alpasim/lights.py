@@ -117,10 +117,12 @@ def glow_state(bgr: np.ndarray) -> Dict:
 def scan(frame_dir: str, min_score: float = 0.5) -> List[Dict]:
     """Traffic lights ahead, nearest first."""
     pc, cams, out = _objects._client(), _camera.load(frame_dir), []
-    sky = cv2.imread(os.path.join(frame_dir, "CAM_LIGHTS_full.jpg"), cv2.IMREAD_GRAYSCALE)
+    sky = cv2.imread(os.path.join(frame_dir, "CAM_LIGHTS_full.jpg"))
     night = False
     if sky is not None:
-        upper = sky[: sky.shape[0] // 2]
+        # Use HSV Value max(B,G,R) so sunny blue sky (low grayscale luma ~55) is never misread as night.
+        v_img = sky.max(axis=2) if sky.ndim == 3 else sky
+        upper = v_img[: v_img.shape[0] // 2]
         valid = upper[upper > 0]
         night = bool(valid.size == 0 or float(np.median(valid)) < NIGHT_V)
     for name in CAMS:
@@ -179,8 +181,8 @@ def _merge(found: List[Dict]) -> List[Dict]:
 
     kept: List[Dict] = []
     for o in sorted(found, key=_rank):
-        if any(abs(o["bearing_deg"] - k["bearing_deg"]) < 1.0
-               and abs(o["elevation_deg"] - k["elevation_deg"]) < 1.5 for k in kept):
+        if any(abs(o["bearing_deg"] - k["bearing_deg"]) < 2.0
+               and abs(o["elevation_deg"] - k["elevation_deg"]) < 2.5 for k in kept):
             continue
         kept.append(o)
     kept.sort(key=lambda o: math.hypot(o["fwd"], o["left"]))

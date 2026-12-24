@@ -607,7 +607,8 @@ def road_lines(m: Dict) -> List[str]:
         return ["ROAD: " + (ln.get("why") or "no lane found under you; use the cameras and your route points.")]
     n_r, n_l = len(ln.get("right_lanes") or []), len(ln.get("left_lanes") or [])
     c = lane_centre(m, 0.0)
-    off = "your position in it is not known" if c is None else "you are centred in it" if abs(c) < 0.15 else f"you are {abs(c):.2f} m {'right' if c > 0 else 'left'} of its centre"
+    centre_tol = 0.25 if m.get("alpasim") else 0.15
+    off = "your position in it is not known" if c is None else "you are centred in it" if abs(c) < centre_tol else f"you are {abs(c):.2f} m {'right' if c > 0 else 'left'} of its centre"
     if outside(m):
         rows = [f"ROAD: the map follows lane {n_r + 1} of {n_r + n_l + 1} counted from the right ({ln['width']:.1f} m wide), but your "
                 f"car is NOT inside it: its centre is {abs(c):.2f} m to your {'left' if c > 0 else 'right'}. You are crossing a line, "
@@ -754,7 +755,9 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
     e = m.get("ego") or EGO
     compact = bool(m.get("compact"))
     if compact:
-        head = f"MAP step={m['step']} {'REFINED' if m.get('checked') else 'DRAFT'}  v={m.get('speed_mps', 0.0):.1f}m/s"
+        v0 = m.get("v0_mps")
+        v0_s = f" v0={v0:.1f}m/s" if v0 is not None else ""
+        head = f"MAP step={m['step']} {'REFINED' if m.get('checked') else 'DRAFT'}  v={m.get('speed_mps', 0.0):.1f}m/s{v0_s}"
     else:
         head = (f"MAP step={m['step']} {'REFINED' if m.get('checked') else 'DRAFT'}  speed {m.get('speed_mps', 0.0):.1f} m/s  "
                 f"(ego frame, metres: fwd ahead, left + to your left; your body is fwd {-e['rear_m']:.2f}..{e['front_m']:.2f}, "
@@ -762,6 +765,8 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
     rows = [head]
     if m.get("errors"):
         rows += [f"!! {x}" for x in m["errors"]]
+    if m.get("edge_warn"):
+        rows.append(f"!! ROAD EDGE: {m['edge_warn']}")
     rows += [x for x in (off_route_line(m), light_doubt(m)) if x]
     rows += road_lines(m)
     if m.get("route"):
@@ -769,6 +774,10 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
         rlabel = "ROUTE: " if compact else ("ROUTE (40-80 m ahead announced, exact): " if m.get("alpasim") else "ROUTE (GPS, +-0.5 m): ")
         rows.append(rlabel + " ".join(f"({p[0]:g},{p[1]:+g})" for p in m["route"])
                     + (f"; next: {nc['command']} in {nc['distance_m']:.0f} m" if nc else ""))
+    if m.get("rear_alerts"):
+        for ra in m["rear_alerts"]:
+            rows.append(f"REAR: {ra['id']} gap {ra['gap_m']:.1f}m, closing +{ra['closing_mps']:.1f}m/s "
+                        f"(~{ra['speed_mps']:.1f}m/s, TTC {ra['ttc_s']:.1f}s) — do not brake needlessly or crawl")
     zones = zone_lines(m)
     rows += zones
     if zones:
@@ -970,6 +979,163 @@ class TextMap:
             out.append((round(best, 2), o["id"]))
         return sorted(out)
 
+    @staticmethod
+    def _sample_spline(raw_wps: Sequence[Sequence[float]], step_m: float = 0.5) -> Tuple[np.ndarray, np.ndarray]:
+        """Sample the smooth cubic Hermite spline matching poses_along (start tangent = ego +x)."""
+        arr = np.asarray(raw_wps, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 1 or not np.isfinite(arr).all():
+            return np.zeros((0, 2)), np.zeros((0, 2))
+        if np.hypot(arr[0, 0], arr[0, 1]) > 0.5:
+            arr = np.vstack([[[0.0, 0.0]], arr])
+        if len(arr) < 2:
+            return np.zeros((0, 2)), np.zeros((0, 2))
+        seg = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+        keep = np.concatenate([[True], seg > 1e-3])
+        arr = arr[keep]
+        if len(arr) < 2:
+            return np.zeros((0, 2)), np.zeros((0, 2))
+        seg = np.linalg.norm(np.diff(arr, axis=0), axis=1)
+        d = np.diff(arr, axis=0) / seg[:, None]
+        w = (seg[1:] / (seg[:-1] + seg[1:]))[:, None]
+        t0 = np.array([1.0, 0.0]) if float(d[0, 0]) > 0.3 else d[0]
+        tan = np.vstack([t0, w * d[:-1] + (1.0 - w) * d[1:], d[-1]])
+        tan /= np.maximum(np.linalg.norm(tan, axis=1, keepdims=True), 1e-6)
+        for i in range(1, len(tan) - 1):
+            c_prev = float(tan[i - 1, 0] * d[i - 1, 1] - tan[i - 1, 1] * d[i - 1, 0])
+            c_bend = float(d[i - 1, 0] * d[i, 1] - d[i - 1, 1] * d[i, 0])
+            if abs(c_prev) < 0.03 and abs(c_bend) > 0.08:
+                tan[i] = d[i - 1]
+        dense, dtans = [], []
+        for i in range(len(arr) - 1):
+            L = float(seg[i])
+            n_seg = max(2, int(math.ceil(L / step_m)))
+            ts = np.linspace(0.0, 1.0, n_seg, endpoint=(i == len(arr) - 2))
+            p0, p1 = arr[i], arr[i + 1]
+            m0, m1 = tan[i] * L, tan[i + 1] * L
+            for t in ts:
+                t2, t3 = t * t, t * t * t
+                dense.append((2 * t3 - 3 * t2 + 1) * p0 + (t3 - 2 * t2 + t) * m0
+                             + (-2 * t3 + 3 * t2) * p1 + (t3 - t2) * m1)
+                dtans.append((6 * t2 - 6 * t) * p0 + (3 * t2 - 4 * t + 1) * m0
+                             + (-6 * t2 + 6 * t) * p1 + (3 * t2 - 2 * t) * m1)
+        pts = np.asarray(dense, float)
+        dt = np.asarray(dtans, float)
+        dt /= np.maximum(np.linalg.norm(dt, axis=1, keepdims=True), 1e-6)
+        return pts, dt
+
+    def check_plan(self, waypoints: Sequence[Sequence[float]], target_speed: Optional[float] = None,
+                   ticks: int = 20) -> str:
+        """Fast 0-token numeric plan verifier (1 ms): checks the smooth Hermite spline for object clearance,
+        FlexFuser drivable-mask / CUTS curb margin (sweeping all 4 ego corners), curvature/lateral accel,
+        and waypoint spacing/horizon. Use m.overlay() only when check_plan warns or lane is missing."""
+        arr = np.asarray(waypoints, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 2 or not np.isfinite(arr).all():
+            return "WARN: waypoints must be finite [[fwd,left], ...] with >= 2 points"
+        pts, dt = self._sample_spline(arr, step_m=0.5)
+        if len(pts) < 2:
+            return "WARN: degenerate waypoints"
+        warns: List[str] = []
+        # 1. Waypoint spacing & horizon
+        raw_full = np.vstack([[[0.0, 0.0]], arr]) if np.hypot(arr[0, 0], arr[0, 1]) > 0.5 else arr
+        raw_seg = np.linalg.norm(np.diff(raw_full, axis=0), axis=1)
+        arc = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
+        if float(raw_seg.min()) < 0.6:
+            warns.append(f"tight wp spacing {raw_seg.min():.2f}m (<0.6m)")
+        v = float(target_speed) if target_speed is not None else float(self.data.get("speed_mps") or 0.0)
+        need_m = v * max(ticks, 2) * 0.05 + 5.0
+        if arc < need_m:
+            warns.append(f"short horizon {arc:.1f}m < {need_m:.1f}m needed")
+        # 2. Curvature & lateral acceleration
+        ds = np.maximum(np.linalg.norm(np.diff(pts, axis=0), axis=1), 1e-6)
+        yaws = np.unwrap(np.arctan2(dt[:, 1], dt[:, 0]))
+        kappa = np.abs(np.diff(yaws)) / ds
+        k_max = float(kappa.max()) if len(kappa) else 0.0
+        r_min = (1.0 / k_max) if k_max > 1e-4 else 999.0
+        turn_deg = float(np.degrees(np.ptp(yaws))) if len(yaws) else 0.0
+        a_lat = v * v * k_max
+        if a_lat > 3.8:
+            warns.append(f"high lat accel {a_lat:.1f}m/s^2 (R={r_min:.1f}m at v={v:.1f})")
+        elif (r_min < 25.0 and turn_deg > 18.0) or r_min < 12.0:
+            warns.append(f"tight turn R={r_min:.1f}m ({turn_deg:.0f}deg) -> inspect with m.overlay()")
+        # 3. Object clearance along spline
+        along_res = self.along(pts.tolist(), step_m=0.5)
+        obj_txt = "clear"
+        if along_res:
+            g0, oid = along_res[0]
+            obj_txt = f"{oid} {g0:.2f}m"
+            if g0 < 0.5:
+                warns.append(f"close to {oid} ({g0:.2f}m)")
+        # 4. Swept 4-corner road/curb margin against FlexFuser drivable mask (or CUTS fallback)
+        e = self.data.get("ego") or EGO
+        hw = float(e.get("half_width_m", EGO["half_width_m"]))
+        box = ego_box(e)
+        check_len = min(arc, max(16.0, v * max(ticks, 2) * 0.05 + 6.0))
+        cum = np.concatenate([[0.0], np.cumsum(ds)])
+        sel = pts[cum <= check_len + 0.5]
+        sel_yaws = yaws[:len(sel)]
+        edge_txt = "n/a"
+        drv = self.data.get("drivable")
+        mask_path = os.path.join(self.frame_dir, drv["file"]) if (drv and self.frame_dir) else None
+        if mask_path and os.path.isfile(mask_path):
+            mask = np.load(mask_path)["mask"]
+            ppm, f0, l0 = float(drv["px_per_m"]), float(drv["fwd_min"]), float(drv["left_min"])
+            H, W = mask.shape
+            min_l, min_r, bad_f, off_cnt = 99.0, 99.0, None, 0
+            for p, h in zip(sel, sel_yaws):
+                ch, sh = math.cos(float(h)), math.sin(float(h))
+                rot = np.array([[ch, sh], [-sh, ch]])
+                cs = box @ rot + p
+                for cp in cs:
+                    rr = int(math.floor((float(cp[0]) - f0) * ppm))
+                    cc = int(math.floor((float(cp[1]) - l0) * ppm))
+                    if 0 <= rr < H and 0 <= cc < W and not mask[rr, cc]:
+                        off_cnt += 1
+                        if bad_f is None:
+                            bad_f = float(p[0])
+                # Measure left/right road edge margin perpendicular to heading from p
+                nrm = np.array([-sh, ch])
+                for sign, side in ((1.0, "L"), (-1.0, "R")):
+                    dist_m = 0.0
+                    for step_k in range(1, 20):
+                        q = p + sign * (hw + step_k * 0.25) * nrm
+                        rr = int(math.floor((float(q[0]) - f0) * ppm))
+                        cc = int(math.floor((float(q[1]) - l0) * ppm))
+                        if not (0 <= rr < H and 0 <= cc < W):
+                            dist_m = 5.0
+                            break
+                        if not mask[rr, cc]:
+                            dist_m = (step_k - 1) * 0.25
+                            break
+                        dist_m = step_k * 0.25
+                    if side == "L":
+                        min_l = min(min_l, dist_m)
+                    else:
+                        min_r = min(min_r, dist_m)
+            if off_cnt > 0:
+                edge_txt = f"OFF-MASK({off_cnt} corners, first f={bad_f:.1f}m) L={min_l:.2f}m R={min_r:.2f}m"
+                warns.append(f"ego corner off FlexFuser drivable mask at f={bad_f:.1f}m -> inspect with m.overlay()")
+            else:
+                edge_txt = f"L={min_l:.2f}m R={min_r:.2f}m"
+                if min(min_l, min_r) < 0.4:
+                    warns.append(f"tight road edge margin ({edge_txt}) -> inspect with m.overlay()")
+        elif self.data.get("cuts"):
+            min_l, min_r = 99.0, 99.0
+            for c in self.data["cuts"]:
+                rd = c.get("road")
+                if not rd or c["fwd"] < 0 or c["fwd"] > check_len:
+                    continue
+                pl = _at(sel.tolist(), float(c["fwd"]))
+                if pl is None:
+                    continue
+                min_l = min(min_l, rd[1] - (pl + hw))
+                min_r = min(min_r, (pl - hw) - rd[0])
+            if min_l < 90:
+                edge_txt = f"L={min_l:.2f}m R={min_r:.2f}m"
+                if min(min_l, min_r) < 0.4:
+                    warns.append(f"tight road edge margin ({edge_txt}) -> inspect with m.overlay()")
+        status = "OK" if not warns else "WARN: " + "; ".join(warns)
+        return f"CHECK_PLAN {status} | obj={obj_txt} | edge={edge_txt} | R_min={r_min:.1f}m a_lat={a_lat:.1f}m/s^2 | arc={arc:.1f}m"
+
     def overlay(self, cam: str = "CAM_FRONT", out: Optional[str] = None, brighten: float = 1.0,
                 waypoints: Optional[Sequence[Sequence[float]]] = None,
                 plans: Optional[Dict[str, Sequence[Sequence[float]]]] = None) -> str:
@@ -977,7 +1143,8 @@ class TextMap:
         (dots), FlexFuser/BEV road edges (red ticks), and the route (crosses). Pass `waypoints=[[fwd,left],...]`
         or `plans={"name": [[fwd,left],...]}` to also project each candidate path WITH the car's actual
         left and right body edges (±half_width_m) so you can verify curb/island clearance before moving.
-        Flat-road geometry, so boxes drift up or down on slopes. brighten: 2-3 for night scenes."""
+        Flat-road geometry, so boxes drift up or down on slopes. brighten: 2-3 for night scenes (auto-brightens
+        dark frames when brighten=1.0)."""
         import cv2
 
         try:
@@ -990,6 +1157,11 @@ class TextMap:
         img = cv2.imread(c.image_path(self.frame_dir))
         if img is None:
             raise FileNotFoundError(f"no {cam}_full.jpg in {self.frame_dir}")
+        if brighten == 1.0:
+            v_chan = img.max(axis=2) if img.ndim == 3 else img
+            valid = v_chan[v_chan > 5]
+            if valid.size and float(np.median(valid)) < 55.0:
+                brighten = 2.2
         if brighten > 1.0:
             img = (255.0 * (cv2.GaussianBlur(img, (3, 3), 0) / 255.0) ** (1.0 / brighten)).astype(np.uint8)
 
@@ -1047,24 +1219,10 @@ class TextMap:
             half_w = float((self.data.get("ego") or EGO).get("half_width_m", EGO["half_width_m"]))
             palette = [(255, 255, 0), (255, 0, 255), (0, 255, 128), (0, 215, 255), (255, 140, 0)]
             for idx, (label, raw_wps) in enumerate(cand_map.items()):
-                arr = np.asarray(raw_wps, dtype=float)
-                if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 1 or not np.isfinite(arr).all():
+                pts, dt = self._sample_spline(raw_wps, step_m=0.5)
+                if len(pts) < 2:
                     continue
-                if np.hypot(arr[0, 0], arr[0, 1]) > 0.5:
-                    arr = np.vstack([[[0.0, 0.0]], arr])
-                if len(arr) < 2:
-                    continue
-                # Densify segments (~0.5 m) so curved body-edge ribbons project smoothly
-                dense = [arr[0]]
-                for a, b in zip(arr[:-1], arr[1:]):
-                    n_seg = max(1, int(math.ceil(float(np.linalg.norm(b - a)) / 0.5)))
-                    for k in range(1, n_seg + 1):
-                        dense.append(a + (b - a) * (k / n_seg))
-                pts = np.asarray(dense, float)
-                tan = np.gradient(pts, axis=0)
-                tn = np.maximum(np.linalg.norm(tan, axis=1, keepdims=True), 1e-6)
-                tan = tan / tn
-                nrm = np.column_stack([-tan[:, 1], tan[:, 0]])   # unit left normal
+                nrm = np.column_stack([-dt[:, 1], dt[:, 0]])   # unit left normal
                 col = palette[idx % len(palette)]
                 c_px = [px(p[0], p[1]) for p in pts]
                 l_px = [px(p[0], p[1]) for p in pts + half_w * nrm]
@@ -1079,9 +1237,10 @@ class TextMap:
                         cv2.line(img, l_px[k], r_px[k], col, 1)
                 vis = [q for q in c_px if q and 0 <= q[0] < img.shape[1] and 0 <= q[1] < img.shape[0]]
                 if vis:
-                    anchor = vis[len(vis) // 2]
-                    cv2.putText(img, f"{label}(±{half_w:.2f}m)", (anchor[0] + 4, max(18, anchor[1] - 6)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+                    frac = 0.28 + 0.14 * (idx % 4)
+                    anchor = vis[min(len(vis) - 1, int(len(vis) * frac))]
+                    cv2.putText(img, f"{label}(+/-{half_w:.2f}m)", (anchor[0] + 4, max(18, anchor[1] - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2)
         prefix = "plan" if cand_map else "map"
         path = out or os.path.join(_code_dir(), f"{prefix}_{self.data['step']:05d}_{cam}.png")
         cv2.imwrite(path, img)
@@ -1113,7 +1272,12 @@ class TextMap:
             out = [f"MAP step={self.data['step']} REFINED"]
             if self.data.get("errors"):
                 out += [f"!! {x}" for x in self.data["errors"]]
+            if self.data.get("edge_warn"):
+                out.append(f"!! ROAD EDGE: {self.data['edge_warn']}")
             out += [x for x in (off_route_line(self.data), light_doubt(self.data)) if x]
+            if self.data.get("rear_alerts"):
+                for ra in self.data["rear_alerts"]:
+                    out.append(f"REAR: {ra['id']} gap {ra['gap_m']:.1f}m, closing +{ra['closing_mps']:.1f}m/s (TTC {ra['ttc_s']:.1f}s)")
             edits = self.data.get("edits") or []
             if any(e.startswith("lanes:") for e in edits):
                 out += road_lines(self.data) + lane_lines(self.data)

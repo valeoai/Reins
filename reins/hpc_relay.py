@@ -200,7 +200,8 @@ class RelayMapLayer:
         sess_cfg = yaml.safe_load((session / "config.yaml").read_text()) if (session / "config.yaml").is_file() else {}
         ego = (sess_cfg or {}).get("ego") or base["ego"]
         cam_ids = [c["id"] for c in (sess_cfg or {}).get("cameras") or [] if isinstance(c, dict) and "id" in c]
-        default_cams = ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "TFV6_1", "TFV6_3", "CAM_BACK")
+        default_cams = ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "TFV6_1", "TFV6_3",
+                        "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT")
         if e.get("TFV6_CAMERAS") == "1":
             cam_ids = list(dict.fromkeys([*cam_ids, "TFV6_1", "TFV6_3"]))
         tm["sam3_cams"] = [c for c in default_cams if c in cam_ids] or ["CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK"]

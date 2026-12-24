@@ -87,9 +87,12 @@ is about to do or whose turn it is.
 <!-- flexfuser -->
 ## FlexFuser & traffic lights (AlpaSim)
 
-- FlexFuser looks **ahead only** (0 to 62 m, 32 m to each side) and gives lane **centrelines** (not lane markings).
-  Objects beside or behind you come from SAM 3 and the side/back cameras: open `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`
-  and `CAM_BACK` before changing lanes or turning.
+- FlexFuser looks **ahead only** (0 to 62 m, 32 m to each side) and gives lane **centrelines** and a drivable mask.
+  Objects beside or behind you come from SAM 3 and the single-source side/back cameras (`CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`,
+  `CAM_BACK_LEFT`, `CAM_BACK_RIGHT`). `REAR:` warns of closing rear followers; `!! ROAD EDGE` flags tight curb clearance.
+- Run `m.check_plan(waypoints, target_speed, ticks)` (1 ms, 0 tokens) before turning or driving close to a curb to verify
+  swept 4-corner drivable clearance, object gaps, curvature, and spacing; call `m.overlay("CAM_FRONT", waypoints=...)` when
+  `check_plan` warns or no lane centreline is found.
 - Traffic lights in the draft come from SAM 3 + Depth Pro 2 on `CAM_TELE` (28 deg telephoto) and `CAM_LIGHTS`
   (90 deg tilted up). **None is marked as yours**: pedestrian, tram and cross-street lights come back too, and at
   night glowing signs or tail lights can slip in.

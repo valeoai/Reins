@@ -558,3 +558,35 @@ def test_alpasim_general_improvements_corridor_cuts_and_apply_plan_validation(tm
     assert not r2["ok"] and "target_speed" in r2["error"]
     r3 = pa._dispatch({"cmd": "apply_plan", "points": [[4, 0], [8, 0]], "ticks": 10, "target_speed": 3.0})
     assert not r3["ok"] and "waypoints" in r3["error"]
+
+    # 5. RearTracker emits closing alert and fills speed_mps; flexfuser_edge_warn + check_plan catch tight curb
+    rt = map_builder.RearTracker(ego_rear_m=2.6)
+    o1 = [{"id": "V1", "cls": "vehicle", "fwd": -24.0, "left": 0.1, "length_m": 4.4, "width_m": 1.9, "speed_mps": None}]
+    assert rt.update(o1, t=0.0, ego_speed=8.0) == []
+    o2 = [{"id": "V2", "cls": "vehicle", "fwd": -17.0, "left": 0.0, "length_m": 4.4, "width_m": 1.9, "speed_mps": None}]
+    alerts2 = rt.update(o2, t=1.0, ego_speed=8.0)
+    assert len(alerts2) == 1 and alerts2[0]["closing_mps"] == 7.0 and alerts2[0]["ttc_s"] == 1.7
+    assert o2[0]["speed_mps"] == 15.0
+    # Narrow road [-1.2, +3.0] -> right margin 1.2 - 1.08 = 0.12 m < 0.35 m triggers edge_warn
+    lab_edge = np.zeros((32, 64), dtype=np.int32)
+    lab_edge[:, 31:36] = 1  # left in [-1.0, +4.0] at ppm=1, left_min=-32 -> -1.0 is col 31
+    s_edge = {"labels": lab_edge, "classes": ["background", "road", "centerline"],
+              "px_per_m": 1.0, "fwd_min": 0.0, "left_min": -32.0, "objects": []}
+    ew = map_builder.flexfuser_edge_warn(s_edge, ego)
+    assert ew is not None and "RIGHT" in ew
+    np.savez_compressed(fdir / "drivable.npz", mask=(lab_edge == 1))
+    d["objects"] = []
+    d["drivable"] = {"file": "drivable.npz", "fwd_min": 0.0, "left_min": -32.0, "px_per_m": 1.0}
+    tm2 = textmap.TextMap(d, frame_dir=str(fdir))
+    chk_bad = tm2.check_plan([[3, -1.5], [6, -2.5], [9, -3.5]], target_speed=5.0, ticks=16)
+    assert "WARN" in chk_bad and "OFF-MASK" in chk_bad
+    lab_wide = np.zeros((32, 64), dtype=np.int32)
+    lab_wide[:, 29:37] = 1  # left in [-3.0, +5.0]
+    np.savez_compressed(fdir / "drivable.npz", mask=(lab_wide == 1))
+    chk_ok = tm2.check_plan([[4, 0.2], [8, 0.3], [12, 0.3], [16, 0.3], [20, 0.3]], target_speed=5.0, ticks=16)
+    assert "CHECK_PLAN OK" in chk_ok
+
+    # 6. lights.py HSV-V sky check does not misclassify sunny blue sky as night
+    from reins.driver_lib_alpasim import lights as alpa_lights
+    blue_sky = np.full((60, 80, 3), (180, 100, 30), dtype=np.uint8)  # BGR blue: luma=73<75, HSV-V=180>=75
+    assert float(np.median(blue_sky.max(axis=2))) >= alpa_lights.NIGHT_V

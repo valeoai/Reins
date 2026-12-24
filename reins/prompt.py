@@ -120,9 +120,9 @@ reply carries the next look's camera images (`CAM_FRONT`, `CAM_BACK`, `TFV6_1`, 
 """
 
 MAP_ATTACH_ALPASIM = """Pass `attach: true` on `percept` and on every driving command with `percept: true`: the same
-reply carries the next look's camera images (`CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK`,
-plus `lights_sheet.png` when lights are detected), so no separate {read} turn is needed for them.
-Use `attach: [...]` to pick specific cameras when needed.
+reply carries the next look's camera images (`CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`,
+`CAM_BACK_LEFT`, `CAM_BACK_RIGHT`, plus `lights_sheet.png` when lights are detected), so no separate
+{read} turn is needed for them. Use `attach: [...]` to pick specific cameras when needed.
 """
 
 MAP_ATTACH_SELECTIVE = """Pass `attach` on `percept` and driving commands with `percept: true`: use
@@ -132,10 +132,10 @@ MAP_ATTACH_SELECTIVE = """Pass `attach` on `percept` and driving commands with `
 """
 
 MAP_ATTACH_SELECTIVE_ALPASIM = """Pass `attach` on `percept` and driving commands with `percept: true`: use
-`attach: ["CAM_FRONT", "CAM_BACK"]` on clear straight road, and `attach: true` (all surround views
-`CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK`, plus `lights_sheet.png` when present) at
-junctions, merges, turns, lane changes, or when `DOUBTS`/lights appear. Use `zoom.crop(...)` on
-`CAM_TELE_full.jpg` for distant lights rather than opening whole full-res frames.
+`attach: ["CAM_FRONT", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"]` on clear straight road, and `attach: true`
+(all surround views `CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK_LEFT`, `CAM_BACK_RIGHT`,
+plus `lights_sheet.png` when present) at junctions, merges, turns, lane changes, or when `DOUBTS`/lights
+appear. Use `zoom.crop(...)` on `CAM_TELE_full.jpg` for distant lights rather than opening whole full-res frames.
 """
 
 MAP_DIRECT_READ_GEMINI = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
@@ -146,11 +146,11 @@ only for text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
 """
 
 MAP_DIRECT_READ_GEMINI_ALPASIM = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
-`<frames_dir>/CAM_FRONT_LEFT.jpg`, `<frames_dir>/CAM_FRONT_RIGHT.jpg`, `<frames_dir>/CAM_BACK.jpg`,
-and `<frames_dir>/lights_sheet.png` whenever listed in `files`) plus any PNG/JPEG plots saved in your
-code directory (`<code_dir>/*.png`) DIRECTLY with `read_file` in one step (do NOT pass `attach: true`
-on `probe`, and do NOT pass image paths to {read}). Use {read} only for text docs (`{guide_doc}`,
-`lib/README.md`, `.py`/`.md`/`.json`).
+`<frames_dir>/CAM_FRONT_LEFT.jpg`, `<frames_dir>/CAM_FRONT_RIGHT.jpg`, `<frames_dir>/CAM_BACK_LEFT.jpg`,
+`<frames_dir>/CAM_BACK_RIGHT.jpg`, and `<frames_dir>/lights_sheet.png` whenever listed in `files`) plus
+any PNG/JPEG plots saved in your code directory (`<code_dir>/*.png`) DIRECTLY with `read_file` in one
+step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}). Use {read} only for
+text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
 """
 
 GEMINI_DIRECT_READ_NOTE = (
@@ -326,12 +326,13 @@ _CARLA_SPEED_RULE = (
     "`[5.0, 6.7]` m/s hunt band (use `4.9` or `6.8`). Short bursts `<= 20` ticks when any of Q2–Q4 is yes."
 )
 _ALPASIM_SPEED_RULE = (
-    "Q1 tight turn/roundabout/busy junction entry (slow to 4–7 m/s right at entry, NOT 40–60 m early on "
-    "green/clear approaches) · Q2 follow lead (`4 + 0.25*v` m) · Q3 red/amber for YOUR lane (check "
-    "`lights_sheet.png`; roll to ~2–3 m before stop line) or stop sign · Q4 path conflict in 2 s (stop; "
-    "replayed cars do NOT brake for you — check `CAM_BACK` center seam before heavy braking) · Q5 "
-    "stationary blockage with clear room (< 4 m lateral offset). Always use even `ticks` (10–14 in tight "
-    "turns/roundabouts, 10–20 near traffic, 20–40 open road); AlpaSim linear MPC tracks plans."
+    "Q1 tight turn/roundabout/busy junction entry (slow to 4–7 m/s ~25–35 m before entry, NOT 50–80 m "
+    "early on green/clear approaches) · Q2 follow lead (`4 + 0.25*v` m) · Q3 red/amber for YOUR lane "
+    "(check `lights_sheet.png`; roll to ~2–3 m before stop line) or stop sign · Q4 path conflict in 2 s "
+    "(stop; replayed cars do NOT brake for you — obey `REAR:` closing alerts and check `CAM_BACK_LEFT`/"
+    "`CAM_BACK_RIGHT`; recover briskly to `v0` / arterial flow speed on clear open roads) · Q5 stationary "
+    "blockage with clear room (< 4 m lateral offset). Always use even `ticks` (14–16 in tight turns/"
+    "roundabouts, 12–20 near traffic, 20–40 open road); AlpaSim linear MPC tracks plans."
 )
 
 

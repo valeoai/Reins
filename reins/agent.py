@@ -315,7 +315,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             from reins.map_builder import MapBuilder
             ids = [c["id"] for c in self._cameras]
             sam_cams = [c for c in tm["sam3_cams"]] or [
-                c for c in ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "TFV6_1", "TFV6_3", "CAM_BACK") if c in ids]
+                c for c in ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "TFV6_1", "TFV6_3",
+                            "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT") if c in ids]
             assert set(sam_cams) <= set(ids), f"text_map.sam3_cams: {sam_cams} not all in {ids}"
             self._map_cams = sam_cams if "CAM_FRONT" in sam_cams else ["CAM_FRONT", *sam_cams]
             alpasim_map = os.environ.get("FLEXFUSER", "0") == "1" or "flexfuser" in tm["sources"]

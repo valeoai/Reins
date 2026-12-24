@@ -452,3 +452,32 @@ def test_alpasim_helpers_handle_missing_data(tmp_path):
     (good / "result.json").write_text(json.dumps({"status": "completed", "metrics": {"alpasim_score": 1.0}, "timing": {}}))
     p = subprocess.run([sys.executable, "tools/alpasim_cost.py", str(bad), str(good)], capture_output=True, text=True, check=True)
     assert "summary: 1/2 completed, mean score 1.000 (1 scored)" in p.stdout
+
+
+def test_poses_along_bicycle_rig_and_start_tan_on_tight_turn():
+    # Exact R=8m left circular arc, body-centre waypoints every 2m, rear-axle offset d=1.467m
+    R, d, v = 8.0, 1.467, 5.0
+    th = np.arange(0.0, 18.0, 2.0) / R
+    path = np.column_stack([R * np.sin(th), R * (1.0 - np.cos(th))])
+    s = al.speed_profile(v, v, 0.0)
+    rig = al.poses_along(path, s, v, start_tan=(1.0, 0.0), rig_offset_m=d)
+    # Recover body centre from rig pose: p_c = p_r - (d, 0) + d*(cos psi, sin psi)
+    cx = rig[:, 0] - d + d * np.cos(rig[:, 2])
+    cy = rig[:, 1] + d * np.sin(rig[:, 2])
+    rad_err = np.abs(np.hypot(cx, cy - R) - R)
+    assert rad_err[:15].max() < 0.02
+    # Verify non-holonomic zero rear-axle lateral slip (velocity direction matches heading psi)
+    dr = np.diff(rig[:15, :2], axis=0)
+    move_ang = np.arctan2(dr[:, 1], dr[:, 0])
+    mid_psi = 0.5 * (rig[:14, 2] + rig[1:15, 2])
+    slip_deg = np.degrees(np.abs(np.arctan2(np.sin(move_ang - mid_psi), np.cos(move_ang - mid_psi))))
+    assert slip_deg.max() < 2.0
+    # Verify delayed bend has no wrong-way bulge
+    delayed = np.array([[0.0, 0.0], [4.0, 0.0], [8.0, -2.0], [12.0, -5.0]])
+    p_del = al.poses_along(delayed, al.speed_profile(6.0, 6.0, 0.0), 6.0, start_tan=(1.0, 0.0))
+    assert p_del[:10, 1].max() < 0.01
+    # Verify min_step does not drop 2m waypoints at 20 m/s
+    fast_arc = np.column_stack([25.0 * np.sin(np.arange(0, 26, 2.0) / 25.0),
+                                25.0 * (1.0 - np.cos(np.arange(0, 26, 2.0) / 25.0))])
+    p_fast = al.poses_along(fast_arc, np.array([2.0, 6.0, 12.0, 18.0]), 20.0, start_tan=(1.0, 0.0))
+    assert np.abs(np.hypot(p_fast[:, 0], p_fast[:, 1] - 25.0) - 25.0).max() < 0.05

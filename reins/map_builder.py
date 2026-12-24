@@ -217,7 +217,7 @@ def _static_labels(s: Dict) -> np.ndarray:
 
 
 # ------------------------------------------------------------------------------ FlexFuser (AlpaSim)
-_FF_ROAD = ("road", "centerline", "vehicle", "walker", "obstacle")
+_FF_ROAD = ("road", "centerline", "vehicle")
 
 
 def flexfuser_objects(s: Dict) -> List[Dict]:
@@ -250,8 +250,9 @@ def _ff_cut(s: Dict, f: float, ids_road: Sequence[int], id_cl: int) -> Dict:
     r = int(np.argmin(np.abs(fwd - f)))
     w = max(1, int(round(1.0 * ppm)))
     band = lab[max(0, r - w):r + w + 1, :]
-    rd = np.isin(lab[r, :], ids_road)
-    roads = [(float(left[a]) - 0.5 / ppm, float(left[b]) + 0.5 / ppm) for a, b in road._runs(rd, gap=2)]
+    r_lo, r_hi = max(0, r - 1), min(lab.shape[0], r + 2)
+    rd = np.isin(lab[r_lo:r_hi, :], ids_road).sum(axis=0) >= ((r_hi - r_lo + 1) // 2)
+    roads = [(float(left[a]) - 0.5 / ppm, float(left[b]) + 0.5 / ppm) for a, b in road._runs(rd, gap=1)]
     centres: List[float] = []
     if id_cl >= 0:
         cl_mask = (band == id_cl).any(axis=0)
@@ -395,13 +396,14 @@ def flexfuser_lane(s: Dict) -> Dict:
     return {"width": width, "left_lanes": left_lanes, "right_lanes": right_lanes, "path": path, "end": end}
 
 
-def flexfuser_cuts(s: Dict, lane: Dict) -> List[Dict]:
+def flexfuser_cuts(s: Dict, lane: Dict, route: Sequence[Sequence[float]] = ()) -> List[Dict]:
     """Road edges and lane centrelines at each forward distance (0..45 m)."""
     ids_road, id_cl = _ff_class_ids(s)
     m = {"lane": lane}
+    route_pts = [[0.0, 0.0]] + [list(p) for p in route] if route else []
     out = []
     f_min = max(0.0, float(s["fwd_min"]))
-    prev_mid = 0.0
+    anchor = 0.0
     for f in CUTS_AT:
         if f < f_min - 0.5:
             continue
@@ -410,15 +412,109 @@ def flexfuser_cuts(s: Dict, lane: Dict) -> List[Dict]:
         if lc is not None:
             near, tol = lc, 3.0
         else:
-            near, tol = prev_mid, 4.5
+            rt_l = textmap._at(route_pts, float(f)) if route_pts and f > 0 else None
+            # Prefer ego-anchored continuity; steer toward route only if a road run sits within 4 m of it
+            near = anchor
+            if rt_l is not None and _ff_road_at(c, rt_l, tol=3.5) is not None and abs(rt_l - anchor) <= 10.0:
+                near = rt_l
+            tol = 4.0
         rd = _ff_road_at(c, near, tol=tol)
         if rd is None:
             out.append({"fwd": f, "road": None, "lines": [], "centres": []})
             continue
-        prev_mid = 0.5 * (rd[0] + rd[1])
+        # Keep anchor inside our current carriageway rather than jumping to the midpoint of a wide multi-lane highway
+        lo_a = min(rd[0] + 1.5, 0.5 * (rd[0] + rd[1]))
+        hi_a = max(rd[1] - 1.5, 0.5 * (rd[0] + rd[1]))
+        anchor = float(np.clip(near, lo_a, hi_a))
         out.append({"fwd": f, "road": [_r(rd[0], 1), _r(rd[1], 1)], "lines": [],
                     "centres": [_r(x, 1) for x in c["centres"] if rd[0] - 0.5 <= x <= rd[1] + 0.5]})
     return out
+
+
+def flexfuser_edge_warn(s: Dict, ego: Dict[str, float]) -> Optional[str]:
+    """Check FlexFuser's drivable mask beside the ego body (fwd 0..+4 m); warn if margin < 0.35 m."""
+    ids_road, id_cl = _ff_class_ids(s)
+    hw = float(ego.get("half_width_m", 1.08))
+    worst_side, worst_margin, worst_f = None, 99.0, 0.0
+    for f in (0.0, 2.0, 4.0):
+        c = _ff_cut(s, f, ids_road, id_cl)
+        rd = _ff_road_at(c, 0.0, tol=2.0)
+        if rd is None:
+            continue
+        r_margin = -rd[0] - hw      # road right edge is rd[0] (negative); ego right edge is -hw
+        l_margin = rd[1] - hw       # road left edge is rd[1] (positive); ego left edge is +hw
+        if r_margin < worst_margin:
+            worst_margin, worst_side, worst_f = r_margin, "RIGHT", f
+        if l_margin < worst_margin:
+            worst_margin, worst_side, worst_f = l_margin, "LEFT", f
+    if worst_side is not None and worst_margin < 0.35:
+        return (f"your {worst_side} body edge is only {worst_margin:+.2f} m from FlexFuser's road edge "
+                f"at fwd {worst_f:.0f} m: steer back inside asphalt and check m.check_plan()/m.overlay()")
+    return None
+
+
+class RearTracker:
+    """Lightweight multi-look rear-follower closing-speed tracker (for AlpaSim / non-TFv6 sessions)."""
+
+    def __init__(self, ego_rear_m: float) -> None:
+        self.ego_rear_m = float(ego_rear_m)
+        self._tracks: List[Dict[str, Any]] = []   # {"t", "gap", "left", "hits", "closing"}
+
+    def update(self, objs: List[Dict[str, Any]], t: float, ego_speed: float) -> List[Dict[str, Any]]:
+        if t <= 0.0 and not self._tracks:
+            # Initialize on first look
+            for o in objs:
+                if o.get("cls") in ("vehicle", "biker", "special") and float(o["fwd"]) < -1.0 and abs(float(o["left"])) <= 2.2:
+                    gap = max(0.0, -float(o["fwd"]) - self.ego_rear_m - 0.5 * float(o.get("length_m", 4.5)))
+                    self._tracks.append({"t": t, "gap": gap, "left": float(o["left"]), "hits": 1, "closing": 0.0})
+            return []
+        alive = [tr for tr in self._tracks if 0.0 < (t - tr["t"]) <= 3.5]
+        new_tracks: List[Dict[str, Any]] = []
+        used: set = set()
+        alerts: List[Dict[str, Any]] = []
+        for o in objs:
+            if o.get("cls") not in ("vehicle", "biker", "special"):
+                continue
+            fwd, left = float(o["fwd"]), float(o["left"])
+            if fwd >= -1.0 or abs(left) > 2.2:
+                continue
+            gap = max(0.0, -fwd - self.ego_rear_m - 0.5 * float(o.get("length_m", 4.5)))
+            best_i, best_cost = None, 1e9
+            for i, tr in enumerate(alive):
+                if i in used:
+                    continue
+                dt = t - tr["t"]
+                if dt < 0.15:
+                    continue
+                closing = (tr["gap"] - gap) / dt
+                dl = abs(left - tr["left"])
+                if dl <= 2.0 and -15.0 <= closing <= 35.0:
+                    cost = dl + 0.15 * abs(closing - tr["closing"])
+                    if cost < best_cost:
+                        best_cost, best_i = cost, i
+            if best_i is not None:
+                used.add(best_i)
+                tr = alive[best_i]
+                dt = t - tr["t"]
+                closing = (tr["gap"] - gap) / dt
+                hits = tr["hits"] + 1
+                new_tracks.append({"t": t, "gap": gap, "left": left, "hits": hits, "closing": closing})
+                est_v = max(0.0, ego_speed + closing)
+                if o.get("speed_mps") is None and closing > -5.0:
+                    o["speed_mps"] = _r(est_v, 1)
+                if (closing >= 1.5 and gap < 40.0 and (hits >= 2 or gap < 14.0)) or (closing >= 0.5 and gap < 12.0):
+                    ttc = gap / max(closing, 0.1)
+                    alerts.append({"id": o["id"], "gap_m": _r(gap, 1), "closing_mps": _r(closing, 1),
+                                   "speed_mps": _r(est_v, 1), "ttc_s": _r(ttc, 1)})
+            else:
+                new_tracks.append({"t": t, "gap": gap, "left": left, "hits": 1, "closing": 0.0})
+        # Coast unmatched tracks for 1 look (dt <= 2.2 s) to survive momentary occlusion/edge clip
+        for i, tr in enumerate(alive):
+            if i not in used and (t - tr["t"]) <= 2.2:
+                new_tracks.append(tr)
+        self._tracks = new_tracks
+        alerts.sort(key=lambda a: a["ttc_s"])
+        return alerts[:2]
 
 
 def flexfuser_grid(s: Dict) -> Dict:
@@ -720,6 +816,8 @@ class MapBuilder:
         self.every = int(cfg["track_every_ticks"]) if "tfv6" in self.sources else 0
         assert self.every >= 0, "text_map.track_every_ticks must be 0 (off) or positive"
         self.tracker = Tracker() if self.every else None
+        self.rear_tracker = RearTracker(float(self.ego.get("rear_m", 2.6))) if self.alpasim else None
+        self.v0: Optional[float] = None
         self._pool = ThreadPoolExecutor(1) if self.every else None
         self._job: Optional[Tuple[Future, int, float, Pose, Optional[np.ndarray]]] = None
         self.seen_t = -1e9                            # sim time of the last image TransFuser answered for
@@ -995,6 +1093,9 @@ class MapBuilder:
         scene_name = "FlexFuser" if use_flex else "TransFuser"
         if self.alpasim:
             m["alpasim"] = True
+            if self.v0 is None:
+                self.v0 = _r(speed_mps)
+            m["v0_mps"] = self.v0
         if use_flex:
             s = self._try("FlexFuser", lambda: alpasim_scene.read(fd), errors)
         elif "tfv6" in self.sources:
@@ -1030,7 +1131,14 @@ class MapBuilder:
         if s is not None and use_flex:
             def from_flexfuser():
                 m["lane"] = flexfuser_lane(s)
-                m["cuts"], m["grid"] = flexfuser_cuts(s, m["lane"]), flexfuser_grid(s)
+                m["cuts"], m["grid"] = flexfuser_cuts(s, m["lane"], route=m["route"]), flexfuser_grid(s)
+                ew = flexfuser_edge_warn(s, self.ego)
+                if ew:
+                    m["edge_warn"] = ew
+                ids_r, _ = _ff_class_ids(s)
+                np.savez_compressed(Path(frame_dir) / "drivable.npz", mask=np.isin(s["labels"], ids_r))
+                m["drivable"] = {"file": "drivable.npz", "fwd_min": float(s["fwd_min"]),
+                                 "left_min": float(s["left_min"]), "px_per_m": float(s["px_per_m"])}
             self._try("reading FlexFuser's road map", from_flexfuser, errors)
         elif s is not None:
             def from_tfv6():
@@ -1078,6 +1186,10 @@ class MapBuilder:
             self.zone_lines = [r for r in textmap.zone_lines(m) if not r.startswith(textmap.ASIDE)]
             self.log_zones()
         m["doubts"] = number(m["objects"], self.ego, bool(m.get("tracked")))
+        if self.rear_tracker is not None:
+            rear_alerts = self.rear_tracker.update(m["objects"], float(t), float(speed_mps))
+            if rear_alerts:
+                m["rear_alerts"] = rear_alerts
         remembered = self._remembered(m["objects"], now=t)
         ref_t = max(self.seen_t, t)
         m["remembered"] = [{"id": o["id"], "n": o["track"]["n"], "fwd": _r(o["fwd"], 1), "left": _r(o["left"], 1), "speed_mps": _r(o["speed_mps"], 1),

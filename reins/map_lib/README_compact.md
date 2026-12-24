@@ -49,7 +49,8 @@ Ego frame (m): `fwd` ahead, `left` + to LEFT. Object spans & gaps are **body-to-
 <!-- flexfuser -->
 ## FlexFuser & traffic lights (AlpaSim)
 
-- FlexFuser sees **ahead only** (0–62 m, ±32 m) and gives lane **centrelines** (not markings). Objects beside/behind come from SAM3 & side/back cameras (`CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK`).
+- FlexFuser sees **ahead only** (0–62 m, ±32 m) and gives lane **centrelines** + drivable mask. Objects beside/behind come from SAM3 & single-source cameras (`CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK_LEFT`, `CAM_BACK_RIGHT`). `REAR:` warns of closing followers; `!! ROAD EDGE` flags tight curb margin.
+- Use `m.check_plan(waypoints, target_speed, ticks)` (1 ms, 0 tokens) before driving on turns/curbs to check swept 4-corner drivable clearance, object gaps, `R_min`, and spacing; open `m.overlay("CAM_FRONT", waypoints=...)` only when `check_plan` warns or `lane` is missing.
 - Traffic lights come from SAM3 + Depth Pro 2 on `CAM_TELE`/`CAM_LIGHTS` — **none is marked as yours**. Open `lights_sheet.png` (especially if `tiny` or `night`), then set your lane's light via `m.light(state, fwd, left, head="where it hangs, why yours")`. No draft light != none exists; check `CAM_FRONT` or crop `CAM_TELE_full.jpg`.
 
 <!-- /flexfuser -->

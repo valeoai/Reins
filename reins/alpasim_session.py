@@ -49,8 +49,8 @@ import numpy as np
 STEP_S = 0.1            # AlpaSim's PAI control step
 TICKS_PER_STEP = 2      # the daemon's 0.05 s ticks in one step
 HORIZON = 40            # plan poses handed to AlpaSim, STEP_S apart
-ACCEL_MPS2, BRAKE_MPS2, JERK_MPS3 = 2.5, 6.0, 12.0
-REJOIN_S, REJOIN_MIN_M = 1.5, 4.0       # how gently the ego comes back to its plan (poses_along)
+ACCEL_MPS2, BRAKE_MPS2, JERK_MPS3 = 3.0, 6.0, 12.0
+REJOIN_S, REJOIN_MIN_M = 1.0, 2.0       # how gently the ego comes back to its plan (poses_along)
 WHEELBASE_M, MAX_STEER_RAD = 2.9, math.radians(35.0)   # set_control only
 
 
@@ -97,10 +97,16 @@ def plan_speed(plan_ego: np.ndarray, target_speed, interval_s: float) -> float:
     return float(np.linalg.norm(np.diff(plan_ego, axis=0), axis=1).mean() / interval_s)
 
 
-def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarray:
+def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0, start_tan: Any = None,
+                rig_offset_m: float = 0.0) -> np.ndarray:
     """(x, y, yaw) after driving the distances ``s`` along a plan, from the ego's pose (the origin,
     heading +x). ``path``: the plan's points in the ego frame, from where it was issued on; straight on
-    past its end.
+    past its end. ``start_tan``: optional unit tangent at ``path[0]`` (the ego's body-centre velocity
+    direction when the plan was issued, expressed in the current ego frame) so curved plans do not
+    suffer a false chord-angle heading error and outward rejoin kick at ``path[0]``.
+    ``rig_offset_m``: if > 0, integrates the exact non-holonomic bicycle ODE (d_psi/ds_c =
+    sin(theta_c - psi) / d, psi(0)=0) so the rear axle has zero lateral slip, interpolates ``s`` along
+    rear-axle arclength, and returns poses directly in the current rig frame.
 
     The ego is never exactly on the plan. Its offset and heading error fade out over REJOIN_S seconds of
     driving: aiming at the next waypoint instead, which may be 1 m away, turns a few centimetres into a
@@ -116,17 +122,30 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarr
     if not math.isfinite(float(speed)):
         raise ValueError(f"poses_along: speed must be finite, got {speed!r}")
     speed = max(float(speed), 0.0)
+    d_rig = max(float(rig_offset_m), 0.0)
 
     pts = [path[0]]
-    min_step = max(0.3, 0.3 * speed)
-    for p in path[1:]:
-        if np.linalg.norm(p - pts[-1]) > min_step:      # a 5 cm kink over 3 m is a jerk at 80 km/h
-            pts.append(p)
+    min_step = min(0.6, max(0.3, 0.05 * speed))
+    straight_step = max(min_step, 0.25 * speed)
+    for idx in range(1, len(path)):
+        p = path[idx]
+        dist = float(np.linalg.norm(p - pts[-1]))
+        if dist <= min_step:
+            continue
+        if dist < straight_step and idx + 1 < len(path):
+            # Drop redundant near-collinear stair-step kinks at motorway speed while keeping every curved waypoint
+            v1 = p - pts[-1]
+            v2 = path[idx + 1] - p
+            n1, n2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+            if n1 > 1e-6 and n2 > 1e-6 and abs((v1[0] * v2[1] - v1[1] * v2[0]) / (n1 * n2)) < 0.04:
+                continue
+        pts.append(p)
     if len(pts) >= 2:
         rem = float(np.linalg.norm(path[-1] - pts[-1]))
-        if rem > 0.5 * min_step:
+        stub_min = max(0.8, 0.12 * speed)
+        if rem > stub_min:
             pts.append(path[-1])
-        elif rem > 0.3 and np.linalg.norm(path[-1] - pts[-2]) > min_step:
+        elif rem > 0.05 and np.linalg.norm(path[-1] - pts[-2]) > min_step:
             pts[-1] = path[-1]
     if len(pts) < 2:
         if np.linalg.norm(path[-1] - path[0]) > 1e-3:
@@ -138,8 +157,25 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarr
     cum = np.concatenate([[0.0], np.cumsum(seg)])
     d = np.diff(pts, axis=0) / seg[:, None]
     w = (seg[1:] / (seg[:-1] + seg[1:]))[:, None]            # the nearer neighbour's direction counts more
-    tan = np.vstack([d[0], w * d[:-1] + (1 - w) * d[1:], d[-1]])
+    t0_vec = d[0]
+    if start_tan is not None:
+        st = np.asarray(start_tan, float).reshape(-1)
+        if st.shape == (2,) and np.isfinite(st).all():
+            sn = float(np.linalg.norm(st))
+            if sn > 1e-6:
+                st = st / sn
+                if float(np.dot(st, d[0])) > 0.3:
+                    t0_vec = st
+    mid = w * d[:-1] + (1 - w) * d[1:]
+    tan = np.vstack([t0_vec, mid, d[-1]])
     tan /= np.maximum(np.linalg.norm(tan, axis=1, keepdims=True), 1e-6)
+    # Prevent wrong-way Hermite bulge on flat-to-bend transitions (e.g. straight approach into a corner):
+    # if segment i-1 enters aligned with its chord (|cross| < 0.03), align its end tangent with that chord.
+    for i in range(1, len(tan) - 1):
+        c_prev = float(tan[i - 1, 0] * d[i - 1, 1] - tan[i - 1, 1] * d[i - 1, 0])
+        c_bend = float(d[i - 1, 0] * d[i, 1] - d[i - 1, 1] * d[i, 0])
+        if abs(c_prev) < 0.03 and abs(c_bend) > 0.08:
+            tan[i] = d[i - 1]
     curve = CubicHermiteSpline(cum, pts, tan)
 
     def at(u):
@@ -155,11 +191,32 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0) -> np.ndarr
     off = float(-xy[k] @ np.array([-t0[1], t0[0]]))          # the ego's offset to the LEFT of it
     slope = math.tan(float(np.clip(-math.atan2(t0[1], t0[0]), -0.6, 0.6)))     # and how its heading differs
     rejoin = max(REJOIN_MIN_M, REJOIN_S * speed)
-    fine = np.arange(0.0, max(float(np.max(s)) * 1.25 + 5.0, 2.0), 0.1)
+    step_ds = 0.05 if d_rig > 0.0 else 0.1
+    fine = np.arange(0.0, max(float(np.max(s)) * 1.25 + 6.0, 2.0), step_ds)
     xy, g = at(s0 + fine)
     q = np.minimum(fine / rejoin, 1.0)
     fade = off * (1 - 3 * q ** 2 + 2 * q ** 3) + slope * rejoin * (q - 2 * q ** 2 + q ** 3)
     xy = xy + fade[:, None] * np.column_stack([-g[:, 1], g[:, 0]])
+    if d_rig > 0.0:
+        # Exact non-holonomic bicycle ODE: d(psi)/ds_c = sin(theta_c - psi) / d, psi(0) = 0
+        diffs = np.diff(xy, axis=0)
+        ds_c = np.hypot(diffs[:, 0], diffs[:, 1])
+        th_c = np.arctan2(diffs[:, 1], diffs[:, 0])
+        psi = np.zeros(len(xy), dtype=float)
+        cur = 0.0
+        for idx in range(len(ds_c)):
+            ds_i = float(ds_c[idx])
+            if ds_i > 1e-9:
+                th_i = float(th_c[idx])
+                k1 = math.sin(th_i - cur) / d_rig
+                mid_psi = cur + 0.5 * ds_i * k1
+                cur = cur + ds_i * math.sin(th_i - mid_psi) / d_rig
+            psi[idx + 1] = cur
+        xr = xy[:, 0] + d_rig - d_rig * np.cos(psi)
+        yr = xy[:, 1] - d_rig * np.sin(psi)
+        # Rear-axle arclength (info["speed"] is rear-axle speed)
+        along_r = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(xr), np.diff(yr)))])
+        return np.column_stack([np.interp(s, along_r, xr), np.interp(s, along_r, yr), np.interp(s, along_r, psi)])
     step = np.gradient(xy, axis=0)
     yaw = np.unwrap(np.arctan2(step[:, 1], step[:, 0]))
     along = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))])
@@ -476,6 +533,9 @@ def make_agent_class():
             self.alpasim_route: np.ndarray = np.zeros((0, 2))
             self._alpasim_plan = None                    # the plan in flight, and where it was issued
             self._alpasim_start: np.ndarray = np.zeros((1, 2))
+            self._alpasim_start_ahead: np.ndarray = np.array([[1.0, 0.0]])
+            self._alpasim_wz: float = 0.0
+            self._alpasim_prev_yaw: float | None = None
             self.alpasim_known: np.ndarray = np.zeros((0, 2))   # world points, every section sent so far
             self.alpasim_ahead: np.ndarray = np.zeros((0, 2))   # ... those still ahead
             self.alpasim_scene_input = None              # () -> dict, what the scene service needs at this step
@@ -552,12 +612,20 @@ def make_agent_class():
                 spd = 0.0
             if self._mode == "raw":
                 return to_rig(raw_poses(spd, **self._raw), d)
-            if self._mode == "plan" and self._plan_world is not None and not self._plan_done:
+            if self._mode == "plan" and self._plan_world is not None:
                 if self._plan_world is not self._alpasim_plan:       # a new plan starts where the ego is now
-                    self._alpasim_plan, self._alpasim_start = self._plan_world, np.array([[e["x"], e["y"]]])
+                    self._alpasim_plan = self._plan_world
+                    self._alpasim_start = np.array([[e["x"], e["y"]]])
+                    # Body-centre instantaneous velocity direction in ego frame is (v, d*wz) during a turn
+                    vx, vy = (spd, d * self._alpasim_wz) if spd > 1.0 else (1.0, 0.0)
+                    vn = math.hypot(vx, vy) or 1.0
+                    self._alpasim_start_ahead = geo.ego_to_world(
+                        (e["x"], e["y"]), e["yaw"], np.array([[vx / vn, vy / vn]])
+                    )
                 path = geo.world_to_ego((e["x"], e["y"]), e["yaw"], np.vstack([self._alpasim_start, self._plan_world]))
-                v = plan_speed(path[1:], self._plan_speed, self._plan_interval_s)
-                return to_rig(poses_along(path, speed_profile(spd, v, a0), spd), d)
+                start_tan = geo.world_to_ego((e["x"], e["y"]), e["yaw"], self._alpasim_start_ahead)[0] - path[0]
+                v = 0.0 if self._plan_done else plan_speed(path[1:], self._plan_speed, self._plan_interval_s)
+                return poses_along(path, speed_profile(spd, v, a0), spd, start_tan=start_tan, rig_offset_m=d)
             s = speed_profile(spd, 0.0, a0)
             return to_rig(np.column_stack([s, np.zeros_like(s), np.zeros_like(s)]), d)
 
@@ -611,6 +679,29 @@ def main(argv: List[str]) -> int:
         cfg["output_dir"] = str(out)
         cfg["ego"] = {"front_m": box.size_x / 2, "rear_m": box.size_x / 2, "half_width_m": box.size_y / 2}
         cfg["ego"] = {k: round(float(v), 3) for k, v in cfg["ego"].items()}
+        # Pin single-source PAI cameras to eliminate multi-camera stitch parallax (1.4-3.9 m on turns)
+        # and replace stitched CAM_BACK (which erased a 2.13 m blind corridor behind ego) with un-stitched
+        # CAM_BACK_LEFT and CAM_BACK_RIGHT whose 70-deg cones overlap past 180 deg with exact extrinsics.
+        alpa_cams: List[Dict[str, Any]] = []
+        source_pin = {
+            "CAM_FRONT": ["camera_front_wide_120fov"],
+            "CAM_FRONT_LEFT": ["camera_cross_left_120fov"],
+            "CAM_FRONT_RIGHT": ["camera_cross_right_120fov"],
+        }
+        for c in cfg["cameras"]:
+            cid = c["id"]
+            if cid == "CAM_BACK":
+                alpa_cams.append({"id": "CAM_BACK_LEFT", "x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0,
+                                  "yaw": -151.0, "width": 800, "height": 450, "fov": 70,
+                                  "sources": ["camera_rear_left_70fov"]})
+                alpa_cams.append({"id": "CAM_BACK_RIGHT", "x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, "pitch": 0.0,
+                                  "yaw": 151.0, "width": 800, "height": 450, "fov": 70,
+                                  "sources": ["camera_rear_right_70fov"]})
+            elif cid in source_pin:
+                alpa_cams.append({**c, "sources": source_pin[cid]})
+            else:
+                alpa_cams.append(c)
+        cfg["cameras"] = alpa_cams
         cfg["percept"]["cams"] = cfg["percept"]["cams"] or [c["id"] for c in cfg["cameras"]]
         cfg["cameras"] += [{"x": 0.0, "y": 0.0, "z": 0.0, "roll": 0.0, **c} for c in LIGHT_CAMERAS]
         views = RigViews(session.available_cameras, PAI_SOURCE_IDS, cfg["cameras"], d)
@@ -626,6 +717,10 @@ def main(argv: List[str]) -> int:
         step, done = 0, False
         while not done:
             x, y, yaw = (float(v) for v in info["ego_pose"])
+            if agent._alpasim_prev_yaw is not None:
+                dy = math.atan2(math.sin(yaw - agent._alpasim_prev_yaw), math.cos(yaw - agent._alpasim_prev_yaw))
+                agent._alpasim_wz = dy / STEP_S
+            agent._alpasim_prev_yaw = yaw
             agent.alpasim_pose = {"x": x + d * math.cos(yaw), "y": -(y + d * math.sin(yaw)), "yaw": -math.degrees(yaw)}
             route = np.asarray(info["route_xy"], float).reshape(-1, 2)
             agent.alpasim_route = route[np.isfinite(route).all(axis=1)] - [d, 0.0]
