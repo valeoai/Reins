@@ -51,6 +51,7 @@ args = tc.get("args") if isinstance(tc, dict) else {}
 if not isinstance(args, dict):
     args = {}
 ok = name in ALLOWED
+reason = "only the carla MCP tools are allowed"
 if name == "read_file":
     if "Path" in args and "path" in args:
         ok = False
@@ -60,7 +61,8 @@ if name == "read_file":
             if not isinstance(raw, str) or not raw:
                 ok = False
             else:
-                target = Path(raw).resolve()
+                raw_path = Path(raw)
+                target = raw_path.resolve()
                 if BRAIN:
                     try:
                         ok = bool(OFFLOAD.fullmatch(target.relative_to(Path(BRAIN).resolve()).as_posix()))
@@ -81,10 +83,13 @@ if name == "read_file":
                                 ok = str(target) in allowed_imgs
                         except OSError:
                             pass
+                if (not ok and target.suffix.lower() in IMAGE_EXTS
+                        and not raw_path.is_symlink() and not target.is_symlink() and not target.exists()):
+                    reason = ("read_file denied: image path does not exist or is not in allowlist; "
+                              "check exact path from probe/run_script output")
         except (OSError, ValueError, TypeError):
             ok = False
-print(json.dumps({"decision": "allow"} if ok else
-                 {"decision": "deny", "reason": "only the carla MCP tools are allowed"}))
+print(json.dumps({"decision": "allow"} if ok else {"decision": "deny", "reason": reason}))
 '''
 
 
@@ -122,6 +127,23 @@ def read_file_ok(raw, brain, code_dir=None, image_allowlist=None):
 
 def offload_ok(raw, brain):
     return read_file_ok(raw, brain)
+
+
+def _missing_image_path(raw) -> bool:
+    """True when `raw` names a nonexistent image file (not a symlink): a harmless path typo
+    that PreToolUse denies cleanly rather than an isolation escape."""
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        raw_path = Path(raw)
+        if raw_path.is_symlink():
+            return False
+        target = raw_path.resolve()
+        if target.suffix.lower() not in IMAGE_EXTS:
+            return False
+        return not target.is_symlink() and not target.exists()
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def strip_header(text):
@@ -263,6 +285,8 @@ class Gemini(Agent):
             else:
                 raw = args.get("Path") if "Path" in args else args.get("path", "")
                 allowed_extra = read_file_ok(raw, self.brain, self.code_dir, self.image_allowlist)
+                if not allowed_extra and not ok and _missing_image_path(raw):
+                    allowed_extra = True
             yield Event("read_file", args, text="" if is_done else None, ok=ok, allowed_extra=allowed_extra)
             return
 

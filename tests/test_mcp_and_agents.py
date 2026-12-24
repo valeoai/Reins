@@ -340,6 +340,26 @@ def test_gemini_events_hook_and_offloads(tmp_path, monkeypatch):
     assert not list(a.events(step("read_file", {"Path": bad})))[0].allowed_extra
     assert not list(a.events(step("read_file", {"Path": ok_path, "path": bad})))[0].allowed_extra
 
+    # Harmless path typo to a nonexistent image does not trigger IsolationError before/after hook denial,
+    # while an existing unallowlisted image, a symlink, a successful DONE, or dual keys still fail isolation.
+    typo_img = str(tmp_path / "clipgt-typo-missing" / "frames" / "frame_00010" / "CAM_FRONT.jpg")
+    assert list(a.events(step("read_file", {"Path": typo_img}, "", state="ACTIVE")))[0].allowed_extra
+    assert list(a.events(step("read_file", {"Path": typo_img}, "", state="DENIED")))[0].allowed_extra
+    assert list(a.events(step("read_file", {"Path": typo_img}, "", state="ERROR", error="denied")))[0].allowed_extra
+    assert not list(a.events(step("read_file", {"Path": typo_img}, "", state="DONE")))[0].allowed_extra
+    assert not list(a.events(step("read_file", {"Path": typo_img, "path": typo_img}, "", state="ACTIVE")))[0].allowed_extra
+    existing_img = tmp_path / "unreturned.jpg"
+    existing_img.write_bytes(b"img")
+    assert not list(a.events(step("read_file", {"Path": str(existing_img)}, "", state="ACTIVE")))[0].allowed_extra
+    broken_link = tmp_path / "broken_link.png"
+    broken_link.symlink_to(tmp_path / "does_not_exist.png")
+    assert not list(a.events(step("read_file", {"Path": str(broken_link)}, "", state="ACTIVE")))[0].allowed_extra
+    p_typo = subprocess.run([sys.executable, str(hook_script)],
+                            input=json.dumps({"toolCall": {"name": "read_file", "args": {"Path": typo_img}}}),
+                            capture_output=True, text=True, check=True)
+    typo_res = json.loads(p_typo.stdout)
+    assert typo_res["decision"] == "deny" and "does not exist" in typo_res["reason"]
+
     # environment() does not add "/" to PATH when agy is missing
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr("shutil.which", lambda _exe: None)
