@@ -44,7 +44,11 @@ DOCS = {
     "map_first_guide": REPO / "prompts/map_first_guide.md",  # compact map-first guide (REINS_TOKOPT compact_docs)
 }
 TOOLS = ("probe", "read", "write_script", "run_script")
+TOOLS_WITH_MISSION_LOG = (*TOOLS, "write_mission_log")
 PREFLIGHT_TOOLS = ("probe", "read")
+MISSION_LOG_FILE = "mission_log.md"
+MAX_MISSION_LOG_BYTES = 4_000
+ADVANCING_COMMANDS = frozenset({"apply_plan", "set_control", "hold", "tick", "run_until_frame", "run_until_event"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 # probe arguments attach=true: the small views map-first drivers open most
 ATTACH_DEFAULT = ("CAM_FRONT", "CAM_BACK", "TFV6_1", "TFV6_3")
@@ -158,13 +162,44 @@ def _run_confined_script(argv, env, cwd, timeout_s: float = 125.0):
 
 
 class DriverTools:
-    def __init__(self, session: Path, addr: str, code: Path, perception: str = "", preflight=False):
+    def __init__(self, session: Path, addr: str, code: Path, perception: str = "", preflight=False,
+                 mission_log: bool = False, max_context: int = 0, context_file: Path | None = None,
+                 initial_percept: Path | None = None, step_state: Path | None = None,
+                 image_allowlist: Path | None = None):
         self.frames = (session / "frames").resolve()
         self.addr = addr
         self.code = code.resolve()
         self.perception = perception
         self.preflight = preflight
+        self.mission_log = mission_log
+        self.max_context = max_context
+        self.context_file = context_file
+        self.step_state = step_state
+        self.image_allowlist = image_allowlist
+        self.advances = 0
+        self.tick_done = False
+        self.advance_history = []
         self.artifacts = set()
+        if initial_percept is not None and initial_percept.is_file():
+            self.remember(json.loads(initial_percept.read_text()))
+        elif self.image_allowlist is not None:
+            self._sync_image_allowlist()
+
+    def _current_context(self) -> int:
+        if self.context_file is None or not self.context_file.is_file():
+            return 0
+        try:
+            return int(self.context_file.read_text().strip())
+        except (OSError, ValueError):
+            return 0
+
+    def _sync_image_allowlist(self) -> None:
+        if self.image_allowlist is None or self.preflight:
+            return
+        imgs = sorted(str(p) for p in self.artifacts if p.suffix.lower() in IMAGE_TYPES)
+        tmp = self.image_allowlist.with_suffix(".tmp")
+        tmp.write_text("\n".join(imgs) + ("\n" if imgs else ""))
+        os.replace(tmp, self.image_allowlist)
 
     def tools(self):
         tools = [
@@ -185,6 +220,13 @@ class DriverTools:
                      "arguments. The script can read frames and use the configured perception service.",
                      {"path": TEXT, "args": ARRAY}, ["path"]),
             ])
+            if self.mission_log:
+                tools.append(
+                    tool("write_mission_log", "Overwrite mission_log.md with a compact structured handoff "
+                         "(<= 2 KB / ~35 lines; hard max 4 KB) for the next spawned agent: maneuver, "
+                         "tracked actors/speeds, signals/zones, notes, and next check.",
+                         {"content": TEXT}, ["content"])
+                )
         return tools
 
     def remember(self, reply):
@@ -198,10 +240,13 @@ class DriverTools:
         if "dump" in reply:
             dump = reply["dump"]
             paths.extend(Path(p) for p in [dump["state"], dump["bev"], *dump["cameras"]])
+        before = len(self.artifacts)
         for path in paths:
             resolved = path.resolve()
             if self.frames in resolved.parents:
                 self.artifacts.add(resolved)
+        if self.image_allowlist is not None and len(self.artifacts) != before:
+            self._sync_image_allowlist()
 
     def attachments(self, reply, attach):
         """`attach` on a probe call: the reply's own camera images come back with it, so looking costs no extra step.
@@ -253,12 +298,43 @@ class DriverTools:
                 raise ValueError("arguments must be an object without a cmd field")
             arguments = dict(arguments)
             attach = arguments.pop("attach", None)    # handled here, never sent to the daemon
+            if self.tick_done and command in ADVANCING_COMMANDS:
+                raise PermissionError(
+                    "context limit reached for this spawn; save mission_log.md and end your turn"
+                )
             client = ProbeClient(self.addr)
             try:
                 reply = client.call(command, **arguments)
             finally:
                 client.close()
             self.remember(reply)
+            if self.mission_log and reply.get("ok") and "result" in reply:
+                self.advances += 1
+                self.advance_history.append({
+                    "command": command,
+                    "arguments": arguments,
+                    "result": reply.get("result"),
+                    "status": reply.get("status"),
+                })
+                if self.step_state is not None:
+                    tmp_st = self.step_state.with_suffix(".tmp")
+                    tmp_st.write_text(json.dumps({
+                        "advances": self.advances,
+                        "command": command,
+                        "arguments": arguments,
+                        "reply": reply,
+                        "history": self.advance_history,
+                    }))
+                    os.replace(tmp_st, self.step_state)
+                if (reply.get("result") or {}).get("reason") != "route_end":
+                    if self.max_context and self._current_context() >= self.max_context:
+                        self.tick_done = True
+                        attach = None  # closing spawn does not need next look's attached images
+                        reply = {
+                            **reply,
+                            "_reins_tick_done": True,
+                            "_reins_handoff": "Context limit reached. Call write_mission_log now (<= 2 KB) with your compact handoff and end your turn.",
+                        }
             # A map-first session's text map is laid out in lines: send it as text, not inside the JSON.
             rows = reply.pop("map", None) if isinstance(reply.get("map"), list) else None
             out = content(json.dumps(reply, separators=(",", ":"))) + (content("\n".join(rows)) if rows else [])
@@ -319,6 +395,15 @@ class DriverTools:
             if rc:
                 raise ValueError(output or f"code runner exited {rc}")
             return content(output)
+        if name == "write_mission_log" and self.mission_log and not self.preflight:
+            body = args.get("content")
+            if not isinstance(body, str):
+                raise ValueError("content must be a string")
+            size = len(body.encode("utf-8"))
+            if size > MAX_MISSION_LOG_BYTES:
+                raise ValueError(f"mission log too large ({size} bytes; max {MAX_MISSION_LOG_BYTES} bytes)")
+            (self.code / MISSION_LOG_FILE).write_text(body)
+            return content(f"Mission log saved ({size} bytes)")
         raise PermissionError("tool unavailable")
 
 
@@ -397,13 +482,27 @@ def serve(driver, stdin=sys.stdin, stdout=sys.stdout):
         print(json.dumps(reply), file=stdout, flush=True)
 
 
-def command(session, addr, code, perception="", preflight=False):
+def command(session, addr, code, perception="", preflight=False, mission_log: bool = False,
+            max_context: int = 0, context_file: Path | None = None, initial_percept: Path | None = None,
+            step_state: Path | None = None, image_allowlist: Path | None = None):
     """argv (after the interpreter) that starts this server for a session."""
     argv = ["-m", "reins.mcp_server", str(session), addr, "--code", str(code)]
     if perception:
         argv.extend(["--perception", perception])
     if preflight:
         argv.append("--preflight")
+    if mission_log:
+        argv.append("--mission-log")
+    if max_context:
+        argv.extend(["--max-context", str(max_context)])
+    if context_file is not None:
+        argv.extend(["--context-file", str(context_file)])
+    if initial_percept is not None:
+        argv.extend(["--initial-percept", str(initial_percept)])
+    if step_state is not None:
+        argv.extend(["--step-state", str(step_state)])
+    if image_allowlist is not None:
+        argv.extend(["--image-allowlist", str(image_allowlist)])
     return argv
 
 
@@ -501,8 +600,17 @@ def main():
     parser.add_argument("--code", type=Path, required=True)
     parser.add_argument("--perception", default="")
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--mission-log", action="store_true")
+    parser.add_argument("--max-context", type=int, default=0)
+    parser.add_argument("--context-file", type=Path, default=None)
+    parser.add_argument("--initial-percept", type=Path, default=None)
+    parser.add_argument("--step-state", type=Path, default=None)
+    parser.add_argument("--image-allowlist", type=Path, default=None)
     args = parser.parse_args()
-    serve(DriverTools(args.session, args.addr, args.code, args.perception, args.preflight))
+    serve(DriverTools(args.session, args.addr, args.code, args.perception, args.preflight,
+                      mission_log=args.mission_log, max_context=args.max_context,
+                      context_file=args.context_file, initial_percept=args.initial_percept,
+                      step_state=args.step_state, image_allowlist=args.image_allowlist))
 
 
 if __name__ == "__main__":

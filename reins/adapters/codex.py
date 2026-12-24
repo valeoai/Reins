@@ -32,7 +32,7 @@ def codex_path(executable):
 class Codex(Agent):
     name = "codex"
     cli = "codex"
-    tool_names = {t: "carla." + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: "carla." + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
 
     def logged_in(self):
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -144,4 +144,25 @@ PYTHONDONTWRITEBYTECODE = "1"
         item = row.get("item")
         if isinstance(item, dict) and row.get("type") == "item.completed" and item.get("type") == "agent_message":
             return item.get("text")
+        return None
+
+    def usage(self, row):
+        if row.get("type") == "turn.completed":
+            u = row.get("usage")
+            if isinstance(u, dict) and u:
+                return {
+                    "input_tokens": int(u.get("input_tokens", 0) or 0),
+                    "cached_input_tokens": int(u.get("cached_input_tokens", 0) or 0),
+                    "output_tokens": int(u.get("output_tokens", 0) or 0),
+                    "reasoning_output_tokens": int(u.get("reasoning_output_tokens", 0) or 0),
+                }
+        return None
+
+    def context_tokens(self, row):
+        if row.get("type") == "turn.completed":
+            u = row.get("usage")
+            if isinstance(u, dict):
+                ctx = int(u.get("input_tokens", 0) or 0)
+                if ctx > 0:
+                    return ctx
         return None

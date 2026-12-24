@@ -247,3 +247,129 @@ def test_alpasim_compact_light_and_relay_draft_fastpath(tmp_path):
     layer.after_ask({"cmd": "apply_plan"}, {"ok": True, "frames_dir": str(fdir), "observe": {"step": 40, "sim_time": 2.0, "legend": "L"}})
     assert "legend" not in reply["observe"] or (tmp_path / "maps" / "step_00040.txt").is_file()
     assert "CHECKED: CAM_FRONT: clear" in (tmp_path / "maps" / "step_00040.txt").read_text()
+
+
+def test_tokopt_preset_e_and_max_context_parsing():
+    e = tokopt.parse({"REINS_TOKOPT": "E"})
+    assert e.active and e.max_context_tokens == tokopt.DEFAULT_MAX_CONTEXT_TOKENS and e.direct_read
+    assert e.compact_docs and e.draft_fastpath and e.compact_map
+    custom = tokopt.parse({"REINS_TOKOPT": "B,max_context=75000,direct_read"})
+    assert custom.max_context_tokens == 75_000 and custom.direct_read
+    env_only = tokopt.parse({"REINS_MAX_CONTEXT": "60000"})
+    assert env_only.active and env_only.max_context_tokens == 60_000
+
+
+def test_gemini_allowlist_direct_read_and_hook_isolation(tmp_path):
+    import subprocess, sys
+    from reins import adapters as agents, mcp_server
+
+    session = tmp_path / "session"
+    frames = session / "frames" / "frame_00000"
+    frames.mkdir(parents=True)
+    code = tmp_path / "code"
+    code.mkdir()
+    returned_jpg = frames / "CAM_FRONT.jpg"
+    unreturned_jpg = frames / "UNRETURNED.jpg"
+    returned_jpg.write_bytes(b"jpg")
+    unreturned_jpg.write_bytes(b"jpg")
+    code_png = code / "overlay.png"
+    code_py = code / "refine.py"
+    code_png.write_bytes(b"png")
+    code_py.write_text("print(1)\n")
+    secret = session / "session.json"
+    secret.write_text('{"secret": 1}')
+
+    allowlist = tmp_path / "image_allowlist.txt"
+    dt = mcp_server.DriverTools(session, "127.0.0.1:1", code, image_allowlist=allowlist)
+    dt.remember({"frames_dir": str(frames), "files": ["CAM_FRONT.jpg"]})
+
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    g = agents.get("gemini")
+    argv = mcp_server.command(session, "127.0.0.1:1", code, image_allowlist=allowlist)
+    g.prepare(home, work, argv, mcp_server.TOOLS_WITH_MISSION_LOG)
+
+    hook = home / "pre_tool_hook.py"
+    checks = [
+        (str(returned_jpg), "allow"),
+        (str(code_png), "allow"),
+        (str(unreturned_jpg), "deny"),
+        (str(code_py), "deny"),
+        (str(secret), "deny"),
+    ]
+    for path, expected in checks:
+        p = subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps({"toolCall": {"name": "read_file", "args": {"Path": path}}}),
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(p.stdout)["decision"] == expected, f"{path}: expected {expected}"
+
+    # Verify Gemini adapter events() agrees with hook on every case
+    for path, expected in checks:
+        ev = list(g.events({"event": "step_update", "step_update": {
+            "step_type": "tool", "state": "DONE", "tool_name": "read_file",
+            "tool_info": {"parameters": {"Path": path}},
+        }}))[0]
+        assert ev.allowed_extra is (expected == "allow"), f"events() mismatch for {path}"
+
+    # Verify usage() and context_tokens() for all 3 adapters
+    assert g.context_tokens({"event": "step_update", "step_update": {
+        "step_type": "agent_response", "state": "DONE",
+        "usage": {"input_tokens": 5000, "cache_read_tokens": 80000},
+    }}) == 85000
+    assert g.usage({"event": "result", "result": {"usage": {"input_tokens": 5000, "output_tokens": 200}}}) == {
+        "input_tokens": 5000, "output_tokens": 200
+    }
+    cl = agents.get("claude")
+    assert cl.context_tokens({"type": "assistant", "message": {"usage": {"input_tokens": 100, "cache_read_input_tokens": 900}}}) == 1000
+    cx = agents.get("codex")
+    assert cx.context_tokens({"type": "turn.completed", "usage": {"input_tokens": 42000, "cached_input_tokens": 40000}}) == 42000
+
+
+def test_mcp_max_context_mission_log_and_chunked_prompt(tmp_path):
+    from reins import adapters as agents, mcp_server, prompt as prompt_mod
+    from reins.fake_probe import FakeProbe
+
+    fake = FakeProbe()
+    try:
+        session = tmp_path / "session"
+        (session / "frames").mkdir(parents=True)
+        code = tmp_path / "code"
+        code.mkdir()
+        ctx_file = tmp_path / "ctx.txt"
+        ctx_file.write_text("95000")
+        step_state = tmp_path / "step_state.json"
+
+        dt = mcp_server.DriverTools(
+            session, fake.addr, code,
+            mission_log=True, max_context=90_000, context_file=ctx_file, step_state=step_state,
+        )
+        tool_names = {t["name"] for t in dt.tools()}
+        assert "write_mission_log" in tool_names
+
+        # Oversized mission log rejected; valid mission log written
+        with pytest.raises(ValueError):
+            dt.call("write_mission_log", {"content": "x" * (mcp_server.MAX_MISSION_LOG_BYTES + 1)})
+        res = dt.call("write_mission_log", {"content": "## Maneuver\nCruising straight.\n"})
+        assert "saved" in res[0]["text"]
+        assert (code / "mission_log.md").read_text().startswith("## Maneuver")
+
+        # Prompt builders format direct_read & draft map cleanly
+        g = agents.get("gemini")
+        e = tokopt.parse({"REINS_TOKOPT": "E"})
+        feats = {"stop_zones": True, "tfv6": True, "flexfuser": False, "tracks": True, "lidar": False}
+        p1 = prompt_mod.build_map_stateless_prefix(g, "Bench2Drive", "sensors", map_first=feats, tokopt=e, max_context=90_000)
+        p2 = prompt_mod.build_map_continuation_prefix(g, "Bench2Drive", "sensors", map_first=feats, tokopt=e, max_context=90_000)
+        assert "DIRECTLY with `read_file`" in p1 and "attach: true" not in p1.split("do NOT pass `attach: true`")[0]
+        assert len(p2) < len(p1) or "continuing" in p2
+        full, suffix = prompt_mod.build_map_stateless_tick(
+            p2, 1,
+            {"ok": True, "status": {"step": 120, "ticks_left": 3880}, "frames_dir": "/tmp/f", "files": ["CAM_FRONT.jpg"], "map": ["MAP step=120 DRAFT", "ROAD: lane 1"]},
+            "## Maneuver\nStraight", [], ["refine.py"], code_dir=str(code),
+        )
+        assert "MAP step=120 DRAFT" in suffix and '"map"' not in suffix
+    finally:
+        fake.close()

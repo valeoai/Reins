@@ -34,7 +34,7 @@ from typing import Any, Dict, Optional
 
 from reins import adapters as agents, prompt, tokopt
 from reins.client import ProbeClient
-from reins.drive import IsolationError, drive
+from reins.drive import IsolationError, drive, drive_stateless
 from reins.hpc_mailbox import NAME
 
 _TRACKED_ENV = (
@@ -42,7 +42,7 @@ _TRACKED_ENV = (
     "CODE_FULL_RES", "PRIV_EXTRAS", "INFO_EXTRAS", "GT_DENSE",
     "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "TM_PORT",
     "AGENT_MAX_TICKS", "SIM_RECORD", "RECORD_CAMERA_EVERY",
-    "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "REINS_AUTOCOMPACT", "REINS_TOKOPT",
+    "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "REINS_AUTOCOMPACT", "REINS_MAX_CONTEXT", "REINS_TOKOPT",
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -482,16 +482,38 @@ def main(argv=None):
             install_map_library(code / "lib", **features, compact_docs=tok.compact_docs)
             meta["map_first"] = {**map_cfg, "perception_addr": service, "map_lib_sha256": tree_sha256(code / "lib")}
         body = yaml_ego(session / "config.yaml") if alpasim else None
-        text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
-                            cfg["bev"] and not map_first, cfg["track"] == "privileged", alpasim_body=body,
-                            map_first=features, tokopt=tok if map_first else None)
+        direct_read = bool(map_first and tok.direct_read and agent.name == "gemini")
+        use_chunked = bool(map_first and tok.max_context_tokens > 0)
+        if use_chunked:
+            text = prompt.build_map_stateless_prefix(
+                agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
+                cfg["bev"] and not map_first, cfg["track"] == "privileged", alpasim_body=body,
+                map_first=features, tokopt=tok, max_context=tok.max_context_tokens,
+            )
+            cont_text = prompt.build_map_continuation_prefix(
+                agent, LEADERBOARD[a.benchmark], cfg["track"], alpasim_body=body,
+                map_first=features, tokopt=tok, max_context=tok.max_context_tokens,
+            )
+        else:
+            text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
+                                cfg["bev"] and not map_first, cfg["track"] == "privileged", alpasim_body=body,
+                                map_first=features, tokopt=tok if map_first else None)
+            cont_text = ""
         (session / "prompt.txt").write_text(text)
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
         confinement_check(session, code, perception, alpasim=alpasim) or abort("the code tool is not confined")
         if map_first:
             service_hidden(session, code, service, perception) or abort("map-first: the driver's scripts can reach the perception service")
         try:
-            rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
+            if use_chunked:
+                rc = drive_stateless(
+                    agent, session, addr, code, perception, a.model, a.effort,
+                    text, continuation_prefix=cont_text, max_context=tok.max_context_tokens,
+                    direct_read=direct_read,
+                )
+            else:
+                rc = drive(agent, session, addr, code, perception, a.model, a.effort, text,
+                           direct_read=direct_read)
         except IsolationError as e:
             meta = json.loads((session / "driver.json").read_text())
             meta["isolation"] = f"failed: {e}"

@@ -125,6 +125,13 @@ MAP_ATTACH_SELECTIVE = """Pass `attach` on `percept` and driving commands with `
 `zoom.crop(...)` for distant lights/signs rather than opening whole full-res frames.
 """
 
+MAP_DIRECT_READ_GEMINI = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
+`<frames_dir>/CAM_BACK.jpg`, `<frames_dir>/TFV6_1.jpg`, `<frames_dir>/TFV6_3.jpg`) and any
+PNG/JPEG plots saved in your code directory (`<code_dir>/*.png`) DIRECTLY with `read_file` in one
+step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}). Use {read}
+only for text docs (`map_first_guide`, `lib/README.md`, `.py`/`.md`/`.json`).
+"""
+
 MAP_DRAFT_FASTPATH = """Fast path when the draft needs NO edits: after inspecting the camera images, skip
 {run_script} and pass `map: "draft"` and `checked: "<views opened, what you found>"` directly on
 `apply_plan`, `hold`, or `crossing`. When edits ARE needed (move/add/drop/change/lanes/light), run
@@ -180,7 +187,9 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
         )
         if tok.codex_yield and agent.name == "codex":
             text += "\n" + MAP_CODEX_YIELD
-        if tok.attach:
+        if tok.direct_read and agent.name == "gemini":
+            text += "\n" + MAP_DIRECT_READ_GEMINI.format(read=n["read"])
+        elif tok.attach:
             text += "\n" + (MAP_ATTACH_SELECTIVE if tok.selective_cams else MAP_ATTACH.format(read=n["read"]))
         if tok.draft_fastpath:
             text += "\n" + MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
@@ -211,7 +220,9 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
             text += MAP_ALPASIM
         if tok.codex_yield and agent.name == "codex":
             text += MAP_CODEX_YIELD
-        if tok.attach:
+        if tok.direct_read and agent.name == "gemini":
+            text += MAP_DIRECT_READ_GEMINI.format(read=n["read"])
+        elif tok.attach:
             text += MAP_ATTACH_SELECTIVE if tok.selective_cams else MAP_ATTACH.format(read=n["read"])
         if tok.draft_fastpath:
             text += MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
@@ -224,3 +235,134 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
         if map_first["lidar"]:
             text += MAP_LIDAR
     return text
+
+
+MAP_CHUNKED_SPAWN1_NOTE = """
+## Chunked-Context Mode (adaptive reset at ~{max_ctx_k}k tokens)
+- **Pre-fetched percept:** The current paused step's `percept` JSON and fresh draft text map are ALREADY
+  attached at the bottom of this prompt — do NOT call `percept` again for this step.
+- **Drive continuously** with `apply_plan(..., percept=true)` / `hold(..., percept=true)` until either
+  `route_end` or the harness returns `_reins_tick_done: true` (when context reaches ~{max_ctx_k}k tokens).
+- **Compact handoff (`mission_log.md`, <= 2 KB):** Do NOT call `{write_mission_log}` on intermediate
+  decisions. When `_reins_tick_done: true` is returned, call `{write_mission_log}` ONCE with terse
+  bullets (`## Maneuver`, `## Tracked Actors`, `## Signals & Zones`, `## Notes`, `## Next Check`),
+  then end your turn without issuing another driving command.
+"""
+
+MAP_CHUNKED_CONTINUATION = """You are continuing a CARLA {leaderboard} benchmark run on the {track} track
+(map-first session, adaptive chunked-context mode resetting at ~{max_ctx_k}k tokens). You drove the
+previous chunk moments ago; your persistent code dir, `mission_log.md`, last 3 decisions, and the
+current paused step's `percept` JSON + fresh draft text map are all attached below.
+
+## Quick Reference (full docs were read on Spawn #1; still readable via {read} if ever needed)
+- **Tools:** {probe} (one command/call; every driving command needs `why` starting with
+  `Q1:n/y Q2:n/y Q3:n/y Q4:n/y Q5:n/y` + map evidence), {read} (docs/text), {write_script},
+  {run_script}, {write_mission_log} (<= 2 KB compact handoff, hard max 4 KB). {only}
+- **Ego frame & body:** `fwd` ahead, `left` left (`-` right); body `+2.44 m` front, `-2.45 m` rear,
+  `±0.92 m` half-width. Object spans/gaps on the map are already body-to-body.
+- **Q1–Q5 speed rule:** Q1 urban/near junction (<= 7 m/s) · Q2 follow lead (`4 + 0.25*v` m) ·
+  Q3 red/amber for YOUR lane or owed stop sign (`stop_at=Z1` or `<m>`) · Q4 path conflict in 2 s (stop) ·
+  Q5 stationary blockage with ~64 m oncoming clear (overtake <= 11 m/s; Q4 still applies). Avoid
+  `[5.0, 6.7]` m/s hunt band (use `4.9` or `6.8`). Short bursts `<= 20` ticks when any of Q2–Q4 is yes.
+- **Workflow:** Do NOT re-read static docs or re-call `percept` for the pre-fetched step below.
+  Inspect cameras, refine with `lib/textmap.py` if needed (or pass `map: "draft"` + `checked` if no
+  edits needed), then drive continuously with `percept: true` until `route_end` (write the standard
+  `< 450`-word debrief) or `_reins_tick_done: true` (call `{write_mission_log}` ONCE and end turn).
+"""
+
+
+def build_map_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
+                               bev=False, privileged=False, alpasim_body=None, map_first=None,
+                               tokopt=None, max_context: int = 90_000) -> str:
+    """Spawn #1 map-first prompt with adaptive chunked-context instructions."""
+    base = build(agent, leaderboard, track, perception_addr, library, bev, privileged,
+                 alpasim_body=alpasim_body, map_first=map_first, tokopt=tokopt)
+    n = agent.tool_names
+    return base + MAP_CHUNKED_SPAWN1_NOTE.format(
+        max_ctx_k=max(1, max_context // 1000),
+        write_mission_log=n["write_mission_log"],
+    )
+
+
+def build_map_continuation_prefix(agent, leaderboard: str, track: str, alpasim_body=None,
+                                  map_first=None, tokopt=None, max_context: int = 90_000) -> str:
+    """Slim Spawn #2+ continuation prefix for map-first chunked-context mode."""
+    n = agent.tool_names
+    only = agent.prompt_note or "Use only the carla tools."
+    tok = tokopt if (map_first is not None and tokopt is not None) else _tokopt.TokOpt()
+    text = MAP_CHUNKED_CONTINUATION.format(
+        leaderboard=leaderboard, track=track, max_ctx_k=max(1, max_context // 1000),
+        probe=n["probe"], read=n["read"], write_script=n["write_script"],
+        run_script=n["run_script"], write_mission_log=n["write_mission_log"], only=only,
+    )
+    if alpasim_body:
+        text += ALPASIM.format(**alpasim_body)
+        text += MAP_ALPASIM
+    if tok.codex_yield and agent.name == "codex":
+        text += "\n" + MAP_CODEX_YIELD
+    if tok.direct_read and agent.name == "gemini":
+        text += "\n" + MAP_DIRECT_READ_GEMINI.format(read=n["read"])
+    elif tok.attach:
+        text += "\n" + (MAP_ATTACH_SELECTIVE if tok.selective_cams else MAP_ATTACH.format(read=n["read"]))
+    if tok.draft_fastpath:
+        text += "\n" + MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
+    if map_first and map_first.get("stop_zones"):
+        text += "\n" + (MAP_STOP_ZONES if map_first.get("tfv6") else MAP_STOP_AT)
+    if map_first and map_first.get("tracks"):
+        text += MAP_TRACKS
+    if map_first and map_first.get("lidar"):
+        text += MAP_LIDAR
+    return text
+
+
+def _format_history_lines(history: list) -> str:
+    if not history:
+        return "(first decision of the route)"
+    lines = []
+    for h in history[-3:]:
+        cmd = h.get("command", "?")
+        args = h.get("arguments") or {}
+        res = h.get("result") or {}
+        st = h.get("status") or {}
+        rt = st.get("route") or {}
+        spd = st.get("speed_mps")
+        lat = rt.get("lateral_offset_m")
+        rem = rt.get("distance_remaining_m")
+        why = str(args.get("why") or "").replace("\n", " ")[:180]
+        tgt = f" tgt_v={args['target_speed']}" if "target_speed" in args else ""
+        lines.append(
+            f"- {cmd}{tgt} req_ticks={args.get('ticks', '?')} -> adv={res.get('ticks_advanced', '?')} "
+            f"({res.get('reason', '?')}), end_step={st.get('step', '?')}, v={spd} m/s, "
+            f"lat={lat} m, rem={rem} m | why: {why}"
+        )
+    return "\n".join(lines)
+
+
+def build_map_stateless_tick(prefix: str, spawn_idx: int, percept_reply: dict, mission_log: str,
+                             recent_history: list, code_files: list, code_dir: str = "",
+                             reminder: str = "") -> tuple:
+    """Build (full_prompt, dynamic_suffix) for one map-first chunk spawn."""
+    import json
+    reply_copy = dict(percept_reply)
+    rows = reply_copy.pop("map", None) if isinstance(reply_copy.get("map"), list) else None
+    status = reply_copy.get("status") or {}
+    step = status.get("step", "?")
+    ticks_left = status.get("ticks_left", "?")
+    code_hdr = f"## Persistent Code Directory Files{f' ({code_dir})' if code_dir else ''}\n"
+    parts = [
+        f"\n---\n# Current Spawn State (Spawn #{spawn_idx + 1}, sim step {step}, ticks_left={ticks_left})\n",
+        code_hdr + (", ".join(code_files) if code_files else "(none yet)"),
+        "## Recent Decisions & Kinematic Outcomes (last 3)\n" + _format_history_lines(recent_history),
+        "## Mission Log (mission_log.md from previous spawn)\n" + (
+            mission_log.strip() if mission_log.strip() else "(empty — first spawn of the route)"
+        ),
+        "## Current Pre-fetched Percept (already called at this paused step)\n```json\n"
+        + json.dumps(reply_copy, separators=(",", ":")) + "\n```",
+    ]
+    if rows:
+        parts.append("## Current Draft Text Map (already built for this paused step)\n```\n"
+                     + "\n".join(rows) + "\n```")
+    if reminder:
+        parts.append(f"## IMPORTANT\n{reminder}")
+    suffix = "\n\n".join(parts) + "\n"
+    return prefix + suffix, suffix

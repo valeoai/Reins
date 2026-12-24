@@ -30,12 +30,16 @@ AUTH_FILES = (
     "antigravity_state.pbtxt",
 )
 OFFLOAD_RE = re.compile(r"^[^/]+/\.system_generated/steps/\d+/(?:media_\d+\.(?:jpg|jpeg|png)|output\.txt)$")
+IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png"})
 _ERROR_STATES = frozenset({"ERROR", "FAILED", "DENIED", "CANCELLED"})
 
 HOOK = r'''import json, re, sys
 from pathlib import Path
 ALLOWED = set(%(allowed)s)
 BRAIN = %(brain)s
+CODE_DIR = %(code_dir)s
+ALLOWLIST = %(allowlist)s
+IMAGE_EXTS = {".jpg", ".jpeg", ".png"}
 OFFLOAD = re.compile(%(pattern)s)
 try:
     payload = json.load(sys.stdin)
@@ -47,7 +51,7 @@ args = tc.get("args") if isinstance(tc, dict) else {}
 if not isinstance(args, dict):
     args = {}
 ok = name in ALLOWED
-if name == "read_file" and BRAIN:
+if name == "read_file":
     if "Path" in args and "path" in args:
         ok = False
     else:
@@ -56,8 +60,27 @@ if name == "read_file" and BRAIN:
             if not isinstance(raw, str) or not raw:
                 ok = False
             else:
-                ok = bool(OFFLOAD.fullmatch(Path(raw).resolve()
-                                            .relative_to(Path(BRAIN).resolve()).as_posix()))
+                target = Path(raw).resolve()
+                if BRAIN:
+                    try:
+                        ok = bool(OFFLOAD.fullmatch(target.relative_to(Path(BRAIN).resolve()).as_posix()))
+                    except ValueError:
+                        ok = False
+                if not ok and target.suffix.lower() in IMAGE_EXTS:
+                    if CODE_DIR:
+                        try:
+                            if Path(CODE_DIR).resolve() in target.parents:
+                                ok = True
+                        except OSError:
+                            pass
+                    if not ok and ALLOWLIST:
+                        try:
+                            p = Path(ALLOWLIST)
+                            if p.is_file():
+                                allowed_imgs = {ln.strip() for ln in p.read_text().splitlines() if ln.strip()}
+                                ok = str(target) in allowed_imgs
+                        except OSError:
+                            pass
         except (OSError, ValueError, TypeError):
             ok = False
 print(json.dumps({"decision": "allow"} if ok else
@@ -65,13 +88,40 @@ print(json.dumps({"decision": "allow"} if ok else
 '''
 
 
-def offload_ok(raw, brain):
-    if not brain or not isinstance(raw, str) or not raw:
+def read_file_ok(raw, brain, code_dir=None, image_allowlist=None):
+    if not isinstance(raw, str) or not raw:
         return False
     try:
-        return bool(OFFLOAD_RE.fullmatch(Path(raw).resolve().relative_to(Path(brain).resolve()).as_posix()))
+        target = Path(raw).resolve()
     except (OSError, ValueError, TypeError):
         return False
+    if brain:
+        try:
+            if OFFLOAD_RE.fullmatch(target.relative_to(Path(brain).resolve()).as_posix()):
+                return True
+        except (OSError, ValueError, TypeError):
+            pass
+    if target.suffix.lower() in IMAGE_EXTS:
+        if code_dir:
+            try:
+                if Path(code_dir).resolve() in target.parents:
+                    return True
+            except (OSError, ValueError, TypeError):
+                pass
+        if image_allowlist:
+            try:
+                p = Path(image_allowlist)
+                if p.is_file():
+                    allowed_imgs = {ln.strip() for ln in p.read_text().splitlines() if ln.strip()}
+                    if str(target) in allowed_imgs:
+                        return True
+            except (OSError, ValueError, TypeError):
+                pass
+    return False
+
+
+def offload_ok(raw, brain):
+    return read_file_ok(raw, brain)
 
 
 def strip_header(text):
@@ -84,7 +134,7 @@ def strip_header(text):
 class Gemini(Agent):
     name = "gemini"
     cli = "agy"
-    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
     prompt_note = (
         "When mcp_carla_read offloads an image or truncates a long document to a file under "
         ".system_generated/steps/, open that offloaded path with read_file to view the full image or text. "
@@ -93,6 +143,8 @@ class Gemini(Agent):
 
     def __init__(self):
         self.brain: Optional[Path] = None
+        self.code_dir: Optional[Path] = None
+        self.image_allowlist: Optional[Path] = None
 
     @staticmethod
     def _brain_dir(home: Path) -> Path:
@@ -127,13 +179,28 @@ class Gemini(Agent):
         allowed = sorted(allowed)
         brain = self.brain or self._brain_dir(home)
         self.brain = brain
+        self.code_dir = None
+        self.image_allowlist = None
+        allow_rules = ["mcp(carla/*)", f"read_file({brain.resolve()})"]
+        if "--preflight" not in mcp_argv and "--image-allowlist" in mcp_argv:
+            al_idx = mcp_argv.index("--image-allowlist")
+            if al_idx + 1 < len(mcp_argv):
+                self.image_allowlist = Path(mcp_argv[al_idx + 1]).resolve()
+                if len(mcp_argv) >= 3 and mcp_argv[0] == "-m" and mcp_argv[1] == "reins.mcp_server":
+                    frames_dir = (Path(mcp_argv[2]) / "frames").resolve()
+                    allow_rules.append(f"read_file({frames_dir})")
+            if "--code" in mcp_argv:
+                c_idx = mcp_argv.index("--code")
+                if c_idx + 1 < len(mcp_argv):
+                    self.code_dir = Path(mcp_argv[c_idx + 1]).resolve()
+                    allow_rules.append(f"read_file({self.code_dir})")
         agents = work / ".agents"
         agents.mkdir(parents=True, exist_ok=True)
         settings = {
             "agentMode": "", "toolPermission": "request-review", "allowNonWorkspaceAccess": False,
             "enableTerminalSandbox": False, "disableSlashCommands": True, "trustedWorkspaces": [str(work)],
             "permissions": {
-                "allow": ["mcp(carla/*)", f"read_file({brain.resolve()})"],
+                "allow": allow_rules,
                 "deny": [
                     "command(*)", "unsandboxed(*)", "write_file(*)", "edit_file(*)",
                     "list_dir(*)", "grep_search(*)", "find_by_name(*)",
@@ -142,9 +209,13 @@ class Gemini(Agent):
                 ]}}
         (home / "settings.json").write_text(json.dumps(settings, indent=2))
         hook = home / "pre_tool_hook.py"
-        hook.write_text(HOOK % {"allowed": json.dumps([PREFIX + t for t in allowed]),
-                                "brain": json.dumps(str(brain.resolve())),
-                                "pattern": json.dumps(OFFLOAD_RE.pattern)})
+        hook.write_text(HOOK % {
+            "allowed": json.dumps([PREFIX + t for t in allowed]),
+            "brain": json.dumps(str(brain.resolve())),
+            "code_dir": json.dumps(str(self.code_dir) if self.code_dir else ""),
+            "allowlist": json.dumps(str(self.image_allowlist) if self.image_allowlist else ""),
+            "pattern": json.dumps(OFFLOAD_RE.pattern),
+        })
         hook_cmd = f"{shlex.quote(sys.executable)} {shlex.quote(str(hook))}"
         (agents / "hooks.json").write_text(json.dumps({"benchmark-isolation": {"PreToolUse": [
             {"matcher": "*", "hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]}]}}))
@@ -191,7 +262,7 @@ class Gemini(Agent):
                 allowed_extra = False
             else:
                 raw = args.get("Path") if "Path" in args else args.get("path", "")
-                allowed_extra = offload_ok(raw, self.brain)
+                allowed_extra = read_file_ok(raw, self.brain, self.code_dir, self.image_allowlist)
             yield Event("read_file", args, text="" if is_done else None, ok=ok, allowed_extra=allowed_extra)
             return
 
@@ -208,4 +279,23 @@ class Gemini(Agent):
         if row.get("event") == "result":
             res = row.get("result")
             return res.get("response") if isinstance(res, dict) else None
+        return None
+
+    def usage(self, row):
+        if row.get("event") == "result":
+            res = row.get("result")
+            u = res.get("usage") if isinstance(res, dict) else None
+            if isinstance(u, dict) and u:
+                return {k: int(v) for k, v in u.items() if isinstance(v, (int, float))}
+        return None
+
+    def context_tokens(self, row):
+        if row.get("event") == "step_update":
+            su = row.get("step_update")
+            if isinstance(su, dict) and su.get("step_type") == "agent_response" and su.get("state") == "DONE":
+                u = su.get("usage")
+                if isinstance(u, dict):
+                    ctx = int(u.get("input_tokens", 0) or 0) + int(u.get("cache_read_tokens", 0) or 0)
+                    if ctx > 0:
+                        return ctx
         return None

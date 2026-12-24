@@ -17,7 +17,7 @@ _TOOL_USE_TYPES = ("tool_use", "server_tool_use", "mcp_tool_use")
 class Claude(Agent):
     name = "claude"
     cli = "claude"
-    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
 
     def __init__(self):
         self._calls = {}
@@ -125,3 +125,29 @@ class Claude(Agent):
 
     def final_text(self, row):
         return row.get("result") if row.get("type") == "result" else None
+
+    def usage(self, row):
+        if row.get("type") == "result":
+            u = row.get("usage")
+            if isinstance(u, dict) and u:
+                return {
+                    "input_tokens": int(u.get("input_tokens", 0) or 0),
+                    "cache_creation_input_tokens": int(u.get("cache_creation_input_tokens", 0) or 0),
+                    "cache_read_input_tokens": int(u.get("cache_read_input_tokens", 0) or 0),
+                    "output_tokens": int(u.get("output_tokens", 0) or 0),
+                }
+        return None
+
+    def context_tokens(self, row):
+        if row.get("type") == "assistant":
+            msg = row.get("message")
+            u = (msg.get("usage") if isinstance(msg, dict) else None) or {}
+            if isinstance(u, dict):
+                ctx = (
+                    int(u.get("input_tokens", 0) or 0)
+                    + int(u.get("cache_creation_input_tokens", 0) or 0)
+                    + int(u.get("cache_read_input_tokens", 0) or 0)
+                )
+                if ctx > 0:
+                    return ctx
+        return None
