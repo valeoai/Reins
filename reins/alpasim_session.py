@@ -250,44 +250,68 @@ def to_rig(poses: np.ndarray, d: float) -> np.ndarray:
 
 
 # ------------------------------------------------------------------ route
-def merge_route(known: np.ndarray, sent: np.ndarray) -> np.ndarray:
+def merge_route(known: np.ndarray, sent: np.ndarray, min_step_m: float = 1.5) -> np.ndarray:
     """The route known so far, continued by the section the runtime sends now (both in world points).
-    It only ever sends 40 to 80 m ahead, so the part nearer than that is known only from earlier steps."""
+    AlpaSim only ever sends 40 to 80 m ahead (~8 m spacing), so the part nearer than that is known
+    only from earlier steps. We accumulate every distinct goal point in world coordinates without
+    overwriting already-remembered points behind `sent[0]` (which at 10 Hz shifts < 2 m/step)."""
     if len(sent) == 0:
         return known
     if len(known) == 0:
         return sent
-    d = np.linalg.norm(known - sent[0], axis=1)
-    near = np.flatnonzero(d < 6.0)
-    if len(near) == 0:
-        return sent
-    # On U-turns or parallel legs, reject points whose local route direction opposes sent's direction.
+    s0 = sent[0]
     sent_dir = None
     if len(sent) >= 2:
-        v = sent[1] - sent[0]
+        v = sent[1] - s0
         vn = float(np.linalg.norm(v))
         if vn > 1e-6:
             sent_dir = v / vn
-    if sent_dir is not None and len(known) >= 2:
-        compat = []
-        for idx in near:
-            seg = known[idx + 1] - known[idx] if idx + 1 < len(known) else known[idx] - known[idx - 1]
-            sn = float(np.linalg.norm(seg))
-            if sn <= 1e-6 or float(np.dot(seg / sn, sent_dir)) >= 0.0:
-                compat.append(int(idx))
-        if not compat:
-            return sent
-        near = np.asarray(compat, dtype=int)
-    # Use the latest contiguous matching segment so loops/self-crossings attach near the tail of known.
+    if len(known) == 1:
+        d0 = float(np.linalg.norm(s0 - known[0]))
+        if d0 < min_step_m:
+            return np.vstack([known, sent[1:]]) if len(sent) > 1 else known
+        if d0 < 30.0 and (sent_dir is None or float(np.dot((s0 - known[0]) / d0, sent_dir)) >= 0.0):
+            return np.vstack([known, sent])
+        return sent
+    # Project s0 onto every directed segment of `known` whose direction is compatible with `sent_dir`
+    # (prevents U-turns / parallel legs from snapping onto an opposing outbound leg).
+    a, b = known[:-1], known[1:]
+    ab = b - a
+    seg_len = np.linalg.norm(ab, axis=1)
+    denom = np.maximum(seg_len * seg_len, 1e-12)
+    t = np.clip(np.sum((s0 - a) * ab, axis=1) / denom, 0.0, 1.0)
+    proj = a + t[:, None] * ab
+    seg_d = np.linalg.norm(proj - s0, axis=1)
+    near_mask = seg_d < 6.0
+    if sent_dir is not None:
+        unit = ab / np.maximum(seg_len[:, None], 1e-12)
+        compat = (seg_len <= 1e-6) | (unit @ sent_dir >= 0.0)
+        near_mask = near_mask & compat
+    near = np.flatnonzero(near_mask)
+    if len(near) == 0:
+        # If s0 is a forward continuation past known[-1] (e.g. sparse gap > 6 m), append instead of wiping history.
+        end_vec = known[-1] - known[-2]
+        end_n = float(np.linalg.norm(end_vec))
+        gap_vec = s0 - known[-1]
+        gap_n = float(np.linalg.norm(gap_vec))
+        if gap_n <= 30.0 and end_n > 1e-6 and float(np.dot(gap_vec / max(gap_n, 1e-6), end_vec / end_n)) > 0.2:
+            if sent_dir is None or float(np.dot(end_vec / end_n, sent_dir)) >= 0.0:
+                return np.vstack([known, sent])
+        return sent
+    # Latest contiguous matching segment run so loops/self-crossings attach near the tail of `known`.
     cuts = np.flatnonzero(np.diff(near) > 1)
     tail = near[cuts[-1] + 1:] if len(cuts) else near
-    i = int(tail[int(np.argmin(d[tail]))])
-    if i == len(known) - 1 and len(known) >= 2 and d[i] > 0.3:
-        seg = known[-1] - known[-2]
-        sn = float(np.linalg.norm(seg))
-        if sn > 1e-6 and float(np.dot(sent[0] - known[-1], seg / sn)) > 0.3:
-            return np.vstack([known, sent])
-    return np.vstack([known[:i], sent])
+    seg_k = int(tail[int(np.argmin(seg_d[tail]))])
+    # If s0 actually moved backward behind known[0], update from sent cleanly.
+    if seg_k == 0 and t[0] == 0.0 and seg_len[0] > 1e-6:
+        if float(np.dot(s0 - known[0], ab[0] / seg_len[0])) <= -0.3:
+            return sent
+    # Keep every previously remembered world goal up to and including the anchor behind s0.
+    anchor = seg_k + 1 if t[seg_k] >= 1.0 - 1e-6 else seg_k
+    prefix = known[:anchor + 1]
+    if float(np.linalg.norm(s0 - prefix[-1])) >= min_step_m:
+        return np.vstack([prefix, sent])
+    return np.vstack([prefix, sent[1:]]) if len(sent) > 1 else prefix
 
 
 def _route_ahead_start(route: np.ndarray, ego_xy: np.ndarray, ego_yaw_deg: float | None = None) -> int | None:
@@ -312,14 +336,17 @@ def _route_ahead_start(route: np.ndarray, ego_xy: np.ndarray, ego_yaw_deg: float
 
 
 def route_ahead(route: np.ndarray, ego_xy: np.ndarray, spacing_m: float = 8.0,
-                ego_yaw_deg: float | None = None) -> np.ndarray:
-    """The known route points still ahead, thinned. Nothing is made up between the ego and the first one."""
+                ego_yaw_deg: float | None = None, near_spacing_m: float | None = None,
+                near_dist_m: float = 35.0) -> np.ndarray:
+    """The known route points still ahead, thinned. Nothing is made up between the ego and the first one.
+    When `near_spacing_m` is set, remembered corridor points within `near_dist_m` of ego use that finer spacing."""
     i = _route_ahead_start(route, ego_xy, ego_yaw_deg=ego_yaw_deg)
     if i is None:
         return route[:0]
     out = [route[i]]
     for p in route[i + 1:]:
-        if np.linalg.norm(p - out[-1]) >= spacing_m:
+        step = near_spacing_m if (near_spacing_m is not None and float(np.linalg.norm(p - ego_xy)) <= near_dist_m) else spacing_m
+        if np.linalg.norm(p - out[-1]) >= step:
             out.append(p)
     return np.asarray(out)
 
@@ -564,26 +591,47 @@ def make_agent_class():
             sent = geo.ego_to_world(xy, e["yaw"], self.alpasim_route) if len(self.alpasim_route) else np.zeros((0, 2))
             self.alpasim_known = merge_route(self.alpasim_known, sent)
             start_idx = _route_ahead_start(self.alpasim_known, np.asarray(xy), ego_yaw_deg=e["yaw"])
+            self._alpasim_lat: float | None = None
             if start_idx is None:
                 self.alpasim_known = self.alpasim_known[:0]
                 self.alpasim_ahead = self.alpasim_known
             else:
-                # Prune passed points well behind ego so U-turns cannot snap back to old outbound points.
+                # Keep up to ~15 m of passed world goals behind ego so we can project ego onto the
+                # accumulated corridor cleanly, while pruning older points so U-turns cannot snap back.
                 if start_idx > 1:
-                    self.alpasim_known = self.alpasim_known[start_idx - 1:]
-                self.alpasim_ahead = route_ahead(self.alpasim_known, np.asarray(xy), ego_yaw_deg=e["yaw"])
+                    cum = geo.cumulative_arclength(self.alpasim_known[:start_idx + 1])
+                    keep_from = int(np.searchsorted(cum, max(0.0, float(cum[-1]) - 15.0)))
+                    keep_from = min(keep_from, start_idx - 1)
+                    if keep_from > 0:
+                        self.alpasim_known = self.alpasim_known[keep_from:]
+                        start_idx -= keep_from
+                if start_idx >= 1 and len(self.alpasim_known) >= 2:
+                    d_prev = float(np.linalg.norm(self.alpasim_known[start_idx - 1] - np.asarray(xy)))
+                    d_next = float(np.linalg.norm(self.alpasim_known[start_idx] - np.asarray(xy)))
+                    if d_prev < 15.0 and d_next < 15.0:
+                        _, _, lat = geo.project_on_route(self.alpasim_known, xy, hint_idx=start_idx - 1, window=3)
+                        self._alpasim_lat = float(lat)
+                self.alpasim_ahead = route_ahead(
+                    self.alpasim_known, np.asarray(xy), spacing_m=8.0,
+                    ego_yaw_deg=e["yaw"], near_spacing_m=5.0, near_dist_m=35.0,
+                )
             # for render_bev: the known points, or no route at all
             known = len(self.alpasim_ahead) >= 2
             self._route = self.alpasim_ahead if known else None
             self._route_cum = geo.cumulative_arclength(self._route) if known else None
             self._route_options = ["LANEFOLLOW"] * len(self.alpasim_ahead)
-            self._route_idx, self._route_s, self._route_lat = 0, 0.0, 0.0
+            self._route_idx, self._route_s, self._route_lat = 0, 0.0, (self._alpasim_lat or 0.0)
 
         def _nav(self):
             e = self._ego
             pts = geo.world_to_ego((e["x"], e["y"]), e["yaw"], self.alpasim_ahead) if len(self.alpasim_ahead) else []
-            return {"route_points_ego": [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in pts],
-                    "route_points_at_m": [round(float(np.hypot(*p)), 1) for p in pts]}
+            out: Dict[str, Any] = {
+                "route_points_ego": [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in pts],
+                "route_points_at_m": [round(float(np.hypot(*p)), 1) for p in pts],
+            }
+            if getattr(self, "_alpasim_lat", None) is not None:
+                out["lateral_offset_m"] = round(float(self._alpasim_lat), 2)
+            return out
 
         def _sensor_observe(self) -> Dict[str, Any]:
             out = super()._sensor_observe()
@@ -591,11 +639,12 @@ def make_agent_class():
             out["legend"] = (
                 "AlpaSim: the scene is only in the cameras (percept). Route points are the real route, in the ego frame "
                 "(fwd ahead, left to the LEFT), and are exact; route_points_at_m is how far each is in a straight line. "
-                "Only the route 40 to 80 m ahead is ever announced, so the first points can be far: how the road gets there "
-                "is not given, find it in the cameras and the map. An empty list means the clip's route has ended: keep "
-                f"following your road. Distances are to the ego ORIGIN: your body reaches {b['front_m']:.2f} m ahead of it, "
-                f"{b['rear_m']:.2f} m behind and {b['half_width_m']:.2f} m each side, so subtract that before calling a "
-                "distance clearance")
+                "New goals are announced 40 to 80 m ahead and remembered in world coordinates as you drive, so once you "
+                "reach them the nearer corridor appears directly ahead of you (and lateral_offset_m reports signed offset "
+                "left of the corridor). Before you reach the first points, find the path in the cameras and map. An empty "
+                f"list means the clip's route has ended: keep following your road. Distances are to the ego ORIGIN: your "
+                f"body reaches {b['front_m']:.2f} m ahead of it, {b['rear_m']:.2f} m behind and {b['half_width_m']:.2f} m "
+                "each side, so subtract that before calling a distance clearance")
             return out
 
         def _status(self) -> Dict[str, Any]:

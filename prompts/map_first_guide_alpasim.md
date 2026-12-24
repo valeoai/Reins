@@ -18,9 +18,9 @@ The scene is loaded and paused at the recorded car's initial speed. You are the 
 - **Ego frame & body:** `fwd` ahead, `left` LEFT (`-` right), origin at car centre. Use the prompt's
   `front_m`, `rear_m`, `half_width_m`. Object spans/gaps are body-to-body; route & `clearance` are
   ego-origin.
-- **Route (40–80 m ahead, exact):** Tells *where* to go, NOT how the road gets there: **never steer
-  straight at a far point** — follow your visible lane / FlexFuser centreline. Empty list -> keep
-  following your road.
+- **Route (world goal memory, exact):** New goals arrive 40–80 m ahead and accumulate in world
+  coords as you drive, giving the exact near corridor once reached (**never steer straight at a far
+  initial point** — follow your visible lane / FlexFuser centreline). Empty list -> follow road.
 
 ## 2. Commands and replies
 
@@ -96,12 +96,11 @@ any yes to Q2–Q4 -> `ticks <= 20` (0.6–1.0 s); clear open road -> `20`–`40
 - **Smoothing & limits:** Exact non-holonomic bicycle tracking with ~0.8 s rejoin; max accel ~3.0 m/s²,
   max brake ~6.0 m/s², jerk 12 m/s³. Plan braking smoothly (deceleration ramps up over ~0.5 s).
 - **Waypoints & check:** Space points smoothly **2–4 m apart** (`>= 0.6 m`, reaching
-  `target_speed * ticks * 0.05 + 15 m`). On multi-lane turns/roundabouts, stay in the lane matching
-  the route crosses (never drift > 3.5 m wide). On turns, curbs, or passes, run
-  **`m.check_plan(waypoints, target_speed, ticks)`** (1 ms, 0 tokens: 4-corner drivable margin,
-  gaps, `R_min`, spacing); open **`m.overlay("CAM_FRONT", waypoints=...)`** ONLY when it warns
-  (margin < 0.4 m or `R < 25 m`), `!! ROAD EDGE` fires, or `lane` is missing (smooth spline +
-  `+/-half_width_m` edges, auto-brightened at night).
+  `target_speed * ticks * 0.05 + 15 m`). Stay aligned with remembered route crosses (never drift
+  > 3.5 m wide). On turns, curbs, or passes, run **`m.check_plan(waypoints, target_speed, ticks)`**
+  (1 ms, 0 tokens: 4-corner drivable margin, gaps, corridor drift, `R_min`, spacing); open
+  **`m.overlay("CAM_FRONT", waypoints=...)`** ONLY when it warns, `!! ROAD EDGE` fires, or `lane`
+  is missing (smooth spline + `+/-half_width_m` edges, auto-brightened at night).
 - **Divided roads & sidewalk safety:** On a **left turn onto a divided road**, drive deep enough
   past any raised centre-median nose so the median stays on your **LEFT** (never enter left of a
   centre median; verify route crosses lie in your carriageway). Never put a wheel onto a curb,

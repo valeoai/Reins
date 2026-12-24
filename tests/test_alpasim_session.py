@@ -481,3 +481,63 @@ def test_poses_along_bicycle_rig_and_start_tan_on_tight_turn():
                                 25.0 * (1.0 - np.cos(np.arange(0, 26, 2.0) / 25.0))])
     p_fast = al.poses_along(fast_arc, np.array([2.0, 6.0, 12.0, 18.0]), 20.0, start_tan=(1.0, 0.0))
     assert np.abs(np.hypot(p_fast[:, 0], p_fast[:, 1] - 25.0) - 25.0).max() < 0.05
+
+
+def test_merge_route_accumulates_at_10hz_without_erasing_past_goals():
+    # Real AlpaSim sends 5 points ~40..73.2m ahead (~8.3m spacing) every 0.1s (~1.3m/step).
+    known = np.zeros((0, 2))
+    for step in range(50):
+        ego_x = step * 1.3
+        sent = np.array([[ego_x + 40.0 + 8.3 * k, 0.0] for k in range(5)])
+        known = al.merge_route(known, sent)
+    # Earlier goals starting at x=40.0m must still be anchored (never overwritten by 10Hz shifts).
+    assert known[0, 0] == pytest.approx(40.0, abs=0.05)
+    assert known[-1, 0] >= 49 * 1.3 + 40.0 + 8.3 * 4 - 0.1
+    assert (np.diff(known[:, 0]) > 0).all()
+    # Once ego reaches x=50m, route_ahead returns remembered goals right in front of the bumper at ~5m near spacing.
+    ahead = al.route_ahead(known, np.array([50.0, 0.0]), spacing_m=8.0, ego_yaw_deg=0.0, near_spacing_m=5.0)
+    assert 0.0 < ahead[0, 0] - 50.0 <= 5.0
+    assert ahead[1, 0] - ahead[0, 0] < 8.0
+
+    # Stopped at a light (v=0): 30 identical ticks must not duplicate points or grow memory.
+    stopped = known.copy()
+    n0 = len(stopped)
+    last_sent = np.array([[49 * 1.3 + 40.0 + 8.3 * k, 0.0] for k in range(5)])
+    for _ in range(30):
+        stopped = al.merge_route(stopped, last_sent)
+    assert len(stopped) == n0
+
+
+def test_merge_route_curved_turn_and_agent_lateral_offset():
+    # Quarter-circle right turn (R=40m in CARLA world: +x then +y), 10Hz 1.2m/step, ~8m goal spacing.
+    R = 40.0
+
+    def pt_at(s):
+        if s <= 40.0:
+            return np.array([s, 0.0])
+        ang = (s - 40.0) / R
+        if ang <= math.pi / 2:
+            return np.array([40.0 + R * math.sin(ang), R * (1.0 - math.cos(ang))])
+        extra = (ang - math.pi / 2) * R
+        return np.array([40.0 + R, R + extra])
+
+    al.install_stubs()
+    Agent = al.make_agent_class()
+    a = Agent()
+    from reins import geometry as geo
+    for step in range(45):
+        s_ego = step * 1.2
+        p_ego = pt_at(s_ego)
+        p_next = pt_at(s_ego + 0.5)
+        yaw_deg = math.degrees(math.atan2(p_next[1] - p_ego[1], p_next[0] - p_ego[0]))
+        # Place ego 1.5m to the LEFT of the corridor (CARLA left = (sin yaw, -cos yaw))
+        yr = math.radians(yaw_deg)
+        ego_xy = p_ego + 1.5 * np.array([math.sin(yr), -math.cos(yr)])
+        world_sent = np.array([pt_at(s_ego + 40.0 + 8.0 * k) for k in range(5)])
+        a._ego = {"x": float(ego_xy[0]), "y": float(ego_xy[1]), "yaw": yaw_deg, "speed": 12.0}
+        a.alpasim_route = geo.world_to_ego((ego_xy[0], ego_xy[1]), yaw_deg, world_sent)
+        a._update_route_progress()
+    nav = a._nav()
+    # After 52.8m (>40m), accumulated corridor reaches right in front of ego and lateral_offset_m ~ +1.5m.
+    assert nav["route_points_at_m"][0] < 8.0
+    assert nav["lateral_offset_m"] == pytest.approx(1.5, abs=0.2)

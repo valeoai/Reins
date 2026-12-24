@@ -590,3 +590,14 @@ def test_alpasim_general_improvements_corridor_cuts_and_apply_plan_validation(tm
     from reins.driver_lib_alpasim import lights as alpa_lights
     blue_sky = np.full((60, 80, 3), (180, 100, 30), dtype=np.uint8)  # BGR blue: luma=73<75, HSV-V=180>=75
     assert float(np.median(blue_sky.max(axis=2))) >= alpa_lights.NIGHT_V
+
+    # 7. check_plan warns when plan drifts > 2.8m from accumulated near goal corridor, silent when within or far-only
+    d["route"] = [[5.0, 0.0], [10.0, 0.0], [15.0, 0.0], [20.0, 0.0]]
+    tm3 = textmap.TextMap(d, frame_dir=str(fdir))
+    chk_drift = tm3.check_plan([[4, 1.5], [8, 2.8], [12, 3.3], [16, 3.3], [20, 3.3]], target_speed=5.0, ticks=16)
+    assert "WARN" in chk_drift and "goal corridor" in chk_drift
+    chk_aligned = tm3.check_plan([[4, 0.3], [8, 0.4], [12, 0.4], [16, 0.4], [20, 0.4]], target_speed=5.0, ticks=16)
+    assert "goal corridor" not in chk_aligned and "corr=" in chk_aligned
+    d["route"] = [[42.0, -4.0], [50.0, -6.0]]  # far-only initial 40-80m route: no corridor warning
+    tm4 = textmap.TextMap(d, frame_dir=str(fdir))
+    assert "goal corridor" not in tm4.check_plan([[4, 0.0], [8, 0.0], [12, 0.0], [16, 0.0]], target_speed=5.0, ticks=16)

@@ -1133,8 +1133,31 @@ class TextMap:
                 edge_txt = f"L={min_l:.2f}m R={min_r:.2f}m"
                 if min(min_l, min_r) < 0.4:
                     warns.append(f"tight road edge margin ({edge_txt}) -> inspect with m.overlay()")
+        # 5. Accumulated goal-corridor lateral drift check (when remembered route points cover near horizon)
+        corr_txt = ""
+        rt_pts = [np.array(q[:2], float) for q in (self.data.get("route") or []) if len(q) >= 2]
+        if len(rt_pts) >= 2 and min(float(np.hypot(*q)) for q in rt_pts) < 35.0:
+            rt_arr = np.asarray(rt_pts, dtype=float)
+            ra, rb = rt_arr[:-1], rt_arr[1:]
+            rab = rb - ra
+            rden = np.maximum(np.sum(rab * rab, axis=1), 1e-12)
+            max_rt, worst_f = 0.0, 0.0
+            for p in sel:
+                t = np.sum((p - ra) * rab, axis=1) / rden
+                inside = (t >= -0.05) & (t <= 1.05)
+                if not inside.any():
+                    continue
+                tc = np.clip(t[inside], 0.0, 1.0)
+                proj = ra[inside] + tc[:, None] * rab[inside]
+                d_min = float(np.min(np.linalg.norm(proj - p, axis=1)))
+                if d_min > max_rt:
+                    max_rt, worst_f = d_min, float(p[0])
+            if max_rt > 0.0:
+                corr_txt = f" | corr={max_rt:.2f}m"
+                if max_rt > 2.8:
+                    warns.append(f"drifts {max_rt:.1f}m from goal corridor at f={worst_f:.1f}m (limit 4.0m)")
         status = "OK" if not warns else "WARN: " + "; ".join(warns)
-        return f"CHECK_PLAN {status} | obj={obj_txt} | edge={edge_txt} | R_min={r_min:.1f}m a_lat={a_lat:.1f}m/s^2 | arc={arc:.1f}m"
+        return f"CHECK_PLAN {status} | obj={obj_txt} | edge={edge_txt}{corr_txt} | R_min={r_min:.1f}m a_lat={a_lat:.1f}m/s^2 | arc={arc:.1f}m"
 
     def overlay(self, cam: str = "CAM_FRONT", out: Optional[str] = None, brighten: float = 1.0,
                 waypoints: Optional[Sequence[Sequence[float]]] = None,
