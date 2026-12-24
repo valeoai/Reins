@@ -33,15 +33,18 @@ Send one command per `probe` call with `command` and `arguments`.
 - **`percept`**: returns `{ok, status, observe, frames_dir, files, camera_model}` (JSON in block 0)
   + the draft text `map` (block 1). Always pass `percept: true` on driving commands so the next
   draft arrives with the reply.
-- **`apply_plan`**: `waypoints` (`[[fwd,left],...]`, >= 2 pts), `target_speed` (m/s), `ticks`
-  (even), `percept: true`, `map`, `why` (and `checked` when using `map="draft"`).
+- **`apply_plan`**: `waypoints` (`[[fwd,left],...]`, >= 2 pts), `target_speed` (m/s — always name it
+  `target_speed`, never `speed`), `ticks` (even), `percept: true`, `map`, `why` (and `checked` when
+  using `map="draft"`).
 - **`hold`**: brake to a stop; with `ticks` + `percept: true` + `map` + `why`, advances while braking.
 - **`clearance`**: `points: [[fwd,left],...]`, optional `waypoints` — body clearance (`< 0` = hit).
 
 ## 3. Cameras, FlexFuser map, and decision loop
 
 Cameras in `frames_dir`: `CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK` (resampled
-from the real rig — black regions are blind areas seen by no camera). When SAM 3 + Depth Pro 2
+from the real rig — black regions are blind areas seen by no camera; **`CAM_BACK` has a vertical
+stitch seam dead-centre behind ego** where SAM 3 can miss a following car, so always inspect
+`CAM_BACK`'s centre seam visually before braking heavily or holding). When SAM 3 + Depth Pro 2
 detects traffic lights on `CAM_TELE`/`CAM_LIGHTS`, **`lights_sheet.png`** is also written into
 `frames_dir` and listed in `files`.
 
@@ -64,25 +67,28 @@ Every decision has three steps:
 ## 4. Five questions (choose `target_speed` every decision)
 
 Write `Q1:n/y Q2:n/y Q3:n/y Q4:n/y Q5:n/y` at the start of `why=`:
-- **Q1 (Slow zone):** Urban intersection, tight turn, or dense complex scene within ~30 m?
-  Yes -> moderate speed (<= 7 m/s, or slower for tight turns).
+- **Q1 (Slow zone):** Tight turn, roundabout, ramp curve, or busy junction entry?
+  Yes -> moderate speed (`<= 7 m/s`, or `4–6 m/s` for tight turns/roundabouts) **at turn/zone
+  entry — do NOT drop from 12–18 m/s to `<= 7 m/s` 40–60 m early on green/clear approaches**,
+  or a non-reactive replayed car behind you will rear-end you.
 - **Q2 (Follow):** Vehicle/cyclist ahead in your lane going your way, closer than `4 + 0.25*v` m
   (plus margin) or slower? Yes -> match its speed or ease off to hold a safe gap.
 - **Q3 (Stop line):** Red/amber traffic light for **YOUR** lane (check `lights_sheet.png` — draft
-  lights include pedestrian, tram, and cross-street heads; none is marked as yours!), or a stop
-  sign ahead? Yes -> decelerate smoothly to stop at the stop line (`target_speed=0`).
+  lights include pedestrian, tram, and cross-street heads; none is marked as yours), or stop sign?
+  Yes -> decelerate smoothly to **~2–3 m before the stop line / crosswalk** (do not stop 8–10 m
+  short and sit there, forfeiting progress).
 - **Q4 (Path conflict):** Will continuing 2 s at intended speed hit or come close to anything
-  (crossing/merging/oncoming car, walker, cyclist, obstacle, or a car in a lane you merge into)?
-  **Remember: replayed cars will NOT brake or yield for you.** Yes -> slow/stop now (`target_speed=0`
-  or `hold`), while watching `CAM_BACK` so you do not brake unnecessarily hard in front of a close
-  following car.
-- **Q5 (Overtake / pass):** Lane blocked by a stationary obstacle and passing room is clearly free
-  within 4 m of the recorded path? Yes -> pass cleanly while keeping Q4 active every decision.
+  (crossing/merging/oncoming car, walker, cyclist, obstacle, or lane-change conflict)? **Replayed
+  cars do NOT brake or yield for you.** Yes -> slow/stop now (`target_speed=0` or `hold`), while
+  checking `CAM_BACK` (including its centre seam) so you do not brake needlessly in front of a close
+  follower.
+- **Q5 (Overtake / pass):** Lane blocked by a stationary obstacle with clear passing room within
+  4 m of the recorded path? Yes -> pass cleanly while keeping Q4 active every decision.
 
 **Combine:** Q5 -> pass unless Q4 · else Q4 or Q3 -> stop · else Q2 -> follow · else Q1 -> safe
-intersection/turn speed · else road/traffic speed (you start at the recorded speed — match flow).
-**Burst length (even ticks):** any yes to Q2–Q4 -> `ticks <= 20` (10–20 ticks = 0.5–1.0 s). Clear
-open road -> `20`–`40` ticks (1.0–2.0 s).
+turn/junction speed · else flow speed (match recorded start speed).
+**Burst (even ticks):** tight turn/roundabout (`R < 30 m`) -> **`ticks = 10–14`** (0.5–0.7 s);
+any yes to Q2–Q4 -> `ticks <= 20` (0.5–1.0 s); clear open road -> `20`–`40` (1.0–2.0 s).
 
 ## 5. AlpaSim linear MPC controller & planning
 
@@ -92,10 +98,13 @@ open road -> `20`–`40` ticks (1.0–2.0 s).
 - **Smoothing & limits:** Offsets from your plan rejoin gently over ~1.5 s; acceleration builds up
   smoothly (max accel ~2.5 m/s², max brake ~6.0 m/s², jerk 12 m/s³). Plan braking **early** — full
   deceleration does not start instantaneously.
-- **Waypoints:** Space points smoothly **2–5 m apart** along your lane centreline (avoid kinks),
-  reaching well past the burst (`target_speed * ticks * 0.05 + 15 m`) so `plan_done` never fires
-  mid-burst. `left=0` holds your current offset instead of centring you; place points on the lane
-  centre and keep lateral deviation well within the 4 m failure limit.
+- **Waypoints & body-width check:** Space points smoothly **2–4 m apart** along lane centre
+  (reaching `target_speed * ticks * 0.05 + 15 m` so `plan_done` never fires mid-burst). `left=0`
+  holds current offset; keep lateral deviation well within 4 m. Because ~1.5 s rejoin smoothing lags
+  slightly outward on curves, use `ticks=10–14` in tight turns/roundabouts and project candidates
+  with **`m.overlay("CAM_FRONT", waypoints=...)`** (or `plans={"a": ..., "b": ...}` on `CAM_FRONT` /
+  `CAM_FRONT_LEFT` / `CAM_FRONT_RIGHT`) — it draws your **left & right body edges (`±half_width_m`)**
+  on the image so neither wheel clips a curb or island.
 - **Traffic lights:** `lights_sheet.png` crops every detected light from `CAM_TELE`/`CAM_LIGHTS`.
   Distinguish your lane's overhead/far-side vehicle head from pedestrian, tram, or cross-street
   heads. At night or when no draft light appears near a junction, check `CAM_FRONT` or crop

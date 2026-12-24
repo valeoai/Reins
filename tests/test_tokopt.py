@@ -488,3 +488,73 @@ def test_relay_map_layer_reads_real_observe_ego_speed_and_alpasim_cost_gemini_mu
     ])
     assert parsed["driver_s"] == 22
     assert parsed["tokens"] == {"input": 5000, "cache_read": 70000, "cache_write": 0, "output": 900}
+
+
+def test_alpasim_general_improvements_corridor_cuts_and_apply_plan_validation(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from reins import map_builder, alpasim_session
+
+    # 1. Continuation prompt explicitly names target_speed (never speed)
+    gem = agents.get("gemini")
+    ego = {"front_m": 2.4, "rear_m": 2.4, "half_width_m": 1.08}
+    cont = prompt.build_map_continuation_prefix(
+        gem, "AlpaSim", "sensors", alpasim_body=ego,
+        map_first=dict(stop_zones=False, tfv6=False, tracks=False, lidar=False, flexfuser=True),
+        tokopt=tokopt.parse({"REINS_TOKOPT": "B,direct_read,max_context=170000"}),
+        max_context=170_000,
+    )
+    assert "target_speed" in cont and "never `speed`" in cont and "CAM_BACK" in cont
+
+    # 2. flexfuser_cuts tracks a curving road past +-3 m when no straight centerline is under ego
+    # Create a 64x64 BEV (ppm=1.0, fwd_min=0, left_min=-32) with a right-curving road from left=0 at f=0 to left=-12 at f=30
+    lab = np.zeros((64, 64), dtype=np.int32)
+    for f_idx in range(46):
+        center_l = -0.4 * f_idx  # bends right to -18 m at f=45
+        c_col = int(round(center_l + 32))
+        lab[f_idx, max(0, c_col - 2):min(64, c_col + 3)] = 1  # class 1 = road
+    s = {"labels": lab, "classes": ["background", "road", "walkway", "centerline"],
+         "px_per_m": 1.0, "fwd_min": 0.0, "left_min": -32.0, "objects": []}
+    cuts = map_builder.flexfuser_cuts(s, {"why": "no lane under you"})
+    cut_by_f = {c["fwd"]: c["road"] for c in cuts}
+    assert cut_by_f[10] is not None and cut_by_f[20] is not None and cut_by_f[30] is not None
+    assert cut_by_f[30][0] < -10.0  # followed road well past -3 m
+
+    # 3. TextMap.overlay projects waypoints and plans with +-half_width_m body edges
+    monkeypatch.setenv("CARLA_PROBE_CODE_DIR", str(tmp_path / "code"))
+    (tmp_path / "code").mkdir()
+    frames = tmp_path / "frames"
+    fdir = frames / "frame_00040"
+    fdir.mkdir(parents=True)
+    cam_spec = {"cameras": {"CAM_FRONT": {
+        "mount": {"x": 1.5, "y": 0.0, "z": 1.5, "yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+        "intrinsics": {"full_jpg": {"fx": 400.0, "fy": 400.0, "cx": 320.0, "cy": 180.0, "width": 640, "height": 360}},
+    }}}
+    (frames / "cameras.json").write_text(json.dumps(cam_spec))
+    blank = np.zeros((360, 640, 3), dtype=np.uint8)
+    cv2.imwrite(str(fdir / "CAM_FRONT_full.jpg"), blank)
+    d = _sample_map_data(compact=True)
+    d["ego"] = ego
+    d["cuts"] = [{"fwd": 10, "road": [-3.0, 3.0], "lines": [], "centres": []}]
+    tm = textmap.TextMap(d, frame_dir=str(fdir))
+    out_p = tm.overlay("CAM_FRONT", waypoints=[[4, -0.3], [8, -1.2], [12, -2.8]])
+    assert Path(out_p).name == "plan_00040_CAM_FRONT.png"
+    img = cv2.imread(out_p)
+    assert img is not None and img.sum() > 0  # actually drew corridor & road edge ticks
+    out_multi = tm.overlay("CAM_FRONT", plans={"tight": [[4, -0.5], [8, -2.0]], "wide": [[4, 0.0], [8, -0.5]]},
+                           out=str(tmp_path / "code" / "cmp.png"))
+    assert Path(out_multi).is_file() and cv2.imread(out_multi).sum() > img.sum()
+
+    # 4. ProbeAgent.apply_plan rejects mistyped speed/points aliases instead of silently ignoring them
+    alpasim_session.install_stubs()
+    from reins import agent as agent_mod
+    pa = agent_mod.ProbeAgent()
+    pa._sensors_only = False
+    pa._require_why = False
+    pa._map_builder = None
+    r1 = pa._dispatch({"cmd": "apply_plan", "waypoints": [[4, 0], [8, 0]], "ticks": 10, "speed": 3.0})
+    assert not r1["ok"] and "target_speed" in r1["error"]
+    r2 = pa._dispatch({"cmd": "apply_plan", "waypoints": [[4, 0], [8, 0]], "ticks": 10, "target_speed_mps": 3.0})
+    assert not r2["ok"] and "target_speed" in r2["error"]
+    r3 = pa._dispatch({"cmd": "apply_plan", "points": [[4, 0], [8, 0]], "ticks": 10, "target_speed": 3.0})
+    assert not r3["ok"] and "waypoints" in r3["error"]

@@ -308,6 +308,8 @@ current paused step's `percept` JSON + fresh draft text map are all attached bel
 - **Tools:** {probe} (one command/call; every driving command needs `why` starting with
   `Q1:n/y Q2:n/y Q3:n/y Q4:n/y Q5:n/y` + map evidence), {read} (docs/text), {write_script},
   {run_script}, {write_mission_log} (<= 2 KB compact handoff, hard max 4 KB). {only}
+- **Driving commands:** `apply_plan(waypoints=[[fwd,left],...], target_speed=<m/s>, ticks=<n>, percept=true, map=..., why=...)`
+  and `hold(ticks=<n>, percept=true, map=..., why=...)`. Always name `target_speed` explicitly (never `speed`).
 - **Ego frame & body:** `fwd` ahead, `left` left (`-` right); body `+{front_m:.2f} m` front, `-{rear_m:.2f} m` rear,
   `±{half_width_m:.2f} m` half-width. Object spans/gaps on the map are already body-to-body.
 - **Q1–Q5 speed rule:** {speed_rule}
@@ -324,10 +326,12 @@ _CARLA_SPEED_RULE = (
     "`[5.0, 6.7]` m/s hunt band (use `4.9` or `6.8`). Short bursts `<= 20` ticks when any of Q2–Q4 is yes."
 )
 _ALPASIM_SPEED_RULE = (
-    "Q1 urban/intersection/turn (<= 7 m/s) · Q2 follow lead (`4 + 0.25*v` m) · "
-    "Q3 red/amber for YOUR lane (check `lights_sheet.png`) or stop sign · Q4 path conflict in 2 s (stop; "
-    "replayed cars do NOT brake for you) · Q5 stationary blockage with clear passing room (< 4 m lateral "
-    "offset). Always use even `ticks` (10–20 near traffic, 20–40 open road); AlpaSim linear MPC tracks plans."
+    "Q1 tight turn/roundabout/busy junction entry (slow to 4–7 m/s right at entry, NOT 40–60 m early on "
+    "green/clear approaches) · Q2 follow lead (`4 + 0.25*v` m) · Q3 red/amber for YOUR lane (check "
+    "`lights_sheet.png`; roll to ~2–3 m before stop line) or stop sign · Q4 path conflict in 2 s (stop; "
+    "replayed cars do NOT brake for you — check `CAM_BACK` center seam before heavy braking) · Q5 "
+    "stationary blockage with clear room (< 4 m lateral offset). Always use even `ticks` (10–14 in tight "
+    "turns/roundabouts, 10–20 near traffic, 20–40 open road); AlpaSim linear MPC tracks plans."
 )
 
 

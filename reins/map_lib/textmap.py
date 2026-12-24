@@ -970,10 +970,14 @@ class TextMap:
             out.append((round(best, 2), o["id"]))
         return sorted(out)
 
-    def overlay(self, cam: str = "CAM_FRONT", out: Optional[str] = None, brighten: float = 1.0) -> str:
+    def overlay(self, cam: str = "CAM_FRONT", out: Optional[str] = None, brighten: float = 1.0,
+                waypoints: Optional[Sequence[Sequence[float]]] = None,
+                plans: Optional[Dict[str, Sequence[Sequence[float]]]] = None) -> str:
         """Draw the map on a camera image: each object's box on the road with its id, your lane's centre
-        (dots) and the route (crosses). Read the PNG: where a box does not sit on its object, the map is
-        wrong. Flat-road geometry, so boxes drift up or down on slopes. brighten: 2-3 for night scenes."""
+        (dots), FlexFuser/BEV road edges (red ticks), and the route (crosses). Pass `waypoints=[[fwd,left],...]`
+        or `plans={"name": [[fwd,left],...]}` to also project each candidate path WITH the car's actual
+        left and right body edges (±half_width_m) so you can verify curb/island clearance before moving.
+        Flat-road geometry, so boxes drift up or down on slopes. brighten: 2-3 for night scenes."""
         import cv2
 
         try:
@@ -997,6 +1001,13 @@ class TextMap:
             q = px(*p)
             if q:
                 cv2.circle(img, q, 2, (0, 255, 255), -1)
+        for cut in self.data.get("cuts") or []:
+            rd = cut.get("road")
+            if rd and cut.get("fwd", 0) >= 2:
+                for edge_l in (rd[0], rd[1]):
+                    q = px(cut["fwd"], edge_l)
+                    if q:
+                        cv2.circle(img, q, 3, (0, 80, 255), -1)
         for p in self.data.get("route") or []:
             q = px(*p)
             if q:
@@ -1026,7 +1037,53 @@ class TextMap:
             if seen:
                 q = min(seen, key=lambda t: t[1])
                 cv2.putText(img, o["id"], (q[0], max(14, q[1] - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2)
-        path = out or os.path.join(_code_dir(), f"map_{self.data['step']:05d}_{cam}.png")
+
+        cand_map: Dict[str, Sequence[Sequence[float]]] = {}
+        if waypoints is not None:
+            cand_map["plan"] = waypoints
+        if plans:
+            cand_map.update(plans)
+        if cand_map:
+            half_w = float((self.data.get("ego") or EGO).get("half_width_m", EGO["half_width_m"]))
+            palette = [(255, 255, 0), (255, 0, 255), (0, 255, 128), (0, 215, 255), (255, 140, 0)]
+            for idx, (label, raw_wps) in enumerate(cand_map.items()):
+                arr = np.asarray(raw_wps, dtype=float)
+                if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 1 or not np.isfinite(arr).all():
+                    continue
+                if np.hypot(arr[0, 0], arr[0, 1]) > 0.5:
+                    arr = np.vstack([[[0.0, 0.0]], arr])
+                if len(arr) < 2:
+                    continue
+                # Densify segments (~0.5 m) so curved body-edge ribbons project smoothly
+                dense = [arr[0]]
+                for a, b in zip(arr[:-1], arr[1:]):
+                    n_seg = max(1, int(math.ceil(float(np.linalg.norm(b - a)) / 0.5)))
+                    for k in range(1, n_seg + 1):
+                        dense.append(a + (b - a) * (k / n_seg))
+                pts = np.asarray(dense, float)
+                tan = np.gradient(pts, axis=0)
+                tn = np.maximum(np.linalg.norm(tan, axis=1, keepdims=True), 1e-6)
+                tan = tan / tn
+                nrm = np.column_stack([-tan[:, 1], tan[:, 0]])   # unit left normal
+                col = palette[idx % len(palette)]
+                c_px = [px(p[0], p[1]) for p in pts]
+                l_px = [px(p[0], p[1]) for p in pts + half_w * nrm]
+                r_px = [px(p[0], p[1]) for p in pts - half_w * nrm]
+                for series, thick in ((c_px, 1), (l_px, 2), (r_px, 2)):
+                    for a, b in zip(series[:-1], series[1:]):
+                        if a and b:
+                            cv2.line(img, a, b, col, thick)
+                # Cross-bars every ~4 m so width & scale are visually obvious
+                for k in range(4, len(pts), 8):
+                    if l_px[k] and r_px[k]:
+                        cv2.line(img, l_px[k], r_px[k], col, 1)
+                vis = [q for q in c_px if q and 0 <= q[0] < img.shape[1] and 0 <= q[1] < img.shape[0]]
+                if vis:
+                    anchor = vis[len(vis) // 2]
+                    cv2.putText(img, f"{label}(±{half_w:.2f}m)", (anchor[0] + 4, max(18, anchor[1] - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
+        prefix = "plan" if cand_map else "map"
+        path = out or os.path.join(_code_dir(), f"{prefix}_{self.data['step']:05d}_{cam}.png")
         cv2.imwrite(path, img)
         return path
 

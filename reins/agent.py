@@ -931,6 +931,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if name == "dump_frame":
             return {"ok": True, "dump": self._dump_frame()}
         if name == "apply_plan":
+            if "waypoints" not in cmd:
+                for alias in ("points", "path"):
+                    if alias in cmd:
+                        return {"ok": False, "error": f"apply_plan: unknown argument {alias!r}; use 'waypoints'"}
+            if "target_speed" not in cmd:
+                for alias in ("speed", "target_speed_mps", "speed_mps", "v", "v_target"):
+                    if alias in cmd:
+                        return {"ok": False, "error": f"apply_plan: unknown argument {alias!r}; use 'target_speed' (m/s)"}
             wps = np.asarray(cmd["waypoints"], dtype=np.float64)
             assert wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2, "waypoints must be [[fwd,left], ...] with >= 2 points"
             assert np.all(np.isfinite(wps)), "apply_plan: waypoints must be finite"

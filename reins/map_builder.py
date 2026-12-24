@@ -401,15 +401,21 @@ def flexfuser_cuts(s: Dict, lane: Dict) -> List[Dict]:
     m = {"lane": lane}
     out = []
     f_min = max(0.0, float(s["fwd_min"]))
+    prev_mid = 0.0
     for f in CUTS_AT:
         if f < f_min - 0.5:
             continue
         c = _ff_cut(s, float(f), ids_road, id_cl)
-        near = textmap.lane_centre(m, float(f)) or 0.0
-        rd = _ff_road_at(c, near, tol=3.0)
+        lc = textmap.lane_centre(m, float(f))
+        if lc is not None:
+            near, tol = lc, 3.0
+        else:
+            near, tol = prev_mid, 4.5
+        rd = _ff_road_at(c, near, tol=tol)
         if rd is None:
             out.append({"fwd": f, "road": None, "lines": [], "centres": []})
             continue
+        prev_mid = 0.5 * (rd[0] + rd[1])
         out.append({"fwd": f, "road": [_r(rd[0], 1), _r(rd[1], 1)], "lines": [],
                     "centres": [_r(x, 1) for x in c["centres"] if rd[0] - 0.5 <= x <= rd[1] + 0.5]})
     return out

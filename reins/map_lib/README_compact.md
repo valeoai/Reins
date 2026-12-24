@@ -5,6 +5,7 @@ import sys
 from lib import textmap
 m = textmap.load(sys.argv[1])                 # argument: frames_dir (or earlier map_*.json)
 print(m.overlay("CAM_FRONT", brighten=1.0))   # PNG with map drawn on image (brighten=2.5 at night)
+# Add waypoints=[[fwd,left],...] or plans={"a": ..., "b": ...} to overlay() to project your actual ±half_width_m body edges!
 m.move("V2", fwd=18.5, left=-3.1)             # box centre (fwd, left)
 m.change("V2", speed_mps=0.0, cls="parking")  # editable: cls,fwd,left,length_m,width_m,yaw_rel_deg,speed_mps
 new = m.add("vehicle", fwd=24, left=3.4, yaw=180, speed=6, note="white van")  # returns id

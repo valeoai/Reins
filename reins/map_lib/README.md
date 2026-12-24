@@ -32,8 +32,10 @@ Do not name your own file `lib.py`: the `lib/` package would shadow it. numpy an
 - `lanes(centre=...)`: the left offset of your lane's centre beside you, or points `[[fwd, left], ...]` along it
   (points that start up to 12 m ahead are extended back to you, and the map says that it is an estimate).
 - Long output is cut in the middle by the code tool: then open the saved .txt file itself.
-- `overlay(cam, brighten=2.5)` for night scenes. A second overlay or zoom of the same camera overwrites
-  the first file unless you pass `out="name.png"`.
+- `overlay(cam, brighten=2.5)` for night scenes; pass `waypoints=[[fwd,left],...]` or `plans={"a": ..., "b": ...}`
+  to project candidate paths WITH the car's left and right body edges (`±half_width_m`) onto any camera so you can
+  check curb/island clearance before turning. A second overlay or zoom of the same camera overwrites the first file
+  unless you pass `out="name.png"`.
 
 You can do it your own way: `m.data` is a plain dict (the same as `frames_dir/map.json`), and the
 refined map is just a text file that starts with `MAP step=<n>` and has a line `CHECKED: <views, what
