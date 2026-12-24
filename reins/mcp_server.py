@@ -40,10 +40,15 @@ DOCS = {
     "driving_loop": REPO / "prompts/driving_loop.md",
     "driving_guide": REPO / "prompts/operator_guide.md",
     "protocol": REPO / "prompts/protocol.md",
+    "map_first": REPO / "prompts/map_first.md",            # map-first sessions only (--config map, map-lidar)
+    "map_first_guide": REPO / "prompts/map_first_guide.md",  # compact map-first guide (REINS_TOKOPT compact_docs)
 }
 TOOLS = ("probe", "read", "write_script", "run_script")
 PREFLIGHT_TOOLS = ("probe", "read")
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+# probe arguments attach=true: the small views map-first drivers open most
+ATTACH_DEFAULT = ("CAM_FRONT", "CAM_BACK", "TFV6_1", "TFV6_3")
+ATTACH_MAX = 8
 TEXT = {"type": "string"}
 ARRAY = {"type": "array", "items": TEXT}
 _MAX_CAPTURE_CHARS = max(MAX_OUTPUT_CHARS * 4, 65536)
@@ -198,6 +203,33 @@ class DriverTools:
             if self.frames in resolved.parents:
                 self.artifacts.add(resolved)
 
+    def attachments(self, reply, attach):
+        """`attach` on a probe call: the reply's own camera images come back with it, so looking costs no extra step.
+        true = ATTACH_DEFAULT; or a list of camera names from the reply's files (e.g. CAM_FRONT, CAM_FRONT_full)."""
+        if not reply.get("frames_dir") or not reply.get("files"):
+            return content("attach: this reply returned no images (use percept=true on the command)")
+        names = list(ATTACH_DEFAULT) if attach is True else attach
+        if isinstance(names, str):
+            names = [names]
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return content("attach: give true or a list of camera names")
+        files = {Path(f).stem: f for f in reply["files"] if Path(f).suffix.lower() in IMAGE_TYPES}
+        out, missing = [], []
+        for name in names[:ATTACH_MAX]:
+            stem = Path(name).stem
+            if stem not in files:
+                missing.append(name)
+                continue
+            path = (Path(reply["frames_dir"]) / files[stem]).resolve()
+            if path not in self.artifacts:          # only what this reply returned, as for read
+                missing.append(name)
+                continue
+            out += content(f"{stem}:") + [{"type": "image", "mimeType": IMAGE_TYPES[path.suffix.lower()],
+                                           "data": base64.b64encode(path.read_bytes()).decode("ascii")}]
+        if missing:
+            out += content(f"attach: not in this reply: {', '.join(missing)} (it has {', '.join(sorted(files))})")
+        return out
+
     def code_path(self, path):
         if not isinstance(path, (str, Path)):
             raise ValueError("path must be a string")
@@ -219,13 +251,18 @@ class DriverTools:
             arguments = {} if raw_arguments is None else raw_arguments
             if not isinstance(arguments, dict) or "cmd" in arguments:
                 raise ValueError("arguments must be an object without a cmd field")
+            arguments = dict(arguments)
+            attach = arguments.pop("attach", None)    # handled here, never sent to the daemon
             client = ProbeClient(self.addr)
             try:
                 reply = client.call(command, **arguments)
             finally:
                 client.close()
             self.remember(reply)
-            return content(json.dumps(reply, separators=(",", ":")))
+            # A map-first session's text map is laid out in lines: send it as text, not inside the JSON.
+            rows = reply.pop("map", None) if isinstance(reply.get("map"), list) else None
+            out = content(json.dumps(reply, separators=(",", ":"))) + (content("\n".join(rows)) if rows else [])
+            return out + self.attachments(reply, attach) if attach else out
         if name == "read":
             path = args["path"]
             if not isinstance(path, str):
@@ -236,13 +273,13 @@ class DriverTools:
             resolved = self.code_path(requested) if not requested.is_absolute() else requested.resolve()
             mime = IMAGE_TYPES.get(resolved.suffix.lower())
             if self.code in resolved.parents:
-                if resolved.suffix in {".py", ".md"}:
+                if resolved.suffix in {".py", ".md", ".txt", ".json"}:   # .txt/.json: a map-first session's refined maps
                     st = resolved.stat()
                     if not stat.S_ISREG(st.st_mode):
                         raise PermissionError("only regular files may be read")
                     return content(resolved.read_text())
                 if not mime:
-                    raise PermissionError("only scripts, Markdown, and images may be read from the code directory")
+                    raise PermissionError("only scripts, text, JSON, Markdown, and images may be read from the code directory")
             elif self.frames not in resolved.parents or resolved not in self.artifacts:
                 raise PermissionError("only driver documents and returned artifacts may be read")
             st = resolved.stat()

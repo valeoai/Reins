@@ -1,0 +1,407 @@
+"""AlpaSim + FlexFuser map-first and HPC relay map-first: unit and end-to-end tests (no GPU, no LLM)."""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import yaml
+
+from reins import adapters, hpc_mailbox, hpc_relay, map_builder, prompt, run
+from reins.client import ProbeClient
+from reins.map_lib import textmap
+
+REPO = Path(__file__).resolve().parents[1]
+FF_CLASSES = ["background", "road", "walkway", "centerline", "obstacle", "vehicle", "walker"]
+EGO = {"front_m": 2.41, "rear_m": 2.41, "half_width_m": 0.98}
+LIDAR_CFG = {k: v for k, v in yaml.safe_load((REPO / "reins" / "config.yaml").read_text())["text_map"].items()
+             if k.startswith("lidar_") and k != "lidar_refine"}
+
+
+def _ff_labels(centres=(0.0, 3.5), road=(-2.0, 5.5), fwd_min=-2.0, left_min=-32.0, ppm=4.0):
+    """FlexFuser [fwd, left] BEV semantic map with straight lane centrelines."""
+    nf, nl = int(64 * ppm), int(64 * ppm)
+    lab = np.zeros((nf, nl), np.int8)
+    c0 = int(round((road[0] - left_min) * ppm))
+    c1 = int(round((road[1] - left_min) * ppm))
+    lab[:, c0:c1] = FF_CLASSES.index("road")
+    for lv in centres:
+        c = int(round((lv - left_min) * ppm))
+        lab[:, c] = FF_CLASSES.index("centerline")
+    return lab
+
+
+def _npy_b64(arr: np.ndarray) -> str:
+    buf = io.BytesIO()
+    np.save(buf, arr, allow_pickle=False)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _make_alpasim_frame(root: Path, step: int = 40, with_light_spot: bool = True) -> Path:
+    d = root / "frames" / f"frame_{step:05d}"
+    d.mkdir(parents=True, exist_ok=True)
+    f_front = 512 / np.tan(np.radians(55.0))
+    f_tele = 800 / np.tan(np.radians(14.0))
+    f_lights = 800 / np.tan(np.radians(45.0))
+    spec = {
+        "CAM_FRONT": {"mount": {"x": 0.0, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                      "intrinsics": {"full_jpg": {"fx": f_front, "fy": f_front, "cx": 512.0, "cy": 256.0, "width": 1024, "height": 512}}},
+        "CAM_BACK": {"mount": {"x": -1.5, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 0.0, "yaw": 180.0},
+                     "intrinsics": {"full_jpg": {"fx": f_front, "fy": f_front, "cx": 512.0, "cy": 256.0, "width": 1024, "height": 512}}},
+        "CAM_TELE": {"mount": {"x": 0.0, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                     "intrinsics": {"full_jpg": {"fx": f_tele, "fy": f_tele, "cx": 800.0, "cy": 450.0, "width": 1600, "height": 900}}},
+        "CAM_LIGHTS": {"mount": {"x": 0.0, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 12.0, "yaw": 0.0},
+                       "intrinsics": {"full_jpg": {"fx": f_lights, "fy": f_lights, "cx": 800.0, "cy": 450.0, "width": 1600, "height": 900}}},
+    }
+    for name, info in spec.items():
+        w, h = info["intrinsics"]["full_jpg"]["width"], info["intrinsics"]["full_jpg"]["height"]
+        img = np.full((h, w, 3), 140, np.uint8)
+        if name == "CAM_TELE" and with_light_spot:
+            # Draw a dark traffic light housing with a bright red lamp inside it, upper center
+            img[200:260, 780:804] = 30
+            cv2.circle(img, (792, 215), 6, (40, 40, 235), -1)
+        cv2.imwrite(str(d / f"{name}_full.jpg"), img)
+    (d / "scene_input.json").write_text(json.dumps({"session": "", "images": [], "egomotion": [], "time_us": 1000, "rig_to_centre_m": 1.4}))
+    (d.parent / "cameras.json").write_text(json.dumps({"cameras": spec}))
+    return d
+
+
+class FakeFlexService:
+    """Fake perception service serving FlexFuser /scene + SAM 3 /segment + Depth Pro /depth."""
+
+    def __init__(self, boxes, lab=None, light_bbox=None, back_mask=None):
+        self.boxes = boxes
+        self.lab = _ff_labels() if lab is None else lab
+        self.light_bbox = light_bbox
+        self.back_mask = back_mask
+        self.calls = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/health":
+                    data = json.dumps({"ok": True, "scene_configured": True, "scene_ok": True, "scene_model": "flexfuser"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.calls.append((self.path, body.get("prompts")))
+                if self.path == "/scene":
+                    out = {
+                        "ok": True,
+                        "boxes": [dict(b) for b in outer.boxes],
+                        "bev": {
+                            "classes": FF_CLASSES,
+                            "fwd_min": -2.0,
+                            "left_min": -32.0,
+                            "px_per_m": 4.0,
+                            "labels_npy_b64": _npy_b64(outer.lab),
+                        },
+                    }
+                else:
+                    img = cv2.imdecode(np.frombuffer(base64.b64decode(body["image_b64"]), np.uint8), 1)
+                    h, w = img.shape[:2]
+                    if self.path == "/depth":
+                        out = {"ok": True, "depth_npy_b64": _npy_b64(np.full((h, w), 35.0, np.float16))}
+                    else:
+                        seg = np.zeros((h, w), np.int16)
+                        segs = []
+                        prompts = body.get("prompts") or []
+                        if "traffic light" in prompts and w == 1600 and outer.light_bbox is not None and img[215, 792, 2] > 200:
+                            x0, y0, x1, y1 = outer.light_bbox
+                            seg[y0:y1 + 1, x0:x1 + 1] = 1
+                            segs.append({"id": 1, "label": "traffic light", "score": 0.92, "area": (x1 - x0) * (y1 - y0),
+                                         "bbox": [x0, y0, x1, y1]})
+                        elif "car" in prompts and w == 1024 and outer.back_mask is not None:
+                            x0, y0, x1, y1 = outer.back_mask
+                            seg[y0:y1, x0:x1] = 1
+                            segs.append({"id": 1, "label": "car", "score": 0.85, "area": (x1 - x0) * (y1 - y0),
+                                         "bbox": [x0, y0, x1, y1]})
+                        out = {"ok": True, "labels_npy_b64": _npy_b64(seg), "segments": segs}
+                data = json.dumps(out).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = f"127.0.0.1:{self.srv.server_port}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def flex_service(monkeypatch):
+    monkeypatch.setenv("CARLA_PROBE_PERCEPTION_ADDR", "")
+    made = []
+
+    def make(*a, **k):
+        made.append(FakeFlexService(*a, **k))
+        return made[-1]
+    yield make
+    for s in made:
+        s.srv.shutdown()
+
+
+def test_flexfuser_map_builder_lanes_objects_lights_and_sheet(tmp_path, monkeypatch, flex_service):
+    monkeypatch.setenv("CARLA_PROBE_CODE_DIR", str(tmp_path))
+    boxes = [
+        {"class": "vehicle", "fwd": 20.0, "left": 0.1, "length_m": 4.5, "width_m": 2.0,
+         "yaw_rel_deg": 0.0, "speed_mps": 6.5, "score": 0.91},
+        {"class": "vehicle", "fwd": 25.0, "left": 3.5, "length_m": 4.5, "width_m": 2.0,
+         "yaw_rel_deg": 178.0, "speed_mps": 10.0, "score": 0.88},
+    ]
+    svc = flex_service(boxes, light_bbox=(780, 200, 804, 260), back_mask=(460, 290, 560, 380))
+    frame_dir = _make_alpasim_frame(tmp_path, step=40, with_light_spot=True)
+    mb = map_builder.MapBuilder({
+        "perception_addr": svc.addr, "sources": ["flexfuser", "sam3"], "format": "lanes+cuts+ascii",
+        "keep_m": 60.0, "sam3_prompts": ["car", "pedestrian"], "sam3_cams": ["CAM_BACK"],
+        "stop_zones": False, "stop_done_m": 2.5, "stop_aim_m": 1.5, "stop_stand_s": 0.5,
+        "track_every_ticks": 0, "lidar_refine": False, "alpasim": True, **LIDAR_CFG,
+    }, EGO, tmp_path / "maps")
+    nav = {"route_points_ego": [[40.0, 0.0], [50.0, 0.0], [60.0, 0.0]], "next_command": None}
+    rows = mb.build(frame_dir, step=40, speed_mps=8.0, nav=nav, t=2.0, route_nodes=nav["route_points_ego"])
+    text = "\n".join(rows)
+    assert "MAP step=40 DRAFT" in text
+    assert "ROUTE (40-80 m ahead announced, exact):" in text
+    assert "left lane 1" in text and "oncoming" in text
+    assert "[FlexFuser]" in text
+    assert "FlexFuser looks ahead only" in text
+    assert "lights_sheet.png" in text and (frame_dir / "lights_sheet.png").is_file()
+    assert "light: red" in text and "none is marked as yours" in text
+    assert "stop line on TransFuser" not in text
+    assert "centre +0.1" in text and ": lane centreline" in text
+    assert "STOP ZONES" not in text
+
+    # Refining with m.light("green", ...) should NOT trigger TransFuser's stop-line light_doubt
+    m = textmap.load(str(frame_dir))
+    assert m.data["draft_light"] is None
+    m.light("green", 35.0, 0.0, head="far-side over my lane")
+    out = m.save(checked="CAM_FRONT, lights_sheet.png checked")
+    assert "!! YOUR LIGHT" not in out
+
+
+def test_alpasim_map_settings_library_and_prompt(tmp_path):
+    s = run.map_settings({}, lidar=False, alpasim=True, hpc=True)
+    assert s == {"MAP_SOURCES": "flexfuser,sam3", "MAP_FORMAT": "lanes", "MAP_GATE": "1",
+                 "MAP_STOP_ZONES": "0", "MAP_TRACKS": "0", "MAP_LIDAR": "0"}
+    for bad in ({"MAP_SOURCES": "tfv6,sam3"}, {"MAP_STOP_ZONES": "1"}, {"MAP_TRACKS": "10"}):
+        with pytest.raises(ValueError):
+            run.map_settings(bad, lidar=False, alpasim=True, hpc=False)
+    with pytest.raises(ValueError):
+        run.map_settings({}, lidar=True, alpasim=True, hpc=False)
+
+    feats = run.map_features(s)
+    assert feats == {"stop_zones": False, "tfv6": False, "flexfuser": True, "tracks": False, "lidar": False}
+
+    lib = tmp_path / "lib"
+    run.install_map_library(lib, **feats)
+    readme = (lib / "README.md").read_text()
+    assert "<!--" not in readme
+    assert "## FlexFuser & traffic lights (AlpaSim)" in readme
+    assert "## Your traffic light" not in readme
+    assert "STOP ZONES" not in readme
+    assert "LiDAR check" not in readme
+    assert "(`both`, `FlexFuser`, `SAM3`, or `you`)" in readme
+
+    agent = adapters.get("codex")
+    p = prompt.build(agent, "AlpaSim", "sensors", "", False, False, False, alpasim_body=EGO, map_first=feats)
+    assert "NOT in CARLA" in p and "map-first session" in p and "FlexFuser (ahead only" in p
+    assert "STOP ZONES" not in p and "start_in" not in p and "LiDAR" not in p
+
+
+def test_run_allows_alpasim_map_and_refuses_map_lidar(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="no LiDAR rig"):
+        run.main(["clipgt-1", "--agent", "codex", "--config", "map-lidar", "--benchmark", "alpasim",
+                  "--session", str(tmp_path / "s")])
+
+    started = []
+
+    def popen(cmd, **kw):
+        started.append((cmd, kw["env"]))
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(run, "healthy", lambda addr: True)
+    monkeypatch.setattr(run, "has_scene", lambda addr: True)
+    monkeypatch.setattr(run, "is_flexfuser", lambda addr: True)
+    monkeypatch.setattr(run.subprocess, "Popen", popen)
+    monkeypatch.setenv("HPC_HOST", "jz1")
+    monkeypatch.setenv("HPC_CODE", "/cluster/reins")
+
+    with pytest.raises(RuntimeError, match="stop here"):
+        run.main(["clipgt-1", "--agent", "codex", "--model", "gpt-6.2-sol", "--config", "map",
+                  "--benchmark", "alpasim", "--hpc-pool", "/cluster/pool", "--session", str(tmp_path / "s2")])
+    cmd, env = started[0]
+    assert cmd[2:4] == ["-m", "reins.hpc_relay"]
+    assert env["BENCHMARK"] == "alpasim" and env["FLEXFUSER"] == "1" and env["TFV6_CAMERAS"] == "0"
+    assert env["MAP_FIRST"] == "1" and env["MAP_SOURCES"] == "flexfuser,sam3"
+    assert env["MAP_STOP_ZONES"] == "0" and env["MAP_TRACKS"] == "0"
+
+
+FAKE_ALPASIM_SESSION = '''
+import json, os, pathlib, socket, sys, time
+import cv2, numpy as np
+out = pathlib.Path(sys.argv[2]); (out / "frames").mkdir(parents=True)
+(out / "config.yaml").write_text("ego:\\n  front_m: 2.41\\n  rear_m: 2.41\\n  half_width_m: 0.98\\ncameras:\\n  - {id: CAM_FRONT}\\n  - {id: CAM_BACK}\\n")
+f_front = 512 / np.tan(np.radians(55.0))
+f_tele = 800 / np.tan(np.radians(14.0))
+f_lights = 800 / np.tan(np.radians(45.0))
+spec = {
+    "CAM_FRONT": {"mount": {"x": 0.0, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                  "intrinsics": {"full_jpg": {"fx": f_front, "fy": f_front, "cx": 512.0, "cy": 256.0, "width": 1024, "height": 512}}},
+    "CAM_BACK": {"mount": {"x": -1.5, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 0.0, "yaw": 180.0},
+                 "intrinsics": {"full_jpg": {"fx": f_front, "fy": f_front, "cx": 512.0, "cy": 256.0, "width": 1024, "height": 512}}},
+    "CAM_TELE": {"mount": {"x": 0.0, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                 "intrinsics": {"full_jpg": {"fx": f_tele, "fy": f_tele, "cx": 800.0, "cy": 450.0, "width": 1600, "height": 900}}},
+    "CAM_LIGHTS": {"mount": {"x": 0.0, "y": 0.0, "z": 1.6, "roll": 0.0, "pitch": 12.0, "yaw": 0.0},
+                   "intrinsics": {"full_jpg": {"fx": f_lights, "fy": f_lights, "cx": 800.0, "cy": 450.0, "width": 1600, "height": 900}}},
+}
+(out / "frames" / "cameras.json").write_text(json.dumps({"cameras": spec}))
+assert os.environ.get("MAP_FIRST") is None, "MAP_FIRST must stay on the relay side, not the cluster"
+assert os.environ.get("FLEXFUSER") == "1"
+time.sleep(0.2)
+srv = socket.create_server(("127.0.0.1", int(os.environ["PROBE_PORT"])))
+conn, _ = srv.accept(); lines = conn.makefile("r"); step = 0
+def write_frame(s):
+    d = out / "frames" / f"frame_{s:05d}"; d.mkdir(exist_ok=True)
+    for name, info in spec.items():
+        w, h = info["intrinsics"]["full_jpg"]["width"], info["intrinsics"]["full_jpg"]["height"]
+        img = np.full((h, w, 3), 140, np.uint8)
+        if name == "CAM_TELE":
+            img[200:260, 780:804] = 30
+            cv2.circle(img, (792, 215), 6, (40, 40, 235), -1)
+        cv2.imwrite(str(d / f"{name}_full.jpg"), img)
+    (d / "scene_input.json").write_text(json.dumps({"session": "", "images": [], "egomotion": [], "time_us": 1000, "rig_to_centre_m": 1.4}))
+    return d
+def obs(s):
+    return {"step": s, "sim_time": s * 0.05, "ego_status": {"speed_mps": 8.0},
+            "pose_estimate": {"x": s * 0.4, "y": 0.0, "yaw_deg": 0.0},
+            "nav": {"route_points_ego": [[40.0, 0.0], [50.0, 0.0]]}}
+def send(d): conn.sendall((json.dumps(d) + "\\n").encode())
+for line in lines:
+    cmd = json.loads(line)
+    with open(out / "commands.jsonl", "a") as f: f.write(line)
+    c = cmd["cmd"]
+    if c == "status":
+        send({"ok": True, "status": {"access": "sensors", "step": step}})
+    elif c == "help":
+        send({"ok": True, "commands": {"percept": "look"}, "status": {"access": "sensors", "step": step}})
+    elif c == "percept":
+        d = write_frame(step)
+        send({"ok": True, "observe": obs(step), "frames_dir": str(d), "files": ["CAM_FRONT_full.jpg"], "status": {"access": "sensors", "step": step}})
+    elif c == "apply_plan":
+        step += int(cmd.get("ticks", 20))
+        if step >= 40:
+            (out / "result.json").write_text(json.dumps({"benchmark": "alpasim", "status": "completed", "metrics": {"alpasim_score": 1.0}}))
+            send({"ok": True, "result": {"reason": "route_end", "ticks_advanced": 20}, "status": {"access": "sensors", "step": step}})
+            break
+        d = write_frame(step)
+        send({"ok": True, "result": {"reason": "ticks", "ticks_advanced": 20}, "observe": obs(step),
+              "frames_dir": str(d), "files": ["CAM_FRONT_full.jpg"], "status": {"access": "sensors", "step": step}})
+'''
+
+
+def test_hpc_relay_map_first_alpasim_end_to_end(tmp_path, monkeypatch, flex_service):
+    boxes = [{"class": "vehicle", "fwd": 18.0, "left": 0.0, "length_m": 4.5, "width_m": 2.0,
+              "yaw_rel_deg": 0.0, "speed_mps": 5.0, "score": 0.9}]
+    svc = flex_service(boxes, light_bbox=(780, 200, 804, 260))
+
+    (tmp_path / "fake.py").write_text(FAKE_ALPASIM_SESSION)
+    script = tmp_path / "session.sh"
+    script.write_text(f'exec {sys.executable} {tmp_path}/fake.py "$@"\n')
+    monkeypatch.setitem(hpc_mailbox.SESSION_SCRIPTS, "alpasim", script)
+
+    pool = tmp_path / "pool"
+    lane_t = threading.Thread(target=hpc_mailbox.lane, args=(pool, 0), daemon=True)
+    lane_t.start()
+
+    session = tmp_path / "local_session"
+    session.mkdir()
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    port = hpc_mailbox.free_port()
+    remote = hpc_relay.Remote(["bash", "-c"], str(REPO), str(pool), "alpasim_map_test", session, python=sys.executable)
+    rc_box = {}
+
+    def run_relay():
+        remote.run("start", "0", "alpasim_map_test", stdin=json.dumps({
+            "name": "alpasim_map_test", "route": "clipgt-test", "benchmark": "alpasim",
+            "env": {"ACCESS": "sensors", "CODE_FULL_RES": "1", "FLEXFUSER": "1"},
+        }))
+        up = remote.run("ready", "alpasim_map_test")
+        assert up["ready"]
+        map_layer = hpc_relay.RelayMapLayer.from_env(session, {
+            "MAP_FIRST": "1", "MAP_PERCEPTION_ADDR": svc.addr, "MAP_SOURCES": "flexfuser,sam3",
+            "MAP_FORMAT": "lanes", "MAP_GATE": "1", "PROBE_MAP_DIR": str(code_dir), "BENCHMARK": "alpasim",
+        })
+        with open(session / "relay.jsonl", "w") as log:
+            hpc_relay.Relay(remote, up["session"], port, log, map_layer=map_layer).serve()
+        rc_box["rc"] = remote.run("finish", "alpasim_map_test")["rc"]
+
+    relay_t = threading.Thread(target=run_relay, daemon=True)
+    relay_t.start()
+    try:
+        cli = ProbeClient(f"127.0.0.1:{port}", wait_s=30)
+        assert cli.call("status")["status"]["step"] == 0
+        h = cli.call("help")
+        assert "map=<path>" in h["commands"]
+
+        # Moving without a percept / refined map is refused on the relay side (never sent to cluster)
+        refused = cli.call("apply_plan", waypoints=[[5, 0], [10, 0]], target_speed=5, ticks=20, why="test")
+        assert not refused["ok"] and "needs map=" in refused["error"]
+
+        # Percept builds the draft map + lights_sheet.png locally on the relay
+        p0 = cli.call("percept")
+        assert p0["ok"] and isinstance(p0.get("map"), list)
+        assert "MAP step=0 DRAFT" in "\n".join(p0["map"])
+        assert "lights_sheet.png" in p0["files"]
+        assert (Path(p0["frames_dir"]) / "lights_sheet.png").is_file()
+
+        # Refine and save in local code_dir
+        monkeypatch.setenv("CARLA_PROBE_CODE_DIR", str(code_dir))
+        m0 = textmap.load(p0["frames_dir"])
+        m0.save(checked="CAM_FRONT, lights_sheet.png checked")
+
+        # Advance 1: accepted, archived as step_00000, returns new draft map for step 20
+        r1 = cli.call("apply_plan", waypoints=[[5, 0], [10, 0]], target_speed=5, ticks=20,
+                      percept=True, map="map_00000.txt", why="go")
+        assert r1["ok"] and "MAP step=20 DRAFT" in "\n".join(r1["map"])
+        assert (session / "maps" / "step_00000.txt").is_file()
+
+        # Reusing step 0 map at step 20 is refused on the relay
+        stale = cli.call("apply_plan", waypoints=[[5, 0], [10, 0]], target_speed=5, ticks=20,
+                         map="map_00000.txt", why="stale")
+        assert not stale["ok"] and "is of step 0 and the car is now at step 20" in stale["error"]
+
+        # Refine step 20 and finish
+        m20 = textmap.load(r1["frames_dir"])
+        m20.save(checked="CAM_FRONT checked")
+        r2 = cli.call("apply_plan", waypoints=[[5, 0], [10, 0]], target_speed=5, ticks=20,
+                      percept=True, map="map_00020.txt", why="finish")
+        assert r2["ok"] and r2["result"]["reason"] == "route_end"
+
+        relay_t.join(timeout=20)
+        assert rc_box["rc"] == 0
+        assert (session / "maps" / "step_00020.txt").is_file()
+        assert json.loads((session / "result.json").read_text())["metrics"]["alpasim_score"] == 1.0
+        # Cluster never saw the refused apply_plan calls
+        cmds = [json.loads(line)["cmd"] for line in (pool / "sessions" / "alpasim_map_test" / "commands.jsonl").read_text().splitlines()]
+        assert cmds == ["status", "status", "help", "percept", "apply_plan", "apply_plan"]
+    finally:
+        (pool / "stop").write_text("")
+        lane_t.join(timeout=10)
