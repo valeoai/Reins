@@ -294,9 +294,11 @@ class RelayMapLayer:
             obs = reply["observe"]
             step = int(obs["step"])
             self.current_step = step
-            sim_t = float(obs.get("sim_time", 0.0))
-            ego_st = obs.get("ego_status") or {}
-            speed = float(ego_st.get("speed_mps", 0.0))
+            st_dict = reply.get("status") if isinstance(reply.get("status"), dict) else {}
+            sim_t = float(obs.get("sim_time") if obs.get("sim_time") is not None else (st_dict.get("sim_time") or 0.0))
+            ego_st = obs.get("ego") or obs.get("ego_status") or {}
+            raw_spd = ego_st.get("speed_mps") if ego_st.get("speed_mps") is not None else st_dict.get("speed_mps")
+            speed = float(raw_spd or 0.0)
             pose_est = obs.get("pose_estimate") or {}
             if "yaw_deg" in pose_est:
                 dt = 0.0 if self._last_t is None else max(0.0, sim_t - self._last_t)

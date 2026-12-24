@@ -373,3 +373,118 @@ def test_mcp_max_context_mission_log_and_chunked_prompt(tmp_path):
         assert "MAP step=120 DRAFT" in suffix and '"map"' not in suffix
     finally:
         fake.close()
+
+
+def test_alpasim_compact_docs_prompt_cameras_and_direct_read(tmp_path, monkeypatch):
+    g = agents.get("gemini")
+    cx = agents.get("codex")
+    ego = {"front_m": 2.41, "rear_m": 2.41, "half_width_m": 0.98}
+    feats = {"stop_zones": False, "tfv6": False, "flexfuser": True, "tracks": False, "lidar": False}
+
+    # Dedicated AlpaSim compact guide exists, is concise, and has zero CARLA-only leaks
+    alpa_guide = mcp.DOCS["map_first_guide_alpasim"].read_text()
+    assert len(alpa_guide) < 8500
+    assert "AlpaSim" in alpa_guide and "FlexFuser" in alpa_guide and "lights_sheet.png" in alpa_guide
+    assert "linear MPC" in alpa_guide and "4 m" in alpa_guide and "even" in alpa_guide
+    assert "TFV6_1" not in alpa_guide and "4.9" not in alpa_guide and "60 s" not in alpa_guide
+
+    # Preset E on Gemini + AlpaSim: Spawn #1 & Spawn #2+ prompts
+    e = tokopt.parse({"REINS_TOKOPT": "E"})
+    p1 = prompt.build_map_stateless_prefix(g, "AlpaSim", "sensors", alpasim_body=ego, map_first=feats, tokopt=e)
+    p2 = prompt.build_map_continuation_prefix(g, "AlpaSim", "sensors", alpasim_body=ego, map_first=feats, tokopt=e)
+    for p in (p1, p2):
+        assert "CARLA AlpaSim" not in p
+        assert "NOT in CARLA" in p and "FlexFuser" in p
+        assert "CAM_FRONT_LEFT.jpg" in p and "CAM_FRONT_RIGHT.jpg" in p and "lights_sheet.png" in p
+        assert "TFV6_1" not in p and "TFV6_3" not in p
+        assert "2.41" in p and "0.98" in p
+        assert "hunt band" not in p and "stop_at=Z1" not in p
+        assert "DIRECTLY with `read_file`" in p
+        # No contradiction from Gemini's default prompt_note
+        assert "plus read_file on offloaded .system_generated/steps/ outputs" not in p
+    assert "map_first_guide_alpasim" in p1
+
+    # Preset B on Codex + AlpaSim uses AlpaSim attach camera list
+    b = tokopt.parse({"REINS_TOKOPT": "B"})
+    pb = prompt.build(cx, "AlpaSim", "sensors", alpasim_body=ego, map_first=feats, tokopt=b)
+    assert "map_first_guide_alpasim" in pb and "NOT in CARLA" in pb
+    assert "CAM_FRONT_LEFT" in pb and "lights_sheet.png" in pb and "TFV6_1" not in pb
+
+    # Compact README on AlpaSim replaces TransFuser -> FlexFuser
+    lib = tmp_path / "lib"
+    run.install_map_library(lib, **feats, compact_docs=True)
+    readme = (lib / "README.md").read_text()
+    assert "(`both`/`FlexFuser`/`SAM3`/`you`)" in readme
+    assert "TransFuser" not in readme
+
+    # Compact textmap preserves lights_sheet notice and uses scene ego dims
+    d = _sample_map_data(compact=True)
+    d["alpasim"] = True
+    d["ego"] = ego
+    d["objects"] = [o for o in d["objects"] if o["cls"] != "traffic_light"]
+    d["lights_sheet"] = "lights_sheet.png"
+    d["lights"] = [{"state": "red", "fwd": 25.0, "left": -1.0, "up": 5.0, "bearing_deg": -2.0,
+                    "source": "lights", "cam": "CAM_TELE", "state_conf": 0.92, "lamp_px": 18}]
+    rendered = "\n".join(textmap.render(d))
+    assert "lights_sheet.png" in rendered
+    assert "ego -2.4..2.4" in rendered
+
+    # mcp_server attach=true on AlpaSim attaches surround cams + lights_sheet.png with zero TFV6 errors
+    frame = tmp_path / "frames" / "frame_00020"
+    frame.mkdir(parents=True)
+    for fname in ("CAM_FRONT.jpg", "CAM_FRONT_LEFT.jpg", "CAM_FRONT_RIGHT.jpg", "CAM_BACK.jpg", "lights_sheet.png"):
+        (frame / fname).write_bytes(fname.encode())
+    (tmp_path / "code").mkdir()
+    allowlist = tmp_path / "image_allowlist.txt"
+
+    class _AlpaClient:
+        def __init__(self, addr): pass
+        def call(self, command, **kw):
+            return {"ok": True, "frames_dir": str(frame), "files": sorted(p.name for p in frame.iterdir()),
+                    "map": ["MAP step=20 DRAFT"]}
+        def close(self): pass
+
+    monkeypatch.setattr(mcp, "ProbeClient", _AlpaClient)
+    dt = mcp.DriverTools(tmp_path, "", tmp_path / "code", image_allowlist=allowlist)
+    out = dt.call("probe", {"command": "percept", "arguments": {"attach": True}})
+    labels = [blk["text"] for blk in out if blk.get("type") == "text" and blk.get("text", "").endswith(":")]
+    assert labels == ["CAM_FRONT:", "CAM_FRONT_LEFT:", "CAM_FRONT_RIGHT:", "CAM_BACK:", "lights_sheet:"]
+    assert not any("not in this reply" in blk.get("text", "") for blk in out if blk.get("type") == "text")
+    # Allowlist also contains lights_sheet.png for Gemini direct_read
+    al_lines = set(allowlist.read_text().splitlines())
+    assert str((frame / "lights_sheet.png").resolve()) in al_lines
+    assert str((frame / "CAM_FRONT_LEFT.jpg").resolve()) in al_lines
+
+
+def test_relay_map_layer_reads_real_observe_ego_speed_and_alpasim_cost_gemini_multispawn(tmp_path):
+    from reins.hpc_relay import RelayMapLayer
+    import tools.alpasim_cost as alpasim_cost
+
+    seen = {}
+
+    class _SpyBuilder:
+        zone_lines = []
+        def tick(self, *a, **kw): pass
+        def build(self, frame_dir, step, speed_mps, nav, t=0.0, route_nodes=()):
+            seen.update(step=step, speed_mps=speed_mps, t=t)
+            return [f"MAP step={step} DRAFT  v={speed_mps:.1f}m/s"]
+
+    fdir = tmp_path / "frames" / "frame_00010"
+    fdir.mkdir(parents=True)
+    layer = RelayMapLayer(_SpyBuilder(), tmp_path, tmp_path / "code", gate=True, tok=tokopt.parse({"REINS_TOKOPT": "E"}))
+    # Exact shape returned by real ProbeAgent._sensor_observe() + _status()
+    reply = {
+        "ok": True, "frames_dir": str(fdir), "files": ["CAM_FRONT.jpg"],
+        "status": {"step": 10, "sim_time": 0.5, "speed_mps": 11.4},
+        "observe": {"step": 10, "ego": {"speed_mps": 11.4, "accel_fwd_mps2": 0.1}, "nav": {"route_points_ego": []}, "legend": "L"},
+    }
+    layer.after_ask({"cmd": "percept"}, reply)
+    assert seen["speed_mps"] == 11.4 and seen["t"] == 0.5
+
+    # alpasim_cost sums multi-spawn Gemini results and reads agy 1.6+ cache_read_tokens
+    parsed = alpasim_cost._parse_transcript([
+        {"event": "result", "result": {"duration_ms": 10000, "usage": {"input_tokens": 3000, "cache_read_tokens": 40000, "output_tokens": 500}}},
+        {"event": "result", "result": {"duration_ms": 12000, "usage": {"input_tokens": 2000, "cache_read_tokens": 30000, "output_tokens": 400}}},
+    ])
+    assert parsed["driver_s"] == 22
+    assert parsed["tokens"] == {"input": 5000, "cache_read": 70000, "cache_write": 0, "output": 900}

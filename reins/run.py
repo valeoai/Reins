@@ -160,7 +160,8 @@ def install_map_library(lib: Path, stop_zones=True, tfv6=True, tracks=True, lida
                   .replace(" Zones keep their id from look to look; object ids (V1, ...) do not.",
                            " Zones keep their id from look to look."))
     if flexfuser:
-        readme = readme.replace("(`both`, `TransFuser`, `SAM3`, or `you`)", "(`both`, `FlexFuser`, `SAM3`, or `you`)")
+        readme = (readme.replace("(`both`, `TransFuser`, `SAM3`, or `you`)", "(`both`, `FlexFuser`, `SAM3`, or `you`)")
+                  .replace("(`both`/`TransFuser`/`SAM3`/`you`)", "(`both`/`FlexFuser`/`SAM3`/`you`)"))
     readme = section(readme, "tfv6", tfv6)
     readme = section(readme, "flexfuser", flexfuser)
     readme = section(readme, "tracks", tracks)

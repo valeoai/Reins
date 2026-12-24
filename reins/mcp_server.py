@@ -40,8 +40,9 @@ DOCS = {
     "driving_loop": REPO / "prompts/driving_loop.md",
     "driving_guide": REPO / "prompts/operator_guide.md",
     "protocol": REPO / "prompts/protocol.md",
-    "map_first": REPO / "prompts/map_first.md",            # map-first sessions only (--config map, map-lidar)
-    "map_first_guide": REPO / "prompts/map_first_guide.md",  # compact map-first guide (REINS_TOKOPT compact_docs)
+    "map_first": REPO / "prompts/map_first.md",                        # map-first sessions only (--config map, map-lidar)
+    "map_first_guide": REPO / "prompts/map_first_guide.md",            # compact CARLA map-first guide (REINS_TOKOPT compact_docs)
+    "map_first_guide_alpasim": REPO / "prompts/map_first_guide_alpasim.md",  # compact AlpaSim map-first guide
 }
 TOOLS = ("probe", "read", "write_script", "run_script")
 TOOLS_WITH_MISSION_LOG = (*TOOLS, "write_mission_log")
@@ -50,8 +51,9 @@ MISSION_LOG_FILE = "mission_log.md"
 MAX_MISSION_LOG_BYTES = 4_000
 ADVANCING_COMMANDS = frozenset({"apply_plan", "set_control", "hold", "tick", "run_until_frame", "run_until_event"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
-# probe arguments attach=true: the small views map-first drivers open most
+# probe arguments attach=true: default small views (CARLA TFv6 rig vs AlpaSim / 4-cam rig)
 ATTACH_DEFAULT = ("CAM_FRONT", "CAM_BACK", "TFV6_1", "TFV6_3")
+ATTACH_DEFAULT_STANDARD = ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK")
 ATTACH_MAX = 8
 TEXT = {"type": "string"}
 ARRAY = {"type": "array", "items": TEXT}
@@ -250,15 +252,26 @@ class DriverTools:
 
     def attachments(self, reply, attach):
         """`attach` on a probe call: the reply's own camera images come back with it, so looking costs no extra step.
-        true = ATTACH_DEFAULT; or a list of camera names from the reply's files (e.g. CAM_FRONT, CAM_FRONT_full)."""
+        true = rig-appropriate defaults (CARLA TFv6 views, or standard surround views + lights_sheet on AlpaSim);
+        or a list of camera names from the reply's files (e.g. CAM_FRONT, CAM_FRONT_full)."""
         if not reply.get("frames_dir") or not reply.get("files"):
             return content("attach: this reply returned no images (use percept=true on the command)")
-        names = list(ATTACH_DEFAULT) if attach is True else attach
+        files = {Path(f).stem: f for f in reply["files"] if Path(f).suffix.lower() in IMAGE_TYPES}
+        if attach is True:
+            if "TFV6_1" in files or "TFV6_3" in files:
+                names = list(ATTACH_DEFAULT)
+            else:
+                names = [n for n in ATTACH_DEFAULT_STANDARD if n in files]
+                if "lights_sheet" in files:
+                    names.append("lights_sheet")
+                if not names:
+                    names = sorted(k for k in files if not k.endswith("_full"))[:ATTACH_MAX] or sorted(files)[:ATTACH_MAX]
+        else:
+            names = attach
         if isinstance(names, str):
             names = [names]
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             return content("attach: give true or a list of camera names")
-        files = {Path(f).stem: f for f in reply["files"] if Path(f).suffix.lower() in IMAGE_TYPES}
         out, missing = [], []
         for name in names[:ATTACH_MAX]:
             stem = Path(name).stem

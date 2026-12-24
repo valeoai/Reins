@@ -526,6 +526,8 @@ def object_lines(m: Dict, limit: int = 14) -> List[str]:
             rows.append(f"  ... +{len(rest)} far: " + ", ".join(f"{o['id']}({o['fwd']:.0f},{o['left']:+.0f})" for o in rest[:12]))
         if not objs:
             rows.append("  none seen")
+        if m.get("lights_sheet") and any(d.get("source") == "lights" or d.get("cam") for d in m.get("lights") or []):
+            rows.append(f"  traffic lights (CAM_TELE/CAM_LIGHTS; open {m['lights_sheet']} in frames_dir before trusting colour):")
         rows += [light_line(m, d) for d in m.get("lights") or []]
         return rows
     rows = [f"OBJECTS ({len(objs)}; smallest gap to your bodywork first; spans are of the body, + = left):"]
@@ -655,7 +657,8 @@ def lane_lines(m: Dict) -> List[str]:
     ln = m.get("lane") or {}
     if not ln.get("path") or not ln.get("width"):
         return ["LANES: not available here (no lane under you). Use the object spans and CUTS."] + cut_lines(m)
-    rows = ["LANES (left->right, fwd m; ego -2.4..2.4):" if m.get("compact")
+    e = m.get("ego") or EGO
+    rows = [f"LANES (left->right, fwd m; ego {-e['rear_m']:.1f}..{e['front_m']:.1f}):" if m.get("compact")
             else "LANES (leftmost first; each read along the road, from behind you to ahead, fwd in metres; you cover -2.4..2.4):"]
     left, right = ln.get("left_lanes") or [], ln.get("right_lanes") or []
     for k in range(len(left), -len(right) - 1, -1):

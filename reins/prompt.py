@@ -89,13 +89,13 @@ Read lib/README.md before driving. Use percept=true on driving commands, so that
 the next draft.
 """
 
-MAP_FIRST_COMPACT_BASE = """You are the driver in a CARLA {leaderboard} benchmark run on the {track} track (map-first session).
+MAP_FIRST_COMPACT_BASE = """You are the driver in a {sim_prefix}{leaderboard} benchmark run on the {track} track (map-first session).
 A probe session for one route is already running and paused, waiting for your commands.
 
 Send commands with {probe}, one command per tool call, passing parameters in arguments. Every driving
 command requires `why` starting with `Q1:n/y Q2:n/y Q3:n/y Q4:n/y Q5:n/y` + what on the map supports it. {only}
 
-Before your first driving command, read ONLY `map_first_guide` and `lib/README.md` with {read} (do NOT
+Before your first driving command, read ONLY `{guide_doc}` and `lib/README.md` with {read} (do NOT
 re-read driving_loop, driving_guide, protocol, or map_first — everything for this session is in those two
 docs). Write Python scripts in your code dir with {write_script} and run them with {run_script}.
 
@@ -119,18 +119,45 @@ reply carries the next look's camera images (`CAM_FRONT`, `CAM_BACK`, `TFV6_1`, 
 {read} turn is needed for them. Use `attach: [...]` to pick specific cameras when needed.
 """
 
+MAP_ATTACH_ALPASIM = """Pass `attach: true` on `percept` and on every driving command with `percept: true`: the same
+reply carries the next look's camera images (`CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK`,
+plus `lights_sheet.png` when lights are detected), so no separate {read} turn is needed for them.
+Use `attach: [...]` to pick specific cameras when needed.
+"""
+
 MAP_ATTACH_SELECTIVE = """Pass `attach` on `percept` and driving commands with `percept: true`: use
 `attach: ["CAM_FRONT", "CAM_BACK"]` on clear straight road, and `attach: true` (all 4 views including
 `TFV6_1`, `TFV6_3`) at junctions, merges, turns, lane changes, or when `DOUBTS` flag them. Use
 `zoom.crop(...)` for distant lights/signs rather than opening whole full-res frames.
 """
 
+MAP_ATTACH_SELECTIVE_ALPASIM = """Pass `attach` on `percept` and driving commands with `percept: true`: use
+`attach: ["CAM_FRONT", "CAM_BACK"]` on clear straight road, and `attach: true` (all surround views
+`CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`, `CAM_BACK`, plus `lights_sheet.png` when present) at
+junctions, merges, turns, lane changes, or when `DOUBTS`/lights appear. Use `zoom.crop(...)` on
+`CAM_TELE_full.jpg` for distant lights rather than opening whole full-res frames.
+"""
+
 MAP_DIRECT_READ_GEMINI = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
 `<frames_dir>/CAM_BACK.jpg`, `<frames_dir>/TFV6_1.jpg`, `<frames_dir>/TFV6_3.jpg`) and any
 PNG/JPEG plots saved in your code directory (`<code_dir>/*.png`) DIRECTLY with `read_file` in one
 step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}). Use {read}
-only for text docs (`map_first_guide`, `lib/README.md`, `.py`/`.md`/`.json`).
+only for text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
 """
+
+MAP_DIRECT_READ_GEMINI_ALPASIM = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
+`<frames_dir>/CAM_FRONT_LEFT.jpg`, `<frames_dir>/CAM_FRONT_RIGHT.jpg`, `<frames_dir>/CAM_BACK.jpg`,
+and `<frames_dir>/lights_sheet.png` whenever listed in `files`) plus any PNG/JPEG plots saved in your
+code directory (`<code_dir>/*.png`) DIRECTLY with `read_file` in one step (do NOT pass `attach: true`
+on `probe`, and do NOT pass image paths to {read}). Use {read} only for text docs (`{guide_doc}`,
+`lib/README.md`, `.py`/`.md`/`.json`).
+"""
+
+GEMINI_DIRECT_READ_NOTE = (
+    "Use only the mcp_carla_* tools plus read_file on returned frame images, code-dir images, and "
+    "any offloaded .system_generated/steps/ outputs (all other built-in shell, file, web, and "
+    "subagent tools are denied)."
+)
 
 MAP_DRAFT_FASTPATH = """Fast path when the draft needs NO edits: after inspecting the camera images, skip
 {run_script} and pass `map: "draft"` and `checked: "<views opened, what you found>"` directly on
@@ -171,6 +198,25 @@ plan_check commands for where your own car will go.
 """
 
 
+def _agent_only_note(agent, tok: _tokopt.TokOpt) -> str:
+    if tok.direct_read and agent.name == "gemini":
+        return GEMINI_DIRECT_READ_NOTE
+    return agent.prompt_note or "Use only the carla tools."
+
+
+def _media_instructions(agent, tok: _tokopt.TokOpt, alpasim_body, guide_doc: str) -> str:
+    n = agent.tool_names
+    if tok.direct_read and agent.name == "gemini":
+        tmpl = MAP_DIRECT_READ_GEMINI_ALPASIM if alpasim_body else MAP_DIRECT_READ_GEMINI
+        return tmpl.format(read=n["read"], guide_doc=guide_doc)
+    if tok.attach:
+        if tok.selective_cams:
+            return MAP_ATTACH_SELECTIVE_ALPASIM if alpasim_body else MAP_ATTACH_SELECTIVE
+        tmpl = MAP_ATTACH_ALPASIM if alpasim_body else MAP_ATTACH
+        return tmpl.format(read=n["read"])
+    return ""
+
+
 def build(agent, leaderboard: str, track: str, perception_addr: str = "", library=False, bev=False,
           privileged=False, alpasim_body=None, map_first=None, tokopt=None) -> str:
     """alpasim_body: the car's front_m, rear_m and half_width_m on an AlpaSim scene, where FlexFuser takes
@@ -178,19 +224,24 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
     map_first: None, or the map-first session's features {"stop_zones", "tfv6", "tracks", "lidar"} (reins.run).
     tokopt: optional TokOpt (only applied when map_first is not None; paper configs untouched)."""
     n = agent.tool_names
-    only = agent.prompt_note or "Use only the carla tools."
     tok = tokopt if (map_first is not None and tokopt is not None) else _tokopt.TokOpt()
+    only = _agent_only_note(agent, tok)
+    guide_doc = "map_first_guide_alpasim" if alpasim_body else "map_first_guide"
     if map_first is not None and tok.compact_docs:
         text = MAP_FIRST_COMPACT_BASE.format(
-            leaderboard=leaderboard, track=track, probe=n["probe"], read=n["read"],
+            sim_prefix="" if alpasim_body else "CARLA ",
+            leaderboard=leaderboard, track=track, guide_doc=guide_doc,
+            probe=n["probe"], read=n["read"],
             write_script=n["write_script"], run_script=n["run_script"], only=only,
         )
+        if alpasim_body:
+            text += ALPASIM.format(**alpasim_body)
+            text += "\n" + MAP_ALPASIM
         if tok.codex_yield and agent.name == "codex":
             text += "\n" + MAP_CODEX_YIELD
-        if tok.direct_read and agent.name == "gemini":
-            text += "\n" + MAP_DIRECT_READ_GEMINI.format(read=n["read"])
-        elif tok.attach:
-            text += "\n" + (MAP_ATTACH_SELECTIVE if tok.selective_cams else MAP_ATTACH.format(read=n["read"]))
+        media = _media_instructions(agent, tok, alpasim_body, guide_doc)
+        if media:
+            text += "\n" + media
         if tok.draft_fastpath:
             text += "\n" + MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
         if tok.adaptive_bursts:
@@ -220,10 +271,9 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
             text += MAP_ALPASIM
         if tok.codex_yield and agent.name == "codex":
             text += MAP_CODEX_YIELD
-        if tok.direct_read and agent.name == "gemini":
-            text += MAP_DIRECT_READ_GEMINI.format(read=n["read"])
-        elif tok.attach:
-            text += MAP_ATTACH_SELECTIVE if tok.selective_cams else MAP_ATTACH.format(read=n["read"])
+        media = _media_instructions(agent, tok, alpasim_body, "driving_guide")
+        if media:
+            text += media
         if tok.draft_fastpath:
             text += MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
         if tok.adaptive_bursts:
@@ -249,7 +299,7 @@ MAP_CHUNKED_SPAWN1_NOTE = """
   then end your turn without issuing another driving command.
 """
 
-MAP_CHUNKED_CONTINUATION = """You are continuing a CARLA {leaderboard} benchmark run on the {track} track
+MAP_CHUNKED_CONTINUATION = """You are continuing a {sim_prefix}{leaderboard} benchmark run on the {track} track
 (map-first session, adaptive chunked-context mode resetting at ~{max_ctx_k}k tokens). You drove the
 previous chunk moments ago; your persistent code dir, `mission_log.md`, last 3 decisions, and the
 current paused step's `percept` JSON + fresh draft text map are all attached below.
@@ -258,17 +308,27 @@ current paused step's `percept` JSON + fresh draft text map are all attached bel
 - **Tools:** {probe} (one command/call; every driving command needs `why` starting with
   `Q1:n/y Q2:n/y Q3:n/y Q4:n/y Q5:n/y` + map evidence), {read} (docs/text), {write_script},
   {run_script}, {write_mission_log} (<= 2 KB compact handoff, hard max 4 KB). {only}
-- **Ego frame & body:** `fwd` ahead, `left` left (`-` right); body `+2.44 m` front, `-2.45 m` rear,
-  `±0.92 m` half-width. Object spans/gaps on the map are already body-to-body.
-- **Q1–Q5 speed rule:** Q1 urban/near junction (<= 7 m/s) · Q2 follow lead (`4 + 0.25*v` m) ·
-  Q3 red/amber for YOUR lane or owed stop sign (`stop_at=Z1` or `<m>`) · Q4 path conflict in 2 s (stop) ·
-  Q5 stationary blockage with ~64 m oncoming clear (overtake <= 11 m/s; Q4 still applies). Avoid
-  `[5.0, 6.7]` m/s hunt band (use `4.9` or `6.8`). Short bursts `<= 20` ticks when any of Q2–Q4 is yes.
+- **Ego frame & body:** `fwd` ahead, `left` left (`-` right); body `+{front_m:.2f} m` front, `-{rear_m:.2f} m` rear,
+  `±{half_width_m:.2f} m` half-width. Object spans/gaps on the map are already body-to-body.
+- **Q1–Q5 speed rule:** {speed_rule}
 - **Workflow:** Do NOT re-read static docs or re-call `percept` for the pre-fetched step below.
   Inspect cameras, refine with `lib/textmap.py` if needed (or pass `map: "draft"` + `checked` if no
   edits needed), then drive continuously with `percept: true` until `route_end` (write the standard
   `< 450`-word debrief) or `_reins_tick_done: true` (call `{write_mission_log}` ONCE and end turn).
 """
+
+_CARLA_SPEED_RULE = (
+    "Q1 urban/near junction (<= 7 m/s) · Q2 follow lead (`4 + 0.25*v` m) · "
+    "Q3 red/amber for YOUR lane or owed stop sign (`stop_at=Z1` or `<m>`) · Q4 path conflict in 2 s (stop) · "
+    "Q5 stationary blockage with ~64 m oncoming clear (overtake <= 11 m/s; Q4 still applies). Avoid "
+    "`[5.0, 6.7]` m/s hunt band (use `4.9` or `6.8`). Short bursts `<= 20` ticks when any of Q2–Q4 is yes."
+)
+_ALPASIM_SPEED_RULE = (
+    "Q1 urban/intersection/turn (<= 7 m/s) · Q2 follow lead (`4 + 0.25*v` m) · "
+    "Q3 red/amber for YOUR lane (check `lights_sheet.png`) or stop sign · Q4 path conflict in 2 s (stop; "
+    "replayed cars do NOT brake for you) · Q5 stationary blockage with clear passing room (< 4 m lateral "
+    "offset). Always use even `ticks` (10–20 near traffic, 20–40 open road); AlpaSim linear MPC tracks plans."
+)
 
 
 def build_map_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
@@ -288,22 +348,26 @@ def build_map_continuation_prefix(agent, leaderboard: str, track: str, alpasim_b
                                   map_first=None, tokopt=None, max_context: int = 90_000) -> str:
     """Slim Spawn #2+ continuation prefix for map-first chunked-context mode."""
     n = agent.tool_names
-    only = agent.prompt_note or "Use only the carla tools."
     tok = tokopt if (map_first is not None and tokopt is not None) else _tokopt.TokOpt()
+    only = _agent_only_note(agent, tok)
+    body = alpasim_body or {"front_m": 2.44, "rear_m": 2.45, "half_width_m": 0.92}
+    guide_doc = "map_first_guide_alpasim" if alpasim_body else "map_first_guide"
     text = MAP_CHUNKED_CONTINUATION.format(
+        sim_prefix="" if alpasim_body else "CARLA ",
         leaderboard=leaderboard, track=track, max_ctx_k=max(1, max_context // 1000),
         probe=n["probe"], read=n["read"], write_script=n["write_script"],
         run_script=n["run_script"], write_mission_log=n["write_mission_log"], only=only,
+        front_m=body["front_m"], rear_m=body["rear_m"], half_width_m=body["half_width_m"],
+        speed_rule=_ALPASIM_SPEED_RULE if alpasim_body else _CARLA_SPEED_RULE,
     )
     if alpasim_body:
         text += ALPASIM.format(**alpasim_body)
         text += MAP_ALPASIM
     if tok.codex_yield and agent.name == "codex":
         text += "\n" + MAP_CODEX_YIELD
-    if tok.direct_read and agent.name == "gemini":
-        text += "\n" + MAP_DIRECT_READ_GEMINI.format(read=n["read"])
-    elif tok.attach:
-        text += "\n" + (MAP_ATTACH_SELECTIVE if tok.selective_cams else MAP_ATTACH.format(read=n["read"]))
+    media = _media_instructions(agent, tok, alpasim_body, guide_doc)
+    if media:
+        text += "\n" + media
     if tok.draft_fastpath:
         text += "\n" + MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
     if map_first and map_first.get("stop_zones"):
