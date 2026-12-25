@@ -89,6 +89,9 @@ for ((j = 0; j < PER_GPU; j++)); do
         # CARLA's -graphicsadapter
         lane_env=(CUDA_VISIBLE_DEVICES="${GPUS[g]}" GPU_RANK=0 LANE_GPU_INDEX="$g")
         if [ -n "${ALPASIM_GARAGE:-}" ]; then
+            # AlpaSim's run_alpasim_local.py overrides CUDA_VISIBLE_DEVICES with services.*.gpus=[GPU_RANK],
+            # so pass the job-local GPU index (GPUS[g]) rather than 0, and keep all job GPUs visible.
+            lane_env=(GPU_RANK="${GPUS[g]}" LANE_GPU_INDEX="$g")
             # AlpaSim's services on this GPU, on ports of this lane's own (Alpasim_garage keeps 25 ranges per GPU)
             node_gpu="$(LOCAL_RANK=$g "$ALPASIM_PY" -m alpasim_garage.ports)"
             ports="$(ALPASIM_GARAGE_NODE_GPU="$node_gpu" "$ALPASIM_PY" -m alpasim_garage.ports "$j" "$node_gpu")"
