@@ -58,6 +58,12 @@ def doctor(args):
        and any(t2d_packs.glob("*/carla-pack.json")),
        f"Tail2Drive (checkout {t2d}, CARLA 1.0 {t2d_bin or t2d_carla}, packs {t2d_packs}) (optional)",
        "bash scripts/setup_tail2drive.sh")
+    lb2 = REPO / "third_party/lead/3rd_party/leaderboard/leaderboard"
+    n_l6 = len(list((REPO / "third_party/lead/data/benchmark_routes/longest6").glob("*.xml")))
+    n_t13 = len(list((REPO / "third_party/lead/data/benchmark_routes/Town13").glob("*.xml")))
+    ok(lb2.is_dir() and n_l6 == 36 and n_t13 == 20,
+       f"CARLA Leaderboard 2.0: Longest6 v2 ({n_l6}/36) + Town13 Val ({n_t13}/20) (optional)",
+       "bash scripts/setup_leaderboard2.sh")
     gpu = shutil.which("nvidia-smi") and subprocess.run(["nvidia-smi", "-L"], capture_output=True).returncode == 0
     good &= ok(bool(gpu), "NVIDIA GPU visible", "CARLA renders on the GPU")
     carla_port = int(os.environ.get("CARLA_PORT", 20000))

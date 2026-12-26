@@ -7,8 +7,8 @@
 Per session directory it reads:
   result.json     leaderboard scoring: DS (score_composed), RC (score_route), IS (score_penalty),
                   status and infractions. Written by the evaluator when the route ends.
-  session.json    launch metadata, including the benchmark (bench2drive | fail2drive | tail2drive) and the
-                  access level (privileged | sensors).
+  session.json    launch metadata, including the benchmark (bench2drive | fail2drive | tail2drive |
+                  longest6 | town13) and the access level (privileged | sensors).
   commands.jsonl  the daemon's command log: how many decisions the driver made and wall-clock time.
 
 Sessions without a scored record (killed or crashed before scoring) are reported with DS 0 and

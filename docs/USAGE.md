@@ -49,6 +49,11 @@ Add `--benchmark tail2drive` for Tail2Drive (requires CARLA 1.0 + AdditionalMaps
 `bash scripts/setup.sh --tail2drive`). Tail2Drive is scored by scenario oracle (`tools/t2d_score.py`).
 See `benchmark/TAIL2DRIVE.md`.
 
+Add `--benchmark longest6` (36 routes in `benchmark/routes/longest6.txt`) or `--benchmark town13`
+(20 routes in `benchmark/routes/town13.txt`) for official CARLA Leaderboard 2.0 long-horizon
+benchmarks (after `bash scripts/setup.sh --leaderboard2` or `--bev`). Both use stock CARLA 0.9.15
+with official Leaderboard 2.0 rules (200 m route spacing, 180 s blocked timeout, no 4000-tick cap).
+
 ## Agent families
 
 | `--agent` | CLI | Auth |
