@@ -21,7 +21,14 @@ from reins.adapters.base import Agent, Event, copy_secret
 from reins.mcp_server import REPO
 
 PREFIX = "mcp_carla_"
-AUTH_FILES = ("antigravity-oauth-token", "installation_id", "jetski_state.pbtxt")
+AUTH_FILES = (
+    "antigravity-oauth-token",
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token-unified-session",
+    "installation_id",
+    "jetski_state.pbtxt",
+    "antigravity_state.pbtxt",
+)
 OFFLOAD_RE = re.compile(r"^[^/]+/\.system_generated/steps/\d+/(?:media_\d+\.(?:jpg|jpeg|png)|output\.txt)$")
 _ERROR_STATES = frozenset({"ERROR", "FAILED", "DENIED", "CANCELLED"})
 

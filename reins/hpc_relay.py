@@ -10,7 +10,7 @@ the session has ended and its result.json is here, with the session's exit code.
 Env: HPC_HOST (ssh alias, e.g. jz3)  HPC_POOL (the job's pool directory on the cluster)
      HPC_CODE (this repo on the cluster)  HPC_LANE (0)  PROBE_PORT (8790)
      HPC_NAME (SESSION_DIR's name): the session's on the cluster, new for each attempt
-     BENCHMARK (bench2drive): bench2drive, fail2drive, tail2drive or alpasim
+     BENCHMARK (bench2drive): bench2drive, fail2drive, tail2drive, longest6, town13 or alpasim
      hpc_mailbox.PASSED_ON (ACCESS, TFV6_CAMERAS, PID_PRESET...): passed on to the session
 """
 
@@ -210,7 +210,8 @@ def main(argv: List[str]) -> int:
     if not NAME.match(name):
         raise SystemExit(f"the session's name on the cluster takes letters, digits, _ . - only, not {name!r}")
     pool = e["HPC_POOL"].rstrip("/")
-    remote = Remote(ssh_prefix(e["HPC_HOST"], lane), e["HPC_CODE"].rstrip("/"), pool, name, session)
+    remote = Remote(ssh_prefix(e["HPC_HOST"], lane), e["HPC_CODE"].rstrip("/"), pool, name, session,
+                    python=e.get("HPC_PYTHON", "python3"))
     spec = {"name": name, "route": route, "benchmark": e.get("BENCHMARK", "bench2drive"),
             "env": {k: e[k] for k in PASSED_ON if k in e and e[k] != ""}}
     t0 = time.monotonic()
