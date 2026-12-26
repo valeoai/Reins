@@ -1,6 +1,6 @@
 """Routes or AlpaSim scenes driven side by side, their simulators in one job on an HPC cluster (docs/HPC.md).
 
-    reins batch routes.txt --hpc-lanes 4 --out sessions/b2d --agent claude --config bev [--benchmark fail2drive|tail2drive]
+    reins batch routes.txt --hpc-lanes 4 --out sessions/b2d --agent claude --config bev [--benchmark fail2drive|tail2drive|longest6|town13]
 
 Each of the lanes first-lane .. first-lane + hpc-lanes - 1 of the job drives one route at a time, with
 `reins run --hpc-pool` (session OUT/<route>, its output in OUT/logs/). How many lanes share a GPU is set where

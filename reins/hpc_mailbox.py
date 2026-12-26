@@ -46,6 +46,7 @@ LOAD_TIMEOUT_S = float(os.environ.get("RELAY_LOAD_TIMEOUT_S", 1800))  # abort hu
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\Z")
 REPO = Path(__file__).resolve().parents[1]
 SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2drive": REPO / "scripts" / "run_session.sh",
+                   "longest6": REPO / "scripts" / "run_session.sh", "town13": REPO / "scripts" / "run_session.sh",
                    "tail2drive": REPO / "scripts" / "run_session_tail2drive.sh",
                    "alpasim": REPO / "scripts" / "run_session_alpasim.sh"}
 # What the driver's side may set for a session: the session scripts' own switches. Their values reach sed

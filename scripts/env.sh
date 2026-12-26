@@ -13,6 +13,8 @@
 #                          stock CARLA 0.9.15 at CARLA_ROOT  (scripts/setup_bench2drive.sh)
 #   fail2drive             the vendored Fail2Drive at third_party/fail2drive, against the F2D CARLA build
 #                          with the 30 novel assets at F2D_CARLA_ROOT  (scripts/setup_fail2drive.sh)
+#   longest6 / town13      official CARLA Leaderboard 2.0 at third_party/lead/3rd_party, against the
+#                          stock CARLA 0.9.15 at CARLA_ROOT  (scripts/setup_leaderboard2.sh or --bev)
 #
 # Both forks ship packages literally named `leaderboard` and `srunner`, and importing the wrong one
 # does not raise -- it silently scores the route under the other benchmark's rules. So switching
@@ -38,6 +40,7 @@ export REPO_ROOT
 export BENCHMARK="${BENCHMARK:-bench2drive}"
 export B2D_ROOT="$REPO_ROOT/third_party/Bench2Drive"
 export F2D_ROOT="$REPO_ROOT/third_party/fail2drive"
+export LB2_ROOT="$REPO_ROOT/third_party/lead/3rd_party"
 
 # CARLA_ROOT means a different install per benchmark, so switching benchmarks in a live shell must
 # not inherit the other one's -- while still preserving a user-exported custom CARLA_ROOT.
@@ -95,8 +98,27 @@ case "$BENCHMARK" in
         export SCENARIO_RUNNER_ROOT="$F2D_ROOT/scenario_runner"
         unset _probe_f2d_root
         ;;
+    longest6|town13)
+        if [ -n "${PROBE_BENCHMARK_ACTIVE:-}" ] && [ "$PROBE_BENCHMARK_ACTIVE" = "fail2drive" ] \
+            && [ "${CARLA_ROOT:-}" = "${F2D_CARLA_ROOT:-$HOME/f2d_carla}" ]; then
+            _probe_next_carla="${_PROBE_SAVED_CARLA_ROOT:-$HOME/carla}"
+        else
+            _probe_next_carla="${CARLA_ROOT:-$HOME/carla}"
+        fi
+        export LEADERBOARD_ROOT="$LB2_ROOT/leaderboard"
+        export SCENARIO_RUNNER_ROOT="$LB2_ROOT/scenario_runner"
+        if [ ! -d "$LEADERBOARD_ROOT/leaderboard" ] || [ ! -d "$SCENARIO_RUNNER_ROOT/srunner" ]; then
+            echo "ERROR: CARLA Leaderboard 2.0 not found at $LB2_ROOT. Run:  bash scripts/setup_leaderboard2.sh" >&2
+            unset _probe_prev_carla _probe_next_carla
+            return 1
+        fi
+        export CARLA_ROOT="$_probe_next_carla"
+        if [ ! -x "$CARLA_ROOT/CarlaUE4.sh" ]; then
+            echo "WARNING: no CARLA at CARLA_ROOT=$CARLA_ROOT (install: CARLA_ROOT=... bash scripts/setup_carla.sh)" >&2
+        fi
+        ;;
     *)
-        echo "ERROR: BENCHMARK must be bench2drive or fail2drive, got '$BENCHMARK'" >&2
+        echo "ERROR: BENCHMARK must be bench2drive, fail2drive, longest6 or town13, got '$BENCHMARK'" >&2
         unset _probe_prev_carla _probe_next_carla
         return 1
         ;;
@@ -138,6 +160,7 @@ while [ -n "$_probe_rest" ]; do
         "" | "$REPO_ROOT" \
            | "$B2D_ROOT/leaderboard" | "$B2D_ROOT/scenario_runner" \
            | "$F2D_ROOT/leaderboard" | "$F2D_ROOT/scenario_runner" \
+           | "$LB2_ROOT/leaderboard" | "$LB2_ROOT/scenario_runner" \
            | "$CARLA_ROOT/PythonAPI/carla" \
            | "${_probe_prev_carla:+$_probe_prev_carla/PythonAPI/carla}" \
            | "${F2D_CARLA_ROOT:+$F2D_CARLA_ROOT/PythonAPI/carla}") continue ;;
