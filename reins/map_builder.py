@@ -839,6 +839,15 @@ class MapBuilder:
         os.environ["CARLA_PROBE_PERCEPTION_ADDR"] = self.addr
         objects._pc = None                            # its client is cached with the address it was made with
 
+    def reset_after_cruise(self) -> None:
+        """Clear stale pre-cruise tracks and occupancy after a long System-1 autopilot cruise."""
+        self.collect()
+        if self.tracker is not None:
+            self.tracker = Tracker()
+        self.occ = None
+        self.lidar_cloud = None
+        self.lidar_step = -1
+
     def log_zones(self) -> None:
         """Zones left behind since the last call, for the analysis of the drive (maps/stop_zones.jsonl)."""
         if self.zones is not None and self.zones.closed:

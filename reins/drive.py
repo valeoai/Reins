@@ -200,6 +200,7 @@ def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, m
         work = home / "work"
         work.mkdir()
         env = agent.environment(home)
+        env.pop("REINS_DECISION_API_KEY", None)
         preflight(agent, home, work, env, session, addr, code, perception, model, effort)
 
         allowlist = (home / "image_allowlist.txt") if (direct_read and agent.name == "gemini") else None
@@ -281,6 +282,7 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
         work = home / "work"
         work.mkdir()
         env = agent.environment(home)
+        env.pop("REINS_DECISION_API_KEY", None)
         preflight(agent, home, work, env, session, addr, code, perception, model, effort)
 
         initial_percept_path = home / "initial_percept.json"

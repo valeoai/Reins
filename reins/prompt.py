@@ -217,8 +217,153 @@ def _media_instructions(agent, tok: _tokopt.TokOpt, alpasim_body, guide_doc: str
     return ""
 
 
+GUARDED_CRUISE = """
+## Guarded Closed-Loop Autopilot (`{cruise_cmd}`)
+You have a sensors-only closed-loop System-1 autopilot (`{cruise_cmd}` using {s1_name}):
+- Call `{cruise_cmd}(max_ticks=200, percept=true, why=...)` on routine stretches; it drives closed-loop and
+  stops early (`reason: "tfv6_guard:..."`) on hazards, signals, maneuvers, ensemble uncertainty, or stalls.
+- On wake, inspect the cameras{s2_inspect} and resolve exceptions surgically before handing back to `{cruise_cmd}`.
+"""
+
+GUARDED_CRUISE_EXCEPTION = """
+## 2-Tier Exception-Driven Autopilot (`{cruise_cmd}` — Exception Fallback)
+You have a closed-loop System-1 autopilot (`{cruise_cmd}` using {s1_name}) with exception-only wakes:
+- Default to `{cruise_cmd}(max_ticks=1800, percept=true, why=...)`. **Do NOT cap `max_speed`** on routine stretches.
+- On routine `reason="ticks"` wakeups, verify `{front_cam}`{back_cams} and resume `{cruise_cmd}(max_ticks=1800, percept=true)`.
+- On guard wakes (`hazard_ahead`, `ensemble_uncertain`, `stalled`, `off_route`), resolve static/OOD/blocked-lane/
+  emergency/off-route exceptions{s2_action} and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)` once clear.
+"""
+
+GUARDED_CRUISE_DECISION = """
+## 3-Tier Event-Driven Autopilot (`{cruise_cmd}` + System-1.5 Watchdog + {s2_label})
+This session provides a 3-tier driving stack:
+- **System 1 (`{cruise_cmd}`):** {s1_desc}
+- **System 1.5 (Multimodal Watchdog):** Monitors `{front_cam}`{back_cams} at 1 Hz (plus immediate checks on
+  uncertainty or persistent TTC conflicts). It trims excessive speed in tight corridors without waking you,
+  and wakes you (`reason: "tfv6_guard:decision_wake"`) ONLY for high-confidence semantic exceptions (emergency
+  vehicles, OOD obstacles/animals, physically blocked lanes, or unusual detour/road-closed message boards).
+  Local guards also wake you on `hazard_ahead` (close emergency vehicle), `stalled` (stopped >= 12 s without
+  a red light, or >= 45 s at a red light), or `off_route` (missed turn or wrong fork).
+- **System 2 ({s2_label}):** {s2_desc}
+
+### Hard Operating Rules (CRITICAL)
+1. **ALWAYS default to long, event-driven `{cruise_cmd}(max_ticks=1800, percept=true)`:**
+   - **NEVER shorten `max_ticks` to 100–250 ticks** to "check in" before intersections, red lights, stop signs,
+     turns, or merges — System 1 and System 1.5 already monitor continuously.
+   - **Do NOT cap `max_speed`** for routine driving (leave `max_speed` unset so speeds match traffic).
+   - **Do NOT override `wake_on_signal`, `wake_on_maneuver`, or `wake_on_hazard` to `true`.**
+   - `{cruise_cmd}` does **NOT** require `map=`: you can engage or resume it directly after inspecting the cameras.
+2. **On a routine `reason="ticks"` wakeup (no guard trigger):**
+   - Draft-map generation is skipped on routine `ticks` wakeups to keep handbacks instant.
+   - **Do NOT switch to manual `apply_plan`, `set_control`, or `hold` for normal intersections, stop signs,
+     red lights, or routine traffic!** Verify `{front_cam}`{back_cams} and immediately call
+     `{cruise_cmd}(max_ticks=1800, percept=true)` unless there is an unmistakable emergency vehicle, OOD/static
+     lane blocker, or off-route error (if you spot one, call `percept` to get the full draft map).
+3. **On a guard wake (`decision_wake`, `hazard_ahead`, `stalled`, `off_route`):**
+   - First check `{front_cam}` and {back_cams_bold} to verify `trigger_detail`. If it is a false alarm in
+     normal moving traffic, immediately resume `{cruise_cmd}(max_ticks=1800, percept=true)`.
+   - **Static / OOD / Blocked-Lane / Emergency-Yield exceptions** (animals, walls, debris, stalled behind a
+     double-parked car/construction zone, or yielding to a flashing emergency vehicle): {s2_static_rule}
+     and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)` the very first tick you are clear!
+   - **Moving dynamic traffic** (unprotected turns, busy junctions, merging cars): **NEVER chain multi-turn
+     manual `apply_plan` or raw `set_control` through moving vehicles!** Use a brief `hold(ticks=20..40)`
+     to let a fast conflict pass, or a temporary speed-capped `{cruise_cmd}(max_ticks=200, max_speed=5.0)`,
+     then return to unconstrained `{cruise_cmd}(max_ticks=1800, percept=true)`.
+   - **Off-route (`off_route`) or physically wedged recovery:** Check `nav.route_points_ego` and cameras,
+     rejoin the route cleanly, and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)`.
+     **Never use raw `set_control` at speed (`> 1 m/s`)**; use `set_control(..., reverse=true)` ONLY at
+     speed ≈ 0 if wedged nose-first against a curb/pole/barrier to back out cleanly in 15–30 ticks.
+"""
+
+GUARDED_CRUISE_SHORT = """- **Guarded Autopilot (`{cruise_cmd}`):** Use `{cruise_cmd}(max_ticks=200, percept=true, why=...)` on routine stretches; resolve guard wakes{s2_short_action} and hand back to `{cruise_cmd}`.
+"""
+
+GUARDED_CRUISE_EXCEPTION_SHORT = """- **Exception-Only Autopilot (`{cruise_cmd}`):** Default to `{cruise_cmd}(max_ticks=1800, percept=true)` with NO `max_speed` cap (needs no `map=`). On routine `ticks`, resume immediately; on guard wakes, resolve surgically{s2_short_action} and hand straight back.
+"""
+
+GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Event-Driven Autopilot (`{cruise_cmd}` + System-1.5 Watchdog + {s2_label}):** Always default to `{cruise_cmd}(max_ticks=1800, percept=true, why=...)` with NO `max_speed` cap (needs no `map=`) — **NEVER shorten `max_ticks` to 100–250 to check in before turns/lights/stop signs**. On routine `reason="ticks"` wakeups, verify `{front_cam}`{back_cams} and immediately resume `{cruise_cmd}(max_ticks=1800, percept=true)` unless there is an unmistakable OOD/static blocker, emergency vehicle, or off-route error. On guard wakes (`decision_wake`, `hazard_ahead`, `stalled`, `off_route`), {s2_short_wake} and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)` immediately once clear.
+"""
+
+
+def _guarded_cruise_block(guard_mode: str, *, alpasim: bool = False, map_first: bool = False, short: bool = False) -> str:
+    cruise_cmd = "flexfuser_cruise" if alpasim else "tfv6_cruise"
+    s1_name = "FlexFuser-D1" if alpasim else "TransFuser v6"
+    s1_desc = (
+        "FlexFuser-D1 running closed-loop at **10 Hz** on AlpaSim's linear MPC with sharp-turn curvature "
+        "speed protection and 10 Hz TTC protective yield braking. It handles routine lane following, car "
+        "following, curves, merges, and arterial speeds smoothly."
+        if alpasim else
+        "Full 3-seed TransFuser v6 ensemble running at **20 Hz** with LEAD's native controller, sequential "
+        "route planner, sharp-turn lateral-acceleration speed protection, and 20 Hz TTC protective yield "
+        "braking. It handles lane following, car following, traffic lights, stop signs, turns, merges, and "
+        "highway speeds far more reliably than open-loop manual `apply_plan` in moving traffic."
+    )
+    front_cam = "CAM_FRONT"
+    back_cams = " + `CAM_BACK_LEFT`/`CAM_BACK_RIGHT`" if alpasim else " + `CAM_BACK`"
+    back_cams_bold = "**`CAM_BACK_LEFT` / `CAM_BACK_RIGHT`**" if alpasim else "**`CAM_BACK`**"
+    if map_first:
+        s2_label = "Map-First System 2"
+        s2_desc = (
+            "Whenever a guard wakes you, the daemon has ALREADY built a fresh fused **draft text map** "
+            "(FlexFuser + SAM 3 + Depth Pro 2 + `LANES`/`CUTS`/`DOUBTS`) — zero perception scripting needed. "
+            "Use `lib/textmap.py` (including `TextMap.overlay()` for 3D camera-projected corridor verification) "
+            "or `map=\"draft\"` + `checked=...` for surgical maneuvers."
+            if alpasim else
+            "Whenever a guard wakes you, the daemon has ALREADY built a fresh fused **draft text map** "
+            "(TransFuser v6 + SAM 3 + Depth Pro 2 + `LANES`/`CUTS`/`STOP ZONES`/`DOUBTS`) — zero perception "
+            "scripting needed. Use `lib/textmap.py` (including `TextMap.overlay()` and `crossing`) or "
+            "`map=\"draft\"` + `checked=...` for surgical maneuvers."
+        )
+        s2_inspect = " and the fused draft text map"
+        s2_action = " using the pre-built draft text map (`lib/textmap.py` / `TextMap.overlay()`)"
+        s2_static_rule = (
+            "read the **already-attached fused draft text map** (objects, gaps, `LANES`, `CUTS`, `DOUBTS`), "
+            "verify tight bypass clearance with `TextMap.overlay()` if needed, execute a clean surgical "
+            "`apply_plan(..., map=...)` (or `hold` while yielding),"
+        )
+        s2_short_action = " using the attached draft text map"
+        s2_short_wake = (
+            f"verify `{front_cam}`{back_cams} against the **attached fused draft text map**, use `apply_plan(..., map=...)` "
+            "(with `TextMap.overlay()` on tight static/OOD/blocked-lane bypasses, or `set_control(..., reverse=true)` "
+            "ONLY at speed ≈ 0 if wedged), never chain manual plans in moving traffic (use short `hold` or temporary "
+            f"`{cruise_cmd}(max_ticks=200, max_speed=5.0)`),"
+        )
+    else:
+        s2_label = "Reins Perception Agent"
+        s2_desc = "Full perception/code agent (`lib/scene.py`, `lib/lanes.py`, Depth Pro 2, SAM 3) for surgical recovery."
+        s2_inspect = ""
+        s2_action = " using `lib/scene.py` / `lib/lanes.py`"
+        s2_static_rule = (
+            "inspect clearance with `lib/scene.py` / `lib/lanes.py`, execute a clean surgical `apply_plan` "
+            "(or `hold` while yielding),"
+        )
+        s2_short_action = ""
+        s2_short_wake = (
+            f"verify `{front_cam}`{back_cams}: use `apply_plan` ONLY for static/OOD/blocked-lane/emergency-yield/"
+            "off-route recovery (and `set_control(..., reverse=true)` ONLY at speed ≈ 0 if wedged), never chain "
+            f"manual plans in moving traffic (use short `hold` or temporary `{cruise_cmd}(max_ticks=200, max_speed=5.0)`),"
+        )
+    ctx = dict(
+        cruise_cmd=cruise_cmd, s1_name=s1_name, s1_desc=s1_desc,
+        front_cam=front_cam, back_cams=back_cams, back_cams_bold=back_cams_bold,
+        s2_label=s2_label, s2_desc=s2_desc, s2_inspect=s2_inspect,
+        s2_action=s2_action, s2_static_rule=s2_static_rule,
+        s2_short_action=s2_short_action, s2_short_wake=s2_short_wake,
+    )
+    if short:
+        tpl = (GUARDED_CRUISE_DECISION_SHORT if guard_mode == "decision"
+               else GUARDED_CRUISE_EXCEPTION_SHORT if guard_mode == "exception"
+               else GUARDED_CRUISE_SHORT)
+    else:
+        tpl = (GUARDED_CRUISE_DECISION if guard_mode == "decision"
+               else GUARDED_CRUISE_EXCEPTION if guard_mode == "exception"
+               else GUARDED_CRUISE)
+    return tpl.format(**ctx)
+
+
 def build(agent, leaderboard: str, track: str, perception_addr: str = "", library=False, bev=False,
-          privileged=False, alpasim_body=None, map_first=None, tokopt=None) -> str:
+          privileged=False, alpasim_body=None, map_first=None, tokopt=None,
+          guarded_cruise: bool = False, guard_mode: str = "strict") -> str:
     """alpasim_body: the car's front_m, rear_m and half_width_m on an AlpaSim scene, where FlexFuser takes
     TransFuser's place in the bev configuration.
     map_first: None, or the map-first session's features {"stop_zones", "tfv6", "tracks", "lidar"} (reins.run).
@@ -252,6 +397,8 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
             text += MAP_TRACKS
         if map_first["lidar"]:
             text += MAP_LIDAR
+        if guarded_cruise:
+            text += "\n" + _guarded_cruise_block(guard_mode, alpasim=bool(alpasim_body), map_first=True, short=False)
         return text
     text = BASE.format(leaderboard=leaderboard, track=track, probe=n["probe"], read=n["read"], only=only)
     if privileged:
@@ -284,6 +431,8 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
             text += MAP_TRACKS
         if map_first["lidar"]:
             text += MAP_LIDAR
+    if guarded_cruise:
+        text += _guarded_cruise_block(guard_mode, alpasim=bool(alpasim_body), map_first=(map_first is not None), short=False)
     return text
 
 
@@ -338,10 +487,12 @@ _ALPASIM_SPEED_RULE = (
 
 def build_map_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
                                bev=False, privileged=False, alpasim_body=None, map_first=None,
-                               tokopt=None, max_context: int = 90_000) -> str:
-    """Spawn #1 map-first prompt with adaptive chunked-context instructions."""
+                               tokopt=None, max_context: int = 90_000,
+                               guarded_cruise: bool = False, guard_mode: str = "strict") -> str:
+    """Spawn #1 map-first (or chunked bev) prompt with adaptive chunked-context instructions."""
     base = build(agent, leaderboard, track, perception_addr, library, bev, privileged,
-                 alpasim_body=alpasim_body, map_first=map_first, tokopt=tokopt)
+                 alpasim_body=alpasim_body, map_first=map_first, tokopt=tokopt,
+                 guarded_cruise=guarded_cruise, guard_mode=guard_mode)
     n = agent.tool_names
     return base + MAP_CHUNKED_SPAWN1_NOTE.format(
         max_ctx_k=max(1, max_context // 1000),
@@ -350,7 +501,8 @@ def build_map_stateless_prefix(agent, leaderboard: str, track: str, perception_a
 
 
 def build_map_continuation_prefix(agent, leaderboard: str, track: str, alpasim_body=None,
-                                  map_first=None, tokopt=None, max_context: int = 90_000) -> str:
+                                  map_first=None, tokopt=None, max_context: int = 90_000,
+                                  guarded_cruise: bool = False, guard_mode: str = "strict") -> str:
     """Slim Spawn #2+ continuation prefix for map-first chunked-context mode."""
     n = agent.tool_names
     tok = tokopt if (map_first is not None and tokopt is not None) else _tokopt.TokOpt()
@@ -381,7 +533,34 @@ def build_map_continuation_prefix(agent, leaderboard: str, track: str, alpasim_b
         text += MAP_TRACKS
     if map_first and map_first.get("lidar"):
         text += MAP_LIDAR
+    if guarded_cruise:
+        text += "\n" + _guarded_cruise_block(guard_mode, alpasim=bool(alpasim_body), map_first=(map_first is not None), short=True)
     return text
+
+
+def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
+                           bev=False, privileged=False, reset_every: int = 1, max_context: int = 90_000,
+                           guarded_cruise: bool = False, guard_mode: str = "strict",
+                           alpasim_body=None, map_first=None, tokopt=None) -> str:
+    """Chunked-context Spawn #1 prompt (compatible with both bev and map-first System 2)."""
+    del reset_every
+    return build_map_stateless_prefix(
+        agent, leaderboard, track, perception_addr, library=library, bev=bev, privileged=privileged,
+        alpasim_body=alpasim_body, map_first=map_first, tokopt=tokopt, max_context=max_context or 90_000,
+        guarded_cruise=guarded_cruise, guard_mode=guard_mode,
+    )
+
+
+def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, perception_addr: str = "", library=False,
+                                        bev=False, privileged=False, reset_every: int = 1, max_context: int = 90_000,
+                                        guarded_cruise: bool = False, guard_mode: str = "strict",
+                                        alpasim_body=None, map_first=None, tokopt=None) -> str:
+    """Chunked-context Spawn #2+ continuation prompt (compatible with both bev and map-first System 2)."""
+    del perception_addr, library, bev, privileged, reset_every
+    return build_map_continuation_prefix(
+        agent, leaderboard, track, alpasim_body=alpasim_body, map_first=map_first, tokopt=tokopt,
+        max_context=max_context or 90_000, guarded_cruise=guarded_cruise, guard_mode=guard_mode,
+    )
 
 
 def _format_history_lines(history: list) -> str:

@@ -44,6 +44,12 @@ LIGHT_STATES = {"traffic_green": "green", "traffic_red_normal": "red", "traffic_
 MIN_LIGHT_CELLS = 2  # filter single-cell noise blips in the BEV traffic-light mask
 
 
+def _npy_b64(a: np.ndarray) -> str:
+    buf = io.BytesIO()
+    np.save(buf, a, allow_pickle=False)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 def _post(frame_dir: str, score_min: float, lidar: Optional[Dict] = None) -> Dict:
     addr = os.environ.get("CARLA_PROBE_PERCEPTION_ADDR", "")
     if not addr:
@@ -55,6 +61,14 @@ def _post(frame_dir: str, score_min: float, lidar: Optional[Dict] = None) -> Dic
         fields = {"image_b64": base64.b64encode(f.read()).decode(), "score_min": score_min}
     if lidar is not None:                                  # map-first LiDAR sessions (the daemon's map_builder only)
         fields["lidar"] = lidar
+    else:
+        lidar_path = os.path.join(frame_dir, "TFV6_lidar.npz")
+        if os.path.exists(lidar_path):
+            with np.load(lidar_path, allow_pickle=False) as z:
+                if "lidar" in z:
+                    fields["lidar_npy_b64"] = _npy_b64(z["lidar"])
+                if "radar" in z:
+                    fields["radar_npy_b64"] = _npy_b64(z["radar"])
     body = json.dumps(fields).encode()
     req = urllib.request.Request(f"http://{addr}/scene", data=body, headers={"Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

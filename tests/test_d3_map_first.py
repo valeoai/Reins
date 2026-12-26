@@ -1,0 +1,298 @@
+"""Integration tests for 3-tier System 1 (TFv6 on CARLA / FlexFuser on AlpaSim) + System 1.5 + Map-First System 2."""
+from __future__ import annotations
+
+import base64
+import json
+import math
+from pathlib import Path
+from unittest import mock
+
+import cv2
+import numpy as np
+import pytest
+
+from reins import adapters, alpasim_session, flexfuser_server, mcp_server, prompt, run, tfv6_guard, tokopt
+
+
+def test_flexfuser_resample_poses_rig_10hz_and_unwrapped_yaw():
+    # 4 sparse poses at 0.5 s intervals (0.5, 1.0, 1.5, 2.0 s) curving left through yaw ~ pi -> -pi wrap
+    offsets_us = [500_000, 1_000_000, 1_500_000, 2_000_000]
+    poses = np.array([
+        [5.0, 0.2, 0.1],
+        [10.0, 0.8, 0.2],
+        [15.0, 1.8, 0.3],
+        [20.0, 3.2, 0.4],
+    ], dtype=np.float64)
+    out = flexfuser_server._resample_poses_rig(poses, offsets_us, horizon=50, step_s=0.1)
+    assert out.shape == (50, 3)
+    assert np.all(np.isfinite(out))
+    # t=0.5s is index 4, t=1.0s is index 9, t=2.0s is index 19
+    assert np.allclose(out[4], poses[0], atol=1e-6)
+    assert np.allclose(out[9], poses[1], atol=1e-6)
+    assert np.allclose(out[19], poses[3], atol=1e-6)
+    # Linear extrapolation past 2.0 s continues forward along last segment velocity (10 m/s in x)
+    assert out[29, 0] == pytest.approx(30.0, abs=1e-3)
+
+
+def test_alpasim_scale_poses_rig():
+    poses = np.column_stack([
+        np.arange(1, 51, dtype=np.float64) * 1.0,  # 10 m/s straight
+        np.zeros(50),
+        np.zeros(50),
+    ])
+    half = alpasim_session._scale_poses_rig(poses, raw_speed_mps=10.0, target_speed_mps=5.0)
+    assert half.shape == (50, 3)
+    assert half[0, 0] == pytest.approx(0.5, abs=1e-6)
+    assert half[9, 0] == pytest.approx(5.0, abs=1e-6)
+    # No scaling up when target >= raw
+    same = alpasim_session._scale_poses_rig(poses, raw_speed_mps=10.0, target_speed_mps=12.0)
+    assert np.allclose(same, poses)
+
+
+def test_alpasim_recorder_keeps_scene_input_route_free_and_plan_input_with_route():
+    class _Msg:
+        def __init__(self, payload: bytes, **attrs):
+            self._p = payload
+            for k, v in attrs.items():
+                setattr(self, k, v)
+
+        def SerializeToString(self):
+            return self._p
+
+    class _FakeDriver:
+        def start_session(self, req, ctx):
+            return None
+
+        def submit_image_observation(self, req, ctx):
+            return None
+
+        def submit_egomotion_observation(self, req, ctx):
+            return None
+
+        def submit_route(self, req, ctx):
+            return None
+
+    rec = alpasim_session.Recorder()
+    rec.install(_FakeDriver)
+    try:
+        drv = _FakeDriver()
+        drv.start_session(_Msg(b"START"), None)
+        drv.submit_image_observation(
+            _Msg(b"IMG1", camera_image=type("C", (), {"logical_id": alpasim_session.FRONT, "frame_end_us": 1_000_000})()),
+            None,
+        )
+        drv.submit_egomotion_observation(
+            _Msg(b"EGO1", trajectory=type("T", (), {"poses": [type("P", (), {"timestamp_us": 1_000_000})()]})()),
+            None,
+        )
+        drv.submit_route(_Msg(b"ROUTE_PROTO"), None)
+
+        sc = rec.scene_input(1_000_000, 1_000_000, 1.5)
+        pl = rec.plan_input(1_000_000, 1_000_000, 1.5)
+        assert "route" not in sc
+        assert base64.b64decode(pl["route"]) == b"ROUTE_PROTO"
+        assert pl["images"] == sc["images"]
+    finally:
+        rec.uninstall(_FakeDriver)
+
+
+def test_alpasim_system1_flexfuser_cruise_and_unstitched_decision_images(monkeypatch):
+    alpasim_session.install_stubs()
+    Agent = alpasim_session.make_agent_class()
+    a = Agent()
+    a._ego = {"x": 0.0, "y": 0.0, "yaw": 0.0, "speed": 6.0}
+    a._tfv6_cruise_addr = "127.0.0.1:8795"
+    a._tfv6_guard_mode = "decision"
+    a._advance = {"ticks": 20}
+    a.alpasim_ahead = np.array([[20.0, 0.0], [40.0, 0.0]])
+    a.alpasim_plan_input = lambda: {"session": "s", "images": ["i"], "egomotion": ["e"], "route": "r",
+                                    "time_us": 1_000_000, "rig_to_centre_m": 1.4}
+    assert a._cruise_enabled() is True
+
+    # Unstitched rear cameras for System-1.5 watchdog (no CAM_BACK, separate CAM_BACK_LEFT + CAM_BACK_RIGHT)
+    blank = np.zeros((64, 96, 3), dtype=np.uint8)
+    a._last_input = {
+        "CAM_FRONT": (1, blank),
+        "CAM_BACK_LEFT": (1, blank),
+        "CAM_BACK_RIGHT": (1, blank),
+        "IMU": (1, np.array([0.0, 0.0, 9.81, 0.0, 0.0, 0.0, 0.0])),
+    }
+    front, back, extra = a._decision_images()
+    assert front is not None and back is None
+    assert [lbl for lbl, _ in extra] == ["REAR_LEFT (CAM_BACK_LEFT)", "REAR_RIGHT (CAM_BACK_RIGHT)"]
+
+    # Mock FlexFuser /plan response -> AlpasimProbeAgent routes System 1 through FlexFuser
+    poses_rig = [[float(i) * 0.8, 0.0, 0.0] for i in range(1, alpasim_session.HORIZON + 1)]
+    fake_resp = {
+        "ok": True,
+        "model": "flexfuser",
+        "poses_rig": poses_rig,
+        "waypoints": [[float(i) * 4.0, 0.0] for i in range(1, 9)],
+        "target_speed_mps": 8.0,
+        "brake_prob": 0.0,
+        "speed_std_mps": 0.0,
+        "route_spread_m": 0.0,
+        "boxes": [],
+        "bev_hazards": {},
+    }
+    with mock.patch.object(tfv6_guard, "request_flexfuser_plan", return_value=fake_resp) as m_req:
+        state = {
+            "guard_cfg": dict(tfv6_guard.DECISION_GUARD_CFG),
+            "max_speed_cap": None,
+            "replan_calls": 0,
+            "max_speed_std": 0.0,
+            "max_route_spread": 0.0,
+            "last_target_speed": 0.0,
+            "last_brake_prob": 0.0,
+            "cautious_until_tick": 0,
+        }
+        a._tfv6_replan(state)
+        assert m_req.call_count == 1
+    assert state["replan_calls"] == 1
+    assert a._flexfuser_poses_rig is not None and a._flexfuser_poses_rig.shape == (alpasim_session.HORIZON, 3)
+
+    # In "tfv6" (System-1) mode, alpasim_plan returns FlexFuser's rig poses directly
+    a._mode = "tfv6"
+    out_poses = a.alpasim_plan(d=1.4)
+    assert np.allclose(out_poses, np.asarray(poses_rig), atol=1e-6)
+
+
+def test_map_first_as_system2_gate_exemption_and_lazy_map(tmp_path):
+    """Verify MAP_GATE exempts tfv6_cruise/flexfuser_cruise, routine ticks skip MapBuilder, guard wakes build map."""
+    alpasim_session.install_stubs()
+    from reins import agent as agent_mod
+
+    a = agent_mod.ProbeAgent()
+    a._access = "sensors"
+    a._sensors_only = True
+    a._require_why = True
+    a._map_gate = True
+    a._map_rows = (-1, [])
+    a._map_accepted = None
+    a._tfv6_cruise_addr = "127.0.0.1:8795"
+    a._tfv6_cameras = [{"id": "TFV6_1"}]
+    a._tfv6_guard_mode = "decision"
+    a._tfv6_ctrl = None
+    a._percept_on_advance = True
+    a._percept_cams = ["CAM_FRONT"]
+    a._percept_scale = 0.5
+    a._nearest_k = 10
+    a._full_res_frames = False
+    a._dense_rig = None
+    a._ego_state_file = False
+    a._truth_log = False
+    a._cameras = [{"id": "CAM_FRONT", "x": 1.5, "y": 0.0, "yaw": 0.0, "fov": 90}]
+    a._out = tmp_path
+    a._camera_model_path = tmp_path / "cameras.json"
+    a._tok = tokopt.parse({"REINS_TOKOPT": "B"})
+    a._legend_sent = True
+    a._ego = {"x": 0.0, "y": 0.0, "yaw": 0.0, "speed": 5.0}
+    a._ego_body = {"front_m": 2.44, "rear_m": 2.45, "half_width_m": 0.92}
+    a._last_control = {"steer": 0.0, "throttle": 0.0, "brake": 0.0}
+    a._stopped_run = 0
+    a._max_ticks = None
+    a._stop = None
+    a._start = None
+    a._route = None
+    a._route_cum = None
+    a._plan_world = None
+    a._plan_done = False
+    a._mode = "hold"
+    a._next_notices = []
+    a._collisions = []
+    a._advance = None
+    a._traj_log = None
+    a._truth_traj = None
+    a._pending_decision = None
+    a._cmd_log = open(tmp_path / "commands.jsonl", "a")
+    a.step = 10
+    a._sim_time = 0.5
+    a._frame = 10
+    blank = np.zeros((32, 48, 3), dtype=np.uint8)
+    a._last_input = {
+        "CAM_FRONT": (10, blank),
+        "TFV6_1": (10, blank),
+        "GPS": (10, np.zeros(3)),
+        "IMU": (10, np.array([0.0, 0.0, 9.81, 0.0, 0.0, 0.0, 0.0])),
+    }
+    a._lidar_buf = None
+    a._lidar = None
+    a._info_extras = False
+    a._want_collision_sensor = False
+
+    mb = mock.MagicMock()
+    mb.build.return_value = ["MAP step=10 DRAFT", "ROAD: straight"]
+    a._map_builder = mb
+    a._map_cams = ["CAM_FRONT"]
+    sent = []
+    a._server = mock.MagicMock(send=lambda msg: sent.append(msg))
+
+    # 1. apply_plan without map= MUST still be refused by MAP_GATE
+    res_plan = a._dispatch({"cmd": "apply_plan", "waypoints": [[5, 0], [10, 0]], "ticks": 10, "why": "test"})
+    assert res_plan is not None and res_plan["ok"] is False and "map=" in res_plan["error"]
+
+    # 2. tfv6_cruise without map= MUST succeed (exempt from MAP_GATE)
+    with mock.patch.object(a, "_tfv6_replan", return_value={"ok": True}):
+        res_cruise = a._dispatch({"cmd": "tfv6_cruise", "max_ticks": 1800, "percept": True, "why": "cruise"})
+    assert res_cruise is None
+    assert a._advance is not None and a._advance["kind"] == "tfv6"
+
+    # 3. Routine reason="ticks" wake after >20 ticks resets tracker and SKIPS MapBuilder
+    a._advance["ticks"] = 1800
+    a._finish_advance("ticks")
+    assert mb.reset_after_cruise.call_count == 1
+    assert mb.build.call_count == 0
+    assert "map_skipped" in sent[-1] and "map" not in sent[-1]
+
+    # 4. Guard wake (tfv6_guard:decision_wake) MUST run MapBuilder and attach full draft map
+    a.step = 2000
+    with mock.patch.object(a, "_tfv6_replan", return_value={"ok": True}):
+        a._dispatch({"cmd": "tfv6_cruise", "max_ticks": 1800, "percept": True, "why": "cruise"})
+    a._advance["ticks"] = 50
+    a._tfv6_state["trigger"] = "decision_wake"
+    a._tfv6_state["trigger_detail"] = "ood_obstacle=0.91"
+    a._finish_advance("tfv6_guard:decision_wake")
+    assert mb.reset_after_cruise.call_count == 2
+    assert mb.build.call_count == 1
+    assert sent[-1]["map"] == ["MAP step=10 DRAFT", "ROAD: straight"]
+    assert sent[-1]["result"]["tfv6_cruise"]["trigger"] == "decision_wake"
+    a._cmd_log.close()
+
+
+def test_prompts_for_map_first_system2_carla_and_alpasim():
+    assert "flexfuser_cruise" in mcp_server.ADVANCING_COMMANDS
+    gem = adapters.get("gemini")
+    t_b = tokopt.parse({"REINS_TOKOPT": "B,direct_read,max_context=170000"})
+
+    # CARLA: System 1 = TransFuser v6 (tfv6_cruise), System 2 = Map-First
+    carla_p = prompt.build_map_stateless_prefix(
+        gem, "CARLA Leaderboard 2.0 (Longest6 v2)", "sensors", "", library=False, bev=False,
+        map_first=dict(stop_zones=True, tfv6=True, tracks=True, lidar=True, flexfuser=False),
+        tokopt=t_b, max_context=170_000, guarded_cruise=True, guard_mode="decision",
+    )
+    assert "tfv6_cruise(max_ticks=1800" in carla_p
+    assert "TransFuser v6" in carla_p
+    assert "Map-First System 2" in carla_p
+    assert "TextMap.overlay()" in carla_p
+    assert "decision_wake" in carla_p
+
+    # AlpaSim: System 1 = FlexFuser-D1 (flexfuser_cruise), System 2 = Map-First, unstitched rear cams
+    ego = {"front_m": 2.4, "rear_m": 2.4, "half_width_m": 1.08}
+    alpa_p = prompt.build_map_stateless_prefix(
+        gem, "AlpaSim", "sensors", "", library=False, bev=False, alpasim_body=ego,
+        map_first=dict(stop_zones=False, tfv6=False, tracks=False, lidar=False, flexfuser=True),
+        tokopt=t_b, max_context=170_000, guarded_cruise=True, guard_mode="decision",
+    )
+    assert "flexfuser_cruise(max_ticks=1800" in alpa_p
+    assert "FlexFuser-D1" in alpa_p
+    assert "CAM_BACK_LEFT" in alpa_p and "CAM_BACK_RIGHT" in alpa_p
+    assert "Map-First System 2" in alpa_p
+    assert "tfv6_cruise" not in alpa_p
+
+    alpa_cont = prompt.build_map_continuation_prefix(
+        gem, "AlpaSim", "sensors", alpasim_body=ego,
+        map_first=dict(stop_zones=False, tfv6=False, tracks=False, lidar=False, flexfuser=True),
+        tokopt=t_b, max_context=170_000, guarded_cruise=True, guard_mode="decision",
+    )
+    assert "flexfuser_cruise(max_ticks=1800" in alpa_cont
+    assert "Map-First System 2" in alpa_cont

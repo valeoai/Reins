@@ -52,5 +52,11 @@ if [ "$WITH_LIDAR" = 1 ]; then
         "$V/bin/python" -c "from huggingface_hub import snapshot_download as s; s('ln2697/tfv6', revision='$TFV6_REVISION', allow_patterns=['noradar_resnet34/*'], local_dir='$TP/lead/outputs/checkpoints')"
     fi
     echo "BEV LiDAR checkpoint ready: $CK_LIDAR"
+    CK_REGNET="$TP/lead/outputs/checkpoints/tfv6_regnety032"
+    if [ ! -f "$CK_REGNET/model_0030_2.pth" ]; then
+        uv pip install --python "$V/bin/python" huggingface_hub >/dev/null
+        "$V/bin/python" -c "from huggingface_hub import snapshot_download as s; s('ln2697/tfv6', revision='$TFV6_REVISION', allow_patterns=['tfv6_regnety032/*'], local_dir='$TP/lead/outputs/checkpoints')"
+    fi
+    echo "Full LiDAR+Radar TFv6 ready: $CK_REGNET"
 fi
 echo "BEV segmentation service ready: checkpoint $CK"

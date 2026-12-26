@@ -51,7 +51,7 @@ SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2dri
                    "alpasim": REPO / "scripts" / "run_session_alpasim.sh"}
 # What the driver's side may set for a session: the session scripts' own switches. Their values reach sed
 # and the shell there, hence the short alphabet.
-PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "CORNER_BLOCKED_S", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
+PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "TFV6_LIDAR", "TFV6_RADAR", "TFV6_NUM_CAMERAS", "TFV6_GUARD_MODE", "FLEXFUSER", "TM_SEED", "CORNER_BLOCKED_S", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
              "RECORD_CAMERA_EVERY", "SIM_RECORD", "AGENT_MAX_TICKS", "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE")
 VALUE = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
 

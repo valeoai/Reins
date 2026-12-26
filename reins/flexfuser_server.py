@@ -79,6 +79,38 @@ class _Context:
         raise RuntimeError(f"{code}: {details}")
 
 
+def _resample_poses_rig(poses_rig: np.ndarray, offsets_us, horizon: int = 40, step_s: float = 0.1) -> np.ndarray:
+    """Resample FlexFuser's rig-frame ``(N, 3)`` ``[x, y, yaw]`` trajectory onto the 10 Hz AlpaSim grid."""
+    pts = np.asarray(poses_rig, dtype=np.float64).reshape(-1, 3)
+    if len(pts) == 0:
+        return np.zeros((horizon, 3), dtype=np.float64)
+    ts = np.asarray([float(u) / 1e6 for u in offsets_us[:len(pts)]], dtype=np.float64)
+    if len(ts) < len(pts):
+        dt = float(ts[1] - ts[0]) if len(ts) >= 2 else step_s
+        ts = np.arange(1, len(pts) + 1, dtype=np.float64) * dt
+    # Anchor at (t=0, x=0, y=0, yaw=0) in the current rig frame.
+    t_full = np.concatenate([[0.0], ts])
+    xy_full = np.vstack([np.zeros((1, 2), dtype=np.float64), pts[:, :2]])
+    yaw_full = np.unwrap(np.concatenate([[0.0], pts[:, 2]]))
+    grid = np.arange(1, horizon + 1, dtype=np.float64) * step_s
+    out = np.zeros((horizon, 3), dtype=np.float64)
+    t_end = float(t_full[-1])
+    inside = grid <= t_end + 1e-9
+    out[inside, 0] = np.interp(grid[inside], t_full, xy_full[:, 0])
+    out[inside, 1] = np.interp(grid[inside], t_full, xy_full[:, 1])
+    out[inside, 2] = np.interp(grid[inside], t_full, yaw_full)
+    if not np.all(inside):
+        dt_tail = max(float(t_full[-1] - t_full[-2]), 1e-3) if len(t_full) >= 2 else step_s
+        vx = float(xy_full[-1, 0] - xy_full[-2, 0]) / dt_tail if len(xy_full) >= 2 else 0.0
+        vy = float(xy_full[-1, 1] - xy_full[-2, 1]) / dt_tail if len(xy_full) >= 2 else 0.0
+        extra_t = grid[~inside] - t_end
+        out[~inside, 0] = xy_full[-1, 0] + vx * extra_t
+        out[~inside, 1] = xy_full[-1, 1] + vy * extra_t
+        out[~inside, 2] = yaw_full[-1]
+    out[:, 2] = np.arctan2(np.sin(out[:, 2]), np.cos(out[:, 2]))
+    return out
+
+
 class FlexFuser:
     def __init__(self, checkpoint: str, device: str = "") -> None:
         from py123d_garage.evaluation.alpasim.help.driver_service import GarageDriver
@@ -108,6 +140,24 @@ class FlexFuser:
             self._predictions = forward(*a, **k)
             return self._predictions
         self.policy.forward = keep
+
+    def _extract_scene(self, rows, labels, d: float, score_min: float):
+        g, ppm = self.grid, self.grid.bev_pixels_per_meter
+        boxes = []
+        for x, y, length, width, yaw, speed, cls, score in rows.tolist():
+            if score < score_min:
+                continue
+            cls_id = int(cls)
+            boxes.append({"class": BOX_NAMES.get(cls_id, str(cls_id)), "fwd": round(x / ppm + g.bev_min_x_m - d, 2),
+                          "left": round(y / ppm + g.bev_min_y_m, 2), "yaw_rel_deg": round(math.degrees(yaw), 1),
+                          "length_m": round(length / ppm, 2), "width_m": round(width / ppm, 2),
+                          "speed_mps": round(speed, 2), "score": round(score, 3)})
+        boxes.sort(key=lambda o: math.hypot(o["fwd"], o["left"]))
+        buf = io.BytesIO()
+        np.save(buf, labels.T, allow_pickle=False)      # the raster is [left, fwd]
+        bev = {"classes": BEV_NAMES, "fwd_min": g.bev_min_x_m - d, "left_min": g.bev_min_y_m,
+               "px_per_m": ppm, "labels_npy_b64": base64.b64encode(buf.getvalue()).decode()}
+        return boxes, bev
 
     def scene(self, body: dict) -> dict:
         from alpasim_grpc.v0 import egodriver_pb2 as pb
@@ -143,21 +193,81 @@ class FlexFuser:
                 labels = pred.bev_semantic[0].argmax(0).to("cpu").numpy().astype(np.int8)
             finally:
                 self._predictions = None
-        g, ppm = self.grid, self.grid.bev_pixels_per_meter
-        boxes = []
-        for x, y, length, width, yaw, speed, cls, score in rows.tolist():
-            if score < score_min:
-                continue
-            cls_id = int(cls)
-            boxes.append({"class": BOX_NAMES.get(cls_id, str(cls_id)), "fwd": round(x / ppm + g.bev_min_x_m - d, 2),
-                          "left": round(y / ppm + g.bev_min_y_m, 2), "yaw_rel_deg": round(math.degrees(yaw), 1),
-                          "length_m": round(length / ppm, 2), "width_m": round(width / ppm, 2),
-                          "speed_mps": round(speed, 2), "score": round(score, 3)})
-        boxes.sort(key=lambda o: math.hypot(o["fwd"], o["left"]))
-        buf = io.BytesIO()
-        np.save(buf, labels.T, allow_pickle=False)      # the raster is [left, fwd]
-        return {"boxes": boxes, "bev": {"classes": BEV_NAMES, "fwd_min": g.bev_min_x_m - d, "left_min": g.bev_min_y_m,
-                                        "px_per_m": ppm, "labels_npy_b64": base64.b64encode(buf.getvalue()).decode()}}
+        boxes, bev = self._extract_scene(rows, labels, d, score_min)
+        return {"boxes": boxes, "bev": bev}
+
+    def plan(self, body: dict) -> dict:
+        """Closed-loop FlexFuser-D1 System-1 planning for AlpaSim (`POST /plan`).
+
+        Replays the AlpaSim session observations INCLUDING the route polyline, returns the resampled
+        10 Hz rig-frame trajectory (`poses_rig`, 50 poses) plus Reins body-center ego `waypoints`,
+        implied `target_speed_mps`, `brake_prob`, and `boxes` for System-1 guards & System-1.5 telemetry.
+        """
+        from alpasim_grpc.v0 import egodriver_pb2 as pb
+
+        ctx, sid, d = _Context(), str(uuid.uuid4()), float(body["rig_to_centre_m"])
+        raw_score_min = body.get("score_min")
+        score_min = 0.3 if raw_score_min is None else float(raw_score_min)
+        start = pb.DriveSessionRequest.FromString(base64.b64decode(body["session"]))
+        start.session_uuid = sid
+        with self.lock:
+            dev = getattr(self, "device", "")
+            if dev and dev.startswith("cuda:"):
+                import torch
+                torch.cuda.set_device(dev)
+            self._predictions = None
+            try:
+                self.driver.start_session(start, ctx)
+                try:
+                    for raw in body["egomotion"]:
+                        m = pb.RolloutEgoTrajectory.FromString(base64.b64decode(raw)); m.session_uuid = sid
+                        self.driver.submit_egomotion_observation(m, ctx)
+                    for raw in body["images"]:
+                        m = pb.RolloutCameraImage.FromString(base64.b64decode(raw)); m.session_uuid = sid
+                        self.driver.submit_image_observation(m, ctx)
+                    route_b64 = body.get("route")
+                    if route_b64:
+                        rm = pb.RouteRequest.FromString(base64.b64decode(route_b64)); rm.session_uuid = sid
+                        self.driver.submit_route(rm, ctx)
+                    session = self.driver._get_session(sid, ctx)
+                    poses_rig_raw = self.driver._plan(self.policy, session, sid)
+                finally:
+                    self.driver.close_session(pb.DriveSessionCloseRequest(session_uuid=sid), ctx)
+                if self._predictions is None:
+                    raise RuntimeError("FlexFuser did not run: no front image or ego pose reached it")
+                pred = self._predictions.current_frame()
+                rows = pred.boxes.pred_bounding_box_image_system[0].copy()
+                labels = pred.bev_semantic[0].argmax(0).to("cpu").numpy().astype(np.int8)
+            finally:
+                self._predictions = None
+
+        horizon = max(1, int(body.get("horizon", 40)))
+        poses_10hz = _resample_poses_rig(poses_rig_raw, self.offsets, horizon=horizon, step_s=0.1)
+        # Convert rig-frame (x, y, yaw) to body-centre ego-frame [fwd, left] for guards/TTC:
+        # body centre is +d ahead of the rear axle along heading yaw.
+        cx = poses_10hz[:, 0] + d * (np.cos(poses_10hz[:, 2]) - 1.0)
+        cy = poses_10hz[:, 1] + d * np.sin(poses_10hz[:, 2])
+        # Subsample every 5 steps (0.5 s) for compact waypoints matching TFv6's spacing.
+        waypoints = [[round(float(cx[i]), 3), round(float(cy[i]), 3)] for i in range(4, len(cx), 5)]
+        # Implied target speed over the first 1.0 s (10 steps at 0.1 s).
+        xy0 = np.vstack([np.zeros((1, 2)), poses_10hz[:10, :2]])
+        target_speed = float(np.linalg.norm(np.diff(xy0, axis=0), axis=1).sum() / 1.0)
+        brake_prob = 1.0 if target_speed < 0.2 else 0.0
+        boxes, _bev = self._extract_scene(rows, labels, d, score_min)
+        return {
+            "model": "flexfuser",
+            "poses_rig": [[round(float(x), 4), round(float(y), 4), round(float(yw), 5)] for x, y, yw in poses_10hz],
+            "waypoints": waypoints,
+            "target_speed_mps": round(target_speed, 3),
+            "brake_prob": brake_prob,
+            "speed_entropy": 0.0,
+            "member_speeds_mps": [round(target_speed, 3)],
+            "speed_std_mps": 0.0,
+            "speed_spread_mps": 0.0,
+            "route_spread_m": 0.0,
+            "boxes": boxes,
+            "bev_hazards": {},
+        }
 
 
 def make_handler(m: FlexFuser):
@@ -172,14 +282,14 @@ def make_handler(m: FlexFuser):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"ok": True, "model": "flexfuser", "checkpoint": m.name,
+                self._send(200, {"ok": True, "model": "flexfuser", "checkpoint": m.name, "has_plan": True,
                                  "classes": sorted(BOX_NAMES.values()), "bev_classes": BEV_NAMES})
             else:
                 self._send(404, {"ok": False, "error": "unknown path"})
 
         def do_POST(self):
             t0 = time.time()
-            if self.path != "/scene":
+            if self.path not in ("/scene", "/plan"):
                 return self._send(404, {"ok": False, "error": "unknown path"})
             raw_len = self.headers.get("Content-Length")
             try:
@@ -197,7 +307,8 @@ def make_handler(m: FlexFuser):
             if not isinstance(body, dict):
                 return self._send(400, {"ok": False, "error": "request body must be a JSON object"})
             try:
-                self._send(200, {**m.scene(body), "ok": True, "ms": round((time.time() - t0) * 1000, 1)})
+                out = m.scene(body) if self.path == "/scene" else m.plan(body)
+                self._send(200, {**out, "ok": True, "ms": round((time.time() - t0) * 1000, 1)})
             except Exception as e:
                 self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc(limit=4)})
     return H

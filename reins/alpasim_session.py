@@ -451,13 +451,15 @@ LIGHT_CAMERAS = [
 
 class Recorder:
     """Keeps the last seconds of the runtime's messages to the driver, as sent: the session start, the
-    front camera's frames and the egomotion. The route is not kept: perception does not need it."""
+    front camera's frames and the egomotion. ``scene_input()`` omits the route (perception-only);
+    ``plan_input()`` includes the latest route protobuf for FlexFuser System-1 guarded cruise."""
 
     KEEP_US = 2_500_000
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.start = b""
+        self.route = b""
         self.images: Dict[int, bytes] = {}
         self.ego: Dict[int, bytes] = {}
         self._originals: Dict[Tuple[type, str], Any] = {}
@@ -477,6 +479,8 @@ class Recorder:
         wrap("start_session", self._start)
         wrap("submit_image_observation", self._image)
         wrap("submit_egomotion_observation", self._egomotion)
+        if hasattr(driver_cls, "submit_route"):
+            wrap("submit_route", self._route)
         driver_cls._reins_recorder_installed = True
 
     def uninstall(self, driver_cls: type) -> None:
@@ -490,7 +494,12 @@ class Recorder:
     def _start(self, request) -> None:
         data = request.SerializeToString()
         with self._lock:
-            self.start, self.images, self.ego = data, {}, {}
+            self.start, self.route, self.images, self.ego = data, b"", {}, {}
+
+    def _route(self, request) -> None:
+        data = request.SerializeToString()
+        with self._lock:
+            self.route = data
 
     def _image(self, request) -> None:
         if request.camera_image.logical_id == FRONT:
@@ -523,6 +532,15 @@ class Recorder:
                 "egomotion": [b64(m) for m in ego_msgs],
                 "time_us": now_us, "rig_to_centre_m": d}
 
+    def plan_input(self, image_time_us: int, now_us: int, d: float) -> Dict[str, Any]:
+        """Same observations as ``scene_input`` plus the latest AlpaSim route protobuf for System-1 FlexFuser /plan."""
+        out = self.scene_input(image_time_us, now_us, d)
+        with self._lock:
+            route_msg = self.route
+        if route_msg:
+            out["route"] = base64.b64encode(route_msg).decode()
+        return out
+
 
 # ------------------------------------------------------------------ the daemon
 def install_stubs() -> None:
@@ -549,9 +567,29 @@ def install_stubs() -> None:
     mod("srunner.scenariomanager.carla_data_provider", CarlaDataProvider=None)
 
 
+def _scale_poses_rig(poses_rig: np.ndarray, raw_speed_mps: float, target_speed_mps: float) -> np.ndarray:
+    """Rescale a rig-frame ``(H, 3)`` ``[x, y, yaw]`` trajectory along its own path when a speed cap applies."""
+    pts = np.asarray(poses_rig, dtype=np.float64).reshape(-1, 3)
+    if len(pts) == 0 or raw_speed_mps <= 1e-3 or target_speed_mps >= raw_speed_mps - 1e-3:
+        return pts.copy()
+    scale = max(0.0, min(1.0, float(target_speed_mps) / float(raw_speed_mps)))
+    n = len(pts)
+    t_orig = np.arange(0, n + 1, dtype=np.float64)
+    xy = np.vstack([np.zeros((1, 2), dtype=np.float64), pts[:, :2]])
+    yaw = np.unwrap(np.concatenate([[0.0], pts[:, 2]]))
+    t_new = np.arange(1, n + 1, dtype=np.float64) * scale
+    out = np.zeros((n, 3), dtype=np.float64)
+    out[:, 0] = np.interp(t_new, t_orig, xy[:, 0])
+    out[:, 1] = np.interp(t_new, t_orig, xy[:, 1])
+    yw = np.interp(t_new, t_orig, yaw)
+    out[:, 2] = np.arctan2(np.sin(yw), np.cos(yw))
+    return out
+
+
 def make_agent_class():
     from reins import agent as agent_mod
     from reins import geometry as geo
+    from reins import tfv6_control, tfv6_guard
 
     class AlpasimProbeAgent(agent_mod.ProbeAgent):
         def __init__(self) -> None:
@@ -566,7 +604,71 @@ def make_agent_class():
             self.alpasim_known: np.ndarray = np.zeros((0, 2))   # world points, every section sent so far
             self.alpasim_ahead: np.ndarray = np.zeros((0, 2))   # ... those still ahead
             self.alpasim_scene_input = None              # () -> dict, what the scene service needs at this step
+            self.alpasim_plan_input = None               # () -> dict, includes route for FlexFuser System-1 /plan
+            self._flexfuser_poses_rig: np.ndarray | None = None
             self.alpasim_sub: int = 0
+
+        def _cruise_enabled(self) -> bool:
+            return bool(self._tfv6_cruise_addr and self.alpasim_plan_input is not None)
+
+        def _tfv6_replan(self, state: Dict[str, Any]) -> Dict[str, Any]:
+            """Run one FlexFuser-D1 /plan query as AlpaSim's System-1 autopilot."""
+            if self.alpasim_plan_input is None:
+                return super()._tfv6_replan(state)
+            e = self._ego
+            assert e is not None
+            resp = tfv6_guard.request_flexfuser_plan(
+                self._tfv6_cruise_addr, {**self.alpasim_plan_input(), "horizon": HORIZON},
+            )
+            poses_rig = np.asarray(resp.get("poses_rig") or [], dtype=np.float64).reshape(-1, 3)
+            wps = np.asarray(resp.get("waypoints") or [], dtype=np.float64)
+            if wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2:
+                self._tfv6_ego_wps = wps
+                self._plan_world = geo.ego_to_world((e["x"], e["y"]), e["yaw"], wps)
+                self._plan_done = False
+            gcfg = state["guard_cfg"]
+            raw_ts = float(resp.get("target_speed_mps", 0.0))
+            ts = raw_ts
+            if state["max_speed_cap"] is not None:
+                ts = min(ts, state["max_speed_cap"])
+            curv_a = float(gcfg.get("curvature_max_lat_accel", 0.0))
+            if curv_a > 0.0 and self._tfv6_ego_wps is not None and len(self._tfv6_ego_wps) >= 3:
+                v_curv = tfv6_control.curvature_speed_limit(
+                    self._tfv6_ego_wps,
+                    max_lat_accel=curv_a,
+                    min_curvature=float(gcfg.get("curvature_min_kappa", 0.045)),
+                    min_speed_mps=float(gcfg.get("curvature_min_speed_mps", 4.5)),
+                )
+                if v_curv is not None and ts > v_curv:
+                    ts = v_curv
+                    state["curvature_cap_ticks"] = int(state.get("curvature_cap_ticks", 0)) + 1
+            cur_tick = int((self._advance or {}).get("ticks", 0))
+            if cur_tick < int(state.get("cautious_until_tick", 0)):
+                ts = tfv6_guard.apply_cautious_cap(ts, gcfg)
+            ttc_hit = tfv6_guard.predict_ttc_hazard(self._tfv6_ego_wps, float(e["speed"]), resp.get("boxes") or [], gcfg)
+            if ttc_hit is not None:
+                ts = 0.0
+                state["ttc_consec_ticks"] = int(state.get("ttc_consec_ticks", 0)) + 1
+                state["ttc_brake_ticks"] = int(state.get("ttc_brake_ticks", 0)) + 1
+                state["ttc_detail"] = ttc_hit[1]
+            else:
+                state["ttc_consec_ticks"] = 0
+                state["ttc_detail"] = ""
+            self._plan_speed = max(0.0, ts)
+            if len(poses_rig) == HORIZON:
+                self._flexfuser_poses_rig = _scale_poses_rig(poses_rig, raw_ts, self._plan_speed)
+            else:
+                self._flexfuser_poses_rig = None
+            state["last_nav_cmd"] = "LANEFOLLOW"
+            if len(self.alpasim_ahead):
+                tp_ego = geo.world_to_ego((e["x"], e["y"]), e["yaw"], self.alpasim_ahead[:1])[0]
+                state["last_tp_curr"] = [float(tp_ego[0]), float(tp_ego[1])]
+            state["replan_calls"] += 1
+            state["last_target_speed"] = self._plan_speed
+            state["last_brake_prob"] = float(resp.get("brake_prob", 0.0))
+            state["max_speed_std"] = max(state["max_speed_std"], float(resp.get("speed_std_mps", 0.0)))
+            state["max_route_spread"] = max(state["max_route_spread"], float(resp.get("route_spread_m", 0.0)))
+            return resp
 
         def _advance_reason(self):
             # Only pause on fresh AlpaSim step boundaries (sub == 0): prevents ticks=1 on sub=0 from
@@ -661,6 +763,11 @@ def make_agent_class():
                 spd = 0.0
             if self._mode == "raw":
                 return to_rig(raw_poses(spd, **self._raw), d)
+            if self._mode == "tfv6" and self._flexfuser_poses_rig is not None:
+                if self._plan_speed is not None and self._plan_speed < 0.05:
+                    s = speed_profile(spd, 0.0, a0)
+                    return to_rig(np.column_stack([s, np.zeros_like(s), np.zeros_like(s)]), d)
+                return self._flexfuser_poses_rig.copy()
             if self._mode == "plan" and self._plan_world is not None:
                 if self._plan_world is not self._alpasim_plan:       # a new plan starts where the ego is now
                     self._alpasim_plan = self._plan_world
@@ -785,6 +892,7 @@ def main(argv: List[str]) -> int:
             if recorder is not None:
                 snap, now = env._ep.snapshot, int(info["timestamp_us"])
                 agent.alpasim_scene_input = lambda snap=snap, now=now: recorder.scene_input(snap.image_time_us, now, d)
+                agent.alpasim_plan_input = lambda snap=snap, now=now: recorder.plan_input(snap.image_time_us, now, d)
             data = LazyInput(base, env._ep.snapshot.jpegs, views, step)
             for sub in range(TICKS_PER_STEP):
                 agent.alpasim_sub = sub
