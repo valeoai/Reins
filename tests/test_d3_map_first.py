@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import types
 from pathlib import Path
 from unittest import mock
 
@@ -296,3 +297,143 @@ def test_prompts_for_map_first_system2_carla_and_alpasim():
     )
     assert "flexfuser_cruise(max_ticks=1800" in alpa_cont
     assert "Map-First System 2" in alpa_cont
+
+
+def test_agy_decision_backend_parsing_and_sandbox():
+    from reins.decision import AgyDecisionBackend, DecisionImage, DecisionRequest, create
+    from reins.decision.prompts import DRIVING_WATCHDOG_QUESTIONS, evaluate_routing_policy
+
+    assert "agy_decision" in __import__("reins.decision", fromlist=["BACKENDS"]).BACKENDS
+    captured = {}
+
+    def fake_run(cmd, cwd, env, capture_output, text, timeout):
+        captured["cmd"] = cmd
+        captured["env"] = env
+        s_idx = cmd.index("--settings") + 1
+        captured["settings"] = json.loads(Path(cmd[s_idx]).read_text())
+        out = {
+            "status": "SUCCESS",
+            "usage": {"input_tokens": 1200, "output_tokens": 80},
+            "structured_output": {
+                "emergency_vehicle": 0.02,
+                "ood_obstacle": 0.85,
+                "lane_blocked": 0.1,
+                "readable_sign_or_text": 0.0,
+                "high_conflict_merge": 0.05,
+                "routing_action": "wake_system2",
+                "routing_action_probs": {"keep_autopilot": 0.05, "cautious_autopilot": 0.10, "wake_system2": 0.85},
+                "reason": "fallen debris ahead in lane",
+            },
+        }
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(out), stderr="")
+
+    with mock.patch("shutil.which", return_value="/usr/local/bin/agy"), \
+         mock.patch("subprocess.run", side_effect=fake_run):
+        backend = create("agy_decision", model="gemini-helium-low")
+        assert isinstance(backend, AgyDecisionBackend)
+        ans = backend.evaluate(DecisionRequest(
+            images=[DecisionImage(label="FRONT", data=b"\xff\xd8fake")],
+            context_text="Driving watchdog telemetry: ego_speed=8.0m/s, corridor_lat=+1.20m.",
+            questions=DRIVING_WATCHDOG_QUESTIONS,
+        ))
+    assert "REINS_DECISION_API_KEY" not in captured["env"]
+    assert captured["settings"]["allowNonWorkspaceAccess"] is False
+    assert "command(*)" in captured["settings"]["permissions"]["deny"]
+    assert backend.last_usage["input_tokens"] == 1200
+    assert "debris" in backend.last_reason
+    action, trigger, detail = evaluate_routing_policy(ans)
+    assert action == "wake" and trigger == "decision_wake" and "ood_obstacle=0.85" in detail
+
+
+def test_flexfuser_plan_bev_offroad_and_guard():
+    from reins import flexfuser_server, tfv6_guard
+
+    grid = types.SimpleNamespace(bev_pixels_per_meter=2.0, bev_min_x_m=-10.0, bev_min_y_m=-10.0)
+    # 60x40 [fwd, left] grid: road=1 everywhere except left >= 2.0 m which is walkway=2
+    lab = np.ones((60, 40), dtype=np.int8)
+    # left index for l >= 2.0 m: (2.0 - (-10.0)) * 2 = 24
+    lab[:, 24:] = 2
+    # Clean straight path along left=0 -> offroad_frac == 0
+    cx = np.linspace(0.5, 16.0, 20)
+    cy = np.zeros_like(cx)
+    yaws = np.zeros_like(cx)
+    clean = flexfuser_server._plan_bev_offroad(lab, grid, 1.5, cx, cy, yaws)
+    assert clean["offroad_frac"] == 0.0 and clean["first_offroad_m"] is None
+    assert tfv6_guard.check_bev_offroad({"bev_hazards": clean}, tfv6_guard.ALPASIM_GUARD_OVERRIDES) is None
+
+    # Drifting path crossing left >= 2.0 m around fwd=5 m -> triggers check_bev_offroad
+    cy_bad = np.linspace(0.0, 4.0, 20)
+    bad = flexfuser_server._plan_bev_offroad(lab, grid, 1.5, cx, cy_bad, yaws)
+    assert bad["offroad_frac"] > 0.3 and bad["first_offroad_m"] is not None and bad["first_offroad_m"] <= 8.0
+    det = tfv6_guard.check_bev_offroad({"bev_hazards": bad}, tfv6_guard.ALPASIM_GUARD_OVERRIDES)
+    assert det is not None and "BEV road" in det
+
+
+def test_hpc_relay_decision_chunked_cruise(tmp_path):
+    from reins import hpc_relay
+
+    # Prepare two frames on disk as if unpacked by Remote
+    for st in (20, 40):
+        fd = tmp_path / "frames" / f"frame_{st:05d}"
+        fd.mkdir(parents=True, exist_ok=True)
+        (fd / "CAM_FRONT.jpg").write_bytes(b"\xff\xd8front")
+        (fd / "CAM_BACK_LEFT.jpg").write_bytes(b"\xff\xd8bl")
+        (fd / "CAM_BACK_RIGHT.jpg").write_bytes(b"\xff\xd8br")
+
+    calls = []
+
+    class FakeRemote:
+        name = "sess"
+        retries = 0
+        session = tmp_path
+
+        def run(self, what, *args, stdin=""):
+            req = json.loads(stdin)
+            calls.append(req)
+            idx = len(calls)
+            step = 20 * idx
+            return {
+                "daemon_s": 1.2,
+                "reply": {
+                    "ok": True,
+                    "frames_dir": f"/remote/sess/frames/frame_{step:05d}",
+                    "observe": {"step": step, "sim_time": step * 0.05, "ego": {"speed_mps": 9.0}, "nav": {"lateral_offset_m": 0.4}},
+                    "status": {"step": step, "speed_mps": 9.0},
+                    "result": {
+                        "reason": "ticks",
+                        "ticks_advanced": req["max_ticks"],
+                        "tfv6_cruise": {"replan_calls": 10, "min_speed_mps": 8.0, "max_speed_mps": 9.5, "last_target_speed_mps": 9.0},
+                    },
+                },
+            }
+
+    mb = mock.MagicMock()
+    mb.build.return_value = ["MAP step=40 DRAFT"]
+    map_layer = hpc_relay.RelayMapLayer(mb, tmp_path, tmp_path / "code", gate=True)
+    log_io = (tmp_path / "relay.jsonl").open("w")
+    relay = hpc_relay.Relay(
+        FakeRemote(), "/remote/sess", 0, log_io, map_layer=map_layer,
+        decision_addr="127.0.0.1:8786", guard_mode="decision", benchmark="alpasim",
+    )
+    dec_resps = [
+        {"ok": True, "action": "cautious", "trigger": "decision_cautious", "detail": "tight", "latency_ms": 5000},
+        {"ok": True, "action": "wake", "trigger": "decision_wake", "detail": "lane_blocked=0.90", "reason": "blocked", "latency_ms": 5100},
+    ]
+    with mock.patch("reins.tfv6_guard.request_decision", side_effect=dec_resps) as m_dec:
+        out = relay.ask({"cmd": "flexfuser_cruise", "max_ticks": 1800, "decision_every_ticks": 60, "why": "cruise"})
+    relay.server.close()
+    log_io.close()
+
+    assert len(calls) == 2
+    assert calls[1].get("max_speed") == 8.5  # cautious cap applied on chunk 2
+    assert m_dec.call_count == 2
+    assert out["result"]["reason"] == "tfv6_guard:decision_wake"
+    assert out["result"]["ticks_advanced"] == 120
+    assert out["result"]["tfv6_cruise"]["decision_calls"] == 2
+    assert out["result"]["tfv6_cruise"]["decision_cautious_hits"] == 1
+    # MapBuilder runs ONCE on the final wake (NOT on chunk 1) and resets after long cruise
+    assert mb.reset_after_cruise.call_count == 1
+    assert mb.build.call_count == 1
+    assert out["map"] == ["MAP step=40 DRAFT"]
+    assert (tmp_path / "decision_watchdog.jsonl").is_file()
+

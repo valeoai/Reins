@@ -82,7 +82,7 @@ def make_handler(backend: DecisionBackend):
                 action, trigger, detail = evaluate_routing_policy(
                     answers, thresholds=body.get("thresholds"),
                 )
-                self._send(200, {
+                resp_body: Dict[str, Any] = {
                     "ok": True,
                     "action": action,
                     "trigger": trigger,
@@ -91,7 +91,14 @@ def make_handler(backend: DecisionBackend):
                     "latency_ms": latency_ms,
                     "backend": backend.name,
                     "model": backend.model,
-                })
+                }
+                usage = getattr(backend, "last_usage", None)
+                if isinstance(usage, dict) and usage:
+                    resp_body["usage"] = usage
+                reason = getattr(backend, "last_reason", "")
+                if reason:
+                    resp_body["reason"] = str(reason)
+                self._send(200, resp_body)
             except Exception as exc:
                 self._send(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 

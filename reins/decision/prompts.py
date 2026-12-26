@@ -76,10 +76,12 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
                 "speed improves safety."
             ),
             "wake_system2": (
-                "ONLY a true semantic exception the closed-loop autopilot cannot resolve on its own: "
+                "ONLY a true exception the closed-loop autopilot cannot resolve on its own: "
                 "yielding to an emergency vehicle, navigating an unusual/OOD obstacle or animal, "
-                "overtaking a physically blocked lane into opposing traffic, or reading a road-closed/"
-                "detour message board. Do NOT wake for routine turns, merges, or normal traffic."
+                "overtaking a physically blocked lane into opposing traffic, reading a road-closed/"
+                "detour message board, or imminent curb-clipping/off-road trajectory or wrong-fork "
+                "corridor drift where the autopilot is leaving the drivable road or route corridor. "
+                "Do NOT wake for routine turns, merges, or normal traffic."
             ),
         },
     ),
@@ -110,6 +112,10 @@ def format_telemetry(telemetry: Mapping[str, Any]) -> str:
     if telemetry.get("tfv6_member_speeds_mps"):
         ms = [round(float(v), 1) for v in telemetry["tfv6_member_speeds_mps"]]
         parts.append(f"ensemble_speeds={ms}")
+    if telemetry.get("lateral_offset_m") is not None:
+        parts.append(f"corridor_lat={float(telemetry['lateral_offset_m']):+.2f}m")
+    if telemetry.get("bev_offroad_m") is not None:
+        parts.append(f"bev_offroad_at={float(telemetry['bev_offroad_m']):.1f}m")
     if telemetry.get("uncertain_trigger"):
         parts.append(f"ensemble_note={telemetry['uncertain_trigger']}")
     if telemetry.get("stall_s") is not None and float(telemetry["stall_s"]) > 0.5:

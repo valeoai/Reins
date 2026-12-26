@@ -308,6 +308,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         _gmode = os.environ.get("TFV6_GUARD_MODE", "strict").strip().lower()
         self._tfv6_guard_mode = _gmode if _gmode in tfv6_guard.GUARD_MODES else "strict"
         self._decision_addr = os.environ.get("REINS_DECISION_ADDR", "").strip()
+        self._hpc_decision_relay = os.environ.get("HPC_DECISION_RELAY", "0") == "1"
         self._tfv6_state: Optional[Dict[str, Any]] = None
         self._tfv6_ego_wps: Optional[np.ndarray] = None
         self._tfv6_route_planner: Optional[tfv6_control.LeadRoutePlanner] = None
@@ -858,6 +859,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "decision_suppressed_uncertain": st.get("decision_suppressed_uncertain", 0),
                     "ttc_brake_ticks": st.get("ttc_brake_ticks", 0),
                     "curvature_cap_ticks": st.get("curvature_cap_ticks", 0),
+                    "bev_offroad_m": st.get("bev_offroad_m"),
                 }
                 self._tfv6_state = None
                 self._mode = "hold"
@@ -1093,7 +1095,18 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 max_speed = max(0.0, float(cmd["max_speed"]))
             if cmd.get("percept", self._percept_on_advance):
                 self._validate_percept_args(cmd)
+            pure_cruise = bool(cmd.get("pure", False))
             gcfg = dict(tfv6_guard.GUARD_MODES.get(self._tfv6_guard_mode, tfv6_guard.DEFAULT_GUARD_CFG))
+            if not pure_cruise:
+                gcfg.update(self._cruise_guard_overrides())
+            else:
+                gcfg.update(
+                    wake_on_signal=False, wake_on_maneuver=False, wake_on_hazard=False, wake_on_emergency=False,
+                    max_speed_std=999.0, max_route_spread=999.0, hard_route_spread=0.0,
+                    stall_ticks=0, stall_ticks_red=0, off_route_lat_m=0.0, bev_offroad_m=0.0,
+                    ttc_brake_s=0.0, curvature_max_lat_accel=0.0, cautious_speed_cap_enabled=False,
+                    decision_every_ticks=0, vet_uncertainty=False,
+                )
             for k in ("wake_on_signal", "wake_on_maneuver", "wake_on_hazard", "wake_on_emergency", "vet_uncertainty"):
                 if k in cmd and cmd[k] is not None:
                     gcfg[k] = bool(cmd[k])
@@ -1109,6 +1122,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 self._tfv6_ctrl.force_move = tfv6_control.LeadForceMovePostProcessor()
             state: Dict[str, Any] = {
                 "guard_cfg": gcfg,
+                "pure": pure_cruise,
                 "max_speed_cap": max_speed,
                 "replan_every": max(1, int(cmd.get("replan_every", default_replan))),
                 "replan_calls": 0,
@@ -1116,6 +1130,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "max_speed": spd0,
                 "cruise_stall_ticks": 0,
                 "off_route_ticks": 0,
+                "bev_offroad_ticks": 0,
+                "bev_offroad_detail": "",
+                "bev_offroad_m": None,
                 "ttc_consec_ticks": 0,
                 "ttc_brake_ticks": 0,
                 "ttc_detail": "",
@@ -1533,6 +1550,21 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
     def _cruise_enabled(self) -> bool:
         return bool(self._tfv6_cruise_addr and self._tfv6_cameras)
 
+    def _cruise_guard_overrides(self) -> Dict[str, Any]:
+        return {}
+
+    def _check_cruise_off_route(self, st: Dict[str, Any], gcfg: Dict[str, Any]) -> Optional[str]:
+        tp_d_now = st.get("tp_dist_prev")
+        tp_d_min = st.get("tp_dist_min")
+        tp_increasing = (
+            tp_d_now is not None
+            and tp_d_min is not None
+            and float(tp_d_now) > float(tp_d_min) + 2.0
+        )
+        return tfv6_guard.check_off_route(
+            self._route_lat, st.get("last_tp_curr") or [20.0, 0.0], gcfg, tp_dist_increasing=tp_increasing,
+        )
+
     def _encode_tfv6_jpeg(self) -> bytes:
         return self._tfv6_jpeg()
 
@@ -1662,6 +1694,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._mode = "hold"
             return "tfv6_guard:server_error"
 
+        if st.get("pure"):
+            return None
+
         gcfg = st["guard_cfg"]
         nav_maneuver = (
             tfv6_guard.next_maneuver_ahead(
@@ -1675,16 +1710,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             resp, speed_mps=spd, cruise_stall_ticks=st["cruise_stall_ticks"],
             nav_maneuver=nav_maneuver, cfg=gcfg,
         )
-        tp_d_now = st.get("tp_dist_prev")
-        tp_d_min = st.get("tp_dist_min")
-        tp_increasing = (
-            tp_d_now is not None
-            and tp_d_min is not None
-            and float(tp_d_now) > float(tp_d_min) + 2.0
-        )
-        off_det = tfv6_guard.check_off_route(
-            self._route_lat, st.get("last_tp_curr") or [20.0, 0.0], gcfg, tp_dist_increasing=tp_increasing,
-        )
+        off_det = self._check_cruise_off_route(st, gcfg)
         if off_det is not None:
             st["off_route_ticks"] = int(st.get("off_route_ticks", 0)) + 1
         else:
@@ -1696,22 +1722,56 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             st["trigger_detail"] = off_det or f"lateral_offset={self._route_lat:+.1f}m"
             return "tfv6_guard:off_route"
 
+        bev_det = tfv6_guard.check_bev_offroad(resp, gcfg)
+        if bev_det is not None:
+            st["bev_offroad_ticks"] = int(st.get("bev_offroad_ticks", 0)) + 1
+            st["bev_offroad_detail"] = bev_det
+            st["bev_offroad_m"] = (resp.get("bev_hazards") or {}).get("first_offroad_m")
+        else:
+            st["bev_offroad_ticks"] = 0
+            st["bev_offroad_detail"] = ""
+            st["bev_offroad_m"] = None
+        bev_lim = int(gcfg.get("bev_offroad_ticks", 0))
+        need_bev_vet = bev_lim > 0 and st["bev_offroad_ticks"] >= bev_lim
+
         if trigger is not None and trigger != "ensemble_uncertain":
             st["trigger"] = trigger
             st["trigger_detail"] = detail
             return f"tfv6_guard:{trigger}"
 
+        ttc_vet = int(gcfg.get("ttc_vet_ticks", 0))
+        need_ttc_vet = (
+            ttc_vet > 0
+            and int(st.get("ttc_consec_ticks", 0)) >= ttc_vet
+            and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= ttc_vet
+        )
+        # In HPC relay decision mode, the relay host (with internet) runs System 1.5 on soft-vet events.
+        if self._hpc_decision_relay and self._tfv6_guard_mode == "decision" and not self._decision_addr:
+            min_dec_ticks = int(gcfg.get("decision_min_ticks", 0))
+            if a["ticks"] >= min_dec_ticks:
+                if need_ttc_vet:
+                    st["trigger"] = "vet_ttc"
+                    st["trigger_detail"] = st.get("ttc_detail") or "ttc_conflict"
+                    return "tfv6_guard:vet_ttc"
+                if need_bev_vet:
+                    st["trigger"] = "vet_bev_offroad"
+                    st["trigger_detail"] = st.get("bev_offroad_detail") or "bev_offroad"
+                    return "tfv6_guard:vet_bev_offroad"
+                if trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True)):
+                    st["trigger"] = "vet_uncertain"
+                    st["trigger_detail"] = detail
+                    return "tfv6_guard:vet_uncertain"
+            return None
+
         use_decision = self._tfv6_guard_mode == "decision" and bool(self._decision_addr)
         if use_decision:
             dec_every = int(gcfg.get("decision_every_ticks", 20))
             min_dec_ticks = int(gcfg.get("decision_min_ticks", 0))
-            ttc_vet = int(gcfg.get("ttc_vet_ticks", 0))
-            need_ttc_vet = (
-                ttc_vet > 0
-                and int(st.get("ttc_consec_ticks", 0)) >= ttc_vet
-                and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= ttc_vet
+            need_vet = (
+                (trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True)))
+                or need_ttc_vet
+                or need_bev_vet
             )
-            need_vet = (trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True))) or need_ttc_vet
             need_poll = dec_every > 0 and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= dec_every
             if a["ticks"] < min_dec_ticks:
                 if need_vet:
@@ -1727,8 +1787,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         "tfv6_member_speeds_mps": resp.get("member_speeds_mps") or [],
                         "stall_s": round(st["cruise_stall_ticks"] / 20.0, 2),
                     }
+                    if getattr(self, "_alpasim_lat", None) is not None:
+                        telem["lateral_offset_m"] = round(float(self._alpasim_lat), 2)
+                    if st.get("bev_offroad_m") is not None:
+                        telem["bev_offroad_m"] = round(float(st["bev_offroad_m"]), 2)
                     if need_ttc_vet and st.get("ttc_detail"):
                         telem["uncertain_trigger"] = f"ttc_conflict: {st['ttc_detail']}"
+                    elif need_bev_vet and st.get("bev_offroad_detail"):
+                        telem["uncertain_trigger"] = f"bev_offroad: {st['bev_offroad_detail']}"
                     elif need_vet and detail:
                         telem["uncertain_trigger"] = detail
                     try:
@@ -1765,6 +1831,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             st["trigger"] = trigger
             st["trigger_detail"] = detail
             return f"tfv6_guard:{trigger}"
+        if need_bev_vet and not use_decision:
+            st["trigger"] = "bev_offroad"
+            st["trigger_detail"] = st.get("bev_offroad_detail") or "bev_offroad"
+            return "tfv6_guard:bev_offroad"
         return None
 
     def _tfv6_wait_reason(self, a: Dict[str, Any]) -> Optional[str]:
@@ -1811,6 +1881,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             st["trigger"] = trigger
             st["trigger_detail"] = detail
             return f"tfv6_guard:{trigger}"
+        if need_bev_vet and not use_decision:
+            st["trigger"] = "bev_offroad"
+            st["trigger_detail"] = st.get("bev_offroad_detail") or "bev_offroad"
+            return "tfv6_guard:bev_offroad"
         return None
 
     # ------------------------------------------------------------------ route + score

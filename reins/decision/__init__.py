@@ -14,6 +14,7 @@ from reins.decision.base import (
     DecisionRequest,
     QuestionSpec,
 )
+from reins.decision.agy_decision import AgyDecisionBackend
 from reins.decision.gemini_decision import GeminiDecisionBackend
 
 
@@ -45,6 +46,7 @@ class MockDecisionBackend:
 
 
 BACKENDS: Dict[str, Callable[..., DecisionBackend]] = {
+    "agy_decision": AgyDecisionBackend,
     "gemini_decision": GeminiDecisionBackend,
     "mock": MockDecisionBackend,
 }
@@ -62,6 +64,7 @@ def create(name: str, **kwargs: Any) -> DecisionBackend:
 
 
 __all__ = [
+    "AgyDecisionBackend",
     "BACKENDS",
     "DecisionAnswer",
     "DecisionBackend",

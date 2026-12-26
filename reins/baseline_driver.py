@@ -54,6 +54,7 @@ def run_driver(probe: ProbeClient, *, policy: str = "route", ticks: int = 40, sp
             cmd_name = "flexfuser_cruise" if policy == "flexfuser" else "tfv6_cruise"
             reply = probe.call(
                 cmd_name, max_ticks=1200, replan_every=replan_every,
+                pure=(policy == "flexfuser"),
                 creeping=True, wake_on_signal=False, wake_on_maneuver=False,
                 wake_on_hazard=False, wake_on_emergency=False,
                 max_speed_std=999.0, max_route_spread=999.0, stall_ticks=0,

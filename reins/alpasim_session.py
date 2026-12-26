@@ -611,6 +611,16 @@ def make_agent_class():
         def _cruise_enabled(self) -> bool:
             return bool(self._tfv6_cruise_addr and self.alpasim_plan_input is not None)
 
+        def _cruise_guard_overrides(self) -> Dict[str, Any]:
+            return dict(tfv6_guard.ALPASIM_GUARD_OVERRIDES)
+
+        def _check_cruise_off_route(self, st: Dict[str, Any], gcfg: Dict[str, Any]) -> Optional[str]:
+            lat = getattr(self, "_alpasim_lat", None)
+            lat_thr = float(gcfg.get("off_route_lat_m", 0.0))
+            if lat is not None and lat_thr > 0.0 and abs(float(lat)) >= lat_thr:
+                return f"alpasim corridor lateral_offset={float(lat):+.2f}m (limit {lat_thr:.1f}m)"
+            return None
+
         def _tfv6_replan(self, state: Dict[str, Any]) -> Dict[str, Any]:
             """Run one FlexFuser-D1 /plan query as AlpaSim's System-1 autopilot."""
             if self.alpasim_plan_input is None:
@@ -656,7 +666,10 @@ def make_agent_class():
                 state["ttc_detail"] = ""
             self._plan_speed = max(0.0, ts)
             if len(poses_rig) == HORIZON:
-                self._flexfuser_poses_rig = _scale_poses_rig(poses_rig, raw_ts, self._plan_speed)
+                if state.get("pure"):
+                    self._flexfuser_poses_rig = poses_rig.copy()
+                else:
+                    self._flexfuser_poses_rig = _scale_poses_rig(poses_rig, raw_ts, self._plan_speed)
             else:
                 self._flexfuser_poses_rig = None
             state["last_nav_cmd"] = "LANEFOLLOW"
@@ -764,7 +777,8 @@ def make_agent_class():
             if self._mode == "raw":
                 return to_rig(raw_poses(spd, **self._raw), d)
             if self._mode == "tfv6" and self._flexfuser_poses_rig is not None:
-                if self._plan_speed is not None and self._plan_speed < 0.05:
+                is_pure = bool((getattr(self, "_tfv6_state", None) or {}).get("pure", False))
+                if not is_pure and self._plan_speed is not None and self._plan_speed < 0.05:
                     s = speed_profile(spd, 0.0, a0)
                     return to_rig(np.column_stack([s, np.zeros_like(s), np.zeros_like(s)]), d)
                 return self._flexfuser_poses_rig.copy()

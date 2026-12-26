@@ -291,6 +291,13 @@ class RelayMapLayer:
         if request.get("cmd") == "help" and reply.get("ok") and isinstance(reply.get("commands"), dict):
             reply["commands"] = {**reply["commands"], **_MAP_HELP}
         map_s = 0.0
+        cmd_name = str(request.get("cmd") or "")
+        res = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+        was_cruise = cmd_name in ("tfv6_cruise", "flexfuser_cruise")
+        if was_cruise and int(res.get("ticks_advanced") or 0) > 20 and hasattr(self.builder, "reset_after_cruise"):
+            self.builder.reset_after_cruise()
+        guard_mode = os.environ.get("TFV6_GUARD_MODE", "strict").strip().lower()
+        skip_map = was_cruise and guard_mode in ("exception", "decision") and res.get("reason") == "ticks"
         if "frames_dir" in reply and isinstance(reply.get("observe"), dict):
             obs = reply["observe"]
             step = int(obs["step"])
@@ -306,14 +313,17 @@ class RelayMapLayer:
                 self.builder.tick(speed, float(pose_est["yaw_deg"]), dt)
             self._last_t = sim_t
             frame_dir = Path(reply["frames_dir"])
-            if self.map_rows[0] != step:
-                t0 = time.monotonic()
-                nav = obs.get("nav")
-                route_nodes = (nav or {}).get("route_points_ego") or []
-                rows = self.builder.build(frame_dir, step, speed, nav, t=sim_t, route_nodes=route_nodes)
-                self.map_rows = (step, rows)
-                map_s = round(time.monotonic() - t0, 3)
-            reply["map"] = self.map_rows[1]
+            if skip_map:
+                reply["map_skipped"] = True
+            else:
+                if self.map_rows[0] != step:
+                    t0 = time.monotonic()
+                    nav = obs.get("nav")
+                    route_nodes = (nav or {}).get("route_points_ego") or []
+                    rows = self.builder.build(frame_dir, step, speed, nav, t=sim_t, route_nodes=route_nodes)
+                    self.map_rows = (step, rows)
+                    map_s = round(time.monotonic() - t0, 3)
+                reply["map"] = self.map_rows[1]
             if self.tok.lean_probe and "legend" in obs:
                 if self._legend_sent:
                     obs.pop("legend", None)
@@ -325,35 +335,235 @@ class RelayMapLayer:
         return reply, map_s
 
 
+_SOFT_VET_REASONS = frozenset({"tfv6_guard:vet_ttc", "tfv6_guard:vet_bev_offroad", "tfv6_guard:vet_uncertain"})
+
+
+def _read_decision_images(frames_dir: Path) -> Tuple[Optional[bytes], Optional[bytes], List[Tuple[str, bytes]]]:
+    """Read unstitched camera JPEGs unpacked by the relay for System-1.5 watchdog calls."""
+    front_p = frames_dir / "CAM_FRONT.jpg"
+    front = front_p.read_bytes() if front_p.is_file() else None
+    back_p = frames_dir / "CAM_BACK.jpg"
+    back = back_p.read_bytes() if back_p.is_file() else None
+    extra: List[Tuple[str, bytes]] = []
+    if back is None:
+        for fname, label in (("CAM_BACK_LEFT.jpg", "REAR_LEFT (CAM_BACK_LEFT)"),
+                             ("CAM_BACK_RIGHT.jpg", "REAR_RIGHT (CAM_BACK_RIGHT)")):
+            p = frames_dir / fname
+            if p.is_file():
+                extra.append((label, p.read_bytes()))
+    return front, back, extra
+
+
 class Relay:
     """Serves the daemon's JSON-lines protocol from a Remote until the session ends."""
 
-    def __init__(self, remote: Remote, remote_dir: str, port: int, log, map_layer: Optional[RelayMapLayer] = None) -> None:
+    def __init__(
+        self,
+        remote: Remote,
+        remote_dir: str,
+        port: int,
+        log,
+        map_layer: Optional[RelayMapLayer] = None,
+        *,
+        decision_addr: str = "",
+        guard_mode: str = "",
+        benchmark: str = "bench2drive",
+    ) -> None:
         self.remote, self.remote_dir, self.log = remote, remote_dir, log
         self.map_layer = map_layer
+        self.decision_addr = decision_addr.strip()
+        self.guard_mode = guard_mode.strip().lower()
+        self.benchmark = benchmark
         self.server = socket.create_server(("127.0.0.1", port))
         self.count, self.lock, self.over = 0, threading.Lock(), threading.Event()
         self.error: Optional[Exception] = None
 
-    def ask(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if self.map_layer is not None:
-            refused = self.map_layer.before_ask(request)
-            if refused is not None:
-                return refused
+    def _remote_call(self, request: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         self.count += 1
-        t0 = time.monotonic()
         head = self.remote.run("call", self.remote.name, f"{self.count:06d}", stdin=json.dumps(request))
         reply = head["reply"]
         reason = ((reply or {}).get("result") or {})
         if reply is None or (isinstance(reason, dict) and reason.get("reason") in ("route_end", "shutdown")):
             self.over.set()
         reply = None if reply is None else rewrite(reply, self.remote_dir, str(self.remote.session))
+        return reply, head
+
+    def _cruise_with_decision_relay(self, request: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], float]:
+        """Chunk a System-1 cruise on HPC so the relay host (with internet) runs System 1.5."""
+        from reins import tfv6_guard
+
+        gcfg = dict(tfv6_guard.DECISION_GUARD_CFG)
+        if self.benchmark == "alpasim":
+            gcfg.update(tfv6_guard.ALPASIM_GUARD_OVERRIDES)
+        default_ticks = 1800
+        total_budget = max(1, min(2400, int(request.get("max_ticks", default_ticks))))
+        chunk_ticks = max(4, int(request.get("decision_every_ticks") or gcfg.get("decision_every_ticks", 60)))
+        user_max_speed = None if request.get("max_speed") is None else max(0.0, float(request["max_speed"]))
+        cautious_left = 0
+
+        acc_ticks = 0
+        acc_replans = 0
+        acc_dec_calls = 0
+        acc_caut_hits = 0
+        acc_suppressed = 0
+        acc_ttc_brake = 0
+        acc_curv_cap = 0
+        min_spd = float("inf")
+        max_spd = 0.0
+        daemon_s_total = 0.0
+        last_reply: Optional[Dict[str, Any]] = None
+        dec_log_path = self.remote.session / "decision_watchdog.jsonl"
+
+        while acc_ticks < total_budget:
+            rem = total_budget - acc_ticks
+            step_ticks = min(chunk_ticks, rem)
+            sub_req = dict(request)
+            sub_req["max_ticks"] = step_ticks
+            sub_req["percept"] = True
+            if cautious_left > 0:
+                cap = float(gcfg.get("cautious_speed_mps", 8.5))
+                sub_req["max_speed"] = cap if user_max_speed is None else min(user_max_speed, cap)
+                cautious_left = max(0, cautious_left - step_ticks)
+            reply, head = self._remote_call(sub_req)
+            daemon_s_total += float(head.get("daemon_s") or 0.0)
+            last_reply = reply
+            if reply is None or not reply.get("ok"):
+                break
+            res = reply.get("result") or {}
+            tc = res.get("tfv6_cruise") or {}
+            dticks = int(res.get("ticks_advanced") or 0)
+            acc_ticks += dticks
+            acc_replans += int(tc.get("replan_calls") or 0)
+            acc_ttc_brake += int(tc.get("ttc_brake_ticks") or 0)
+            acc_curv_cap += int(tc.get("curvature_cap_ticks") or 0)
+            if tc.get("min_speed_mps") is not None:
+                min_spd = min(min_spd, float(tc["min_speed_mps"]))
+            if tc.get("max_speed_mps") is not None:
+                max_spd = max(max_spd, float(tc["max_speed_mps"]))
+
+            reason = str(res.get("reason") or "")
+            if reason in ("route_end", "shutdown"):
+                break
+            is_soft_vet = reason in _SOFT_VET_REASONS
+            if reason.startswith("tfv6_guard:") and not is_soft_vet:
+                break
+            if not is_soft_vet and acc_ticks >= total_budget:
+                break
+
+            frames_dir_s = reply.get("frames_dir")
+            front_jpg, back_jpg, extra_imgs = _read_decision_images(Path(frames_dir_s)) if frames_dir_s else (None, None, [])
+            if front_jpg is None:
+                if is_soft_vet:
+                    break
+                continue
+
+            obs = reply.get("observe") or {}
+            st_d = reply.get("status") or {}
+            ego_st = obs.get("ego") or obs.get("ego_status") or {}
+            spd_now = float(ego_st.get("speed_mps") if ego_st.get("speed_mps") is not None else (st_d.get("speed_mps") or 0.0))
+            nav = obs.get("nav") or {}
+            telem: Dict[str, Any] = {
+                "speed_mps": round(spd_now, 2),
+                "nav_command": "LANEFOLLOW",
+                "tfv6_target_speed_mps": round(float(tc.get("last_target_speed_mps") or 0.0), 2),
+            }
+            if nav.get("lateral_offset_m") is not None:
+                telem["lateral_offset_m"] = round(float(nav["lateral_offset_m"]), 2)
+            if tc.get("bev_offroad_m") is not None:
+                telem["bev_offroad_m"] = round(float(tc["bev_offroad_m"]), 2)
+            if is_soft_vet and tc.get("trigger_detail"):
+                telem["uncertain_trigger"] = f"{tc.get('trigger', reason)}: {tc['trigger_detail']}"
+
+            try:
+                dresp = tfv6_guard.request_decision(
+                    self.decision_addr, front_jpg, back_jpg, telem, extra_images=extra_imgs, timeout=50.0,
+                )
+            except Exception as exc:
+                if is_soft_vet:
+                    tc["trigger_detail"] = f"{tc.get('trigger_detail', '')} (decision_err={type(exc).__name__})"
+                    break
+                continue
+
+            acc_dec_calls += 1
+            action = str(dresp.get("action", "keep"))
+            d_detail = str(dresp.get("detail", ""))
+            try:
+                with dec_log_path.open("a") as df:
+                    df.write(json.dumps({
+                        "step": obs.get("step"),
+                        "ticks_acc": acc_ticks,
+                        "soft_vet": reason if is_soft_vet else None,
+                        "telemetry": telem,
+                        "action": action,
+                        "trigger": dresp.get("trigger", ""),
+                        "detail": d_detail,
+                        "reason": dresp.get("reason", ""),
+                        "latency_ms": dresp.get("latency_ms"),
+                        "usage": dresp.get("usage"),
+                        "backend": dresp.get("backend"),
+                        "model": dresp.get("model"),
+                    }) + "\n")
+            except OSError:
+                pass
+
+            if action == "wake":
+                res["reason"] = "tfv6_guard:decision_wake"
+                tc["trigger"] = "decision_wake"
+                tc["trigger_detail"] = (
+                    f"{d_detail} [vetted {tc.get('trigger_detail', '')}]" if is_soft_vet else d_detail
+                )
+                if dresp.get("reason"):
+                    tc["trigger_detail"] += f" ({dresp['reason']})"
+                break
+            if action == "cautious":
+                acc_caut_hits += 1
+                cautious_left = max(cautious_left, int(gcfg.get("cautious_hold_ticks", 20)))
+                if is_soft_vet:
+                    acc_suppressed += 1
+            else:
+                if is_soft_vet:
+                    acc_suppressed += 1
+
+        if last_reply is not None and last_reply.get("ok") and isinstance(last_reply.get("result"), dict):
+            res = last_reply["result"]
+            res["ticks_advanced"] = acc_ticks
+            tc = res.get("tfv6_cruise")
+            if isinstance(tc, dict):
+                tc["replan_calls"] = acc_replans
+                tc["decision_calls"] = acc_dec_calls
+                tc["decision_cautious_hits"] = acc_caut_hits
+                tc["decision_suppressed_uncertain"] = acc_suppressed
+                tc["ttc_brake_ticks"] = acc_ttc_brake
+                tc["curvature_cap_ticks"] = acc_curv_cap
+                if min_spd < float("inf"):
+                    tc["min_speed_mps"] = round(min_spd, 2)
+                tc["max_speed_mps"] = round(max_spd, 2)
+        return last_reply, round(daemon_s_total, 3)
+
+    def ask(self, request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if self.map_layer is not None:
+            refused = self.map_layer.before_ask(request)
+            if refused is not None:
+                return refused
+        t0 = time.monotonic()
+        cmd = str(request.get("cmd") or "")
+        use_dec_relay = (
+            cmd in ("tfv6_cruise", "flexfuser_cruise")
+            and bool(self.decision_addr)
+            and self.guard_mode == "decision"
+            and not bool(request.get("pure", False))
+        )
+        if use_dec_relay:
+            reply, daemon_s = self._cruise_with_decision_relay(request)
+        else:
+            reply, head = self._remote_call(request)
+            daemon_s = head.get("daemon_s")
         map_s = 0.0
         if self.map_layer is not None:
             reply, map_s = self.map_layer.after_ask(request, reply)
         total = time.monotonic() - t0
         row: Dict[str, Any] = {"n": self.count, "cmd": request.get("cmd"), "total_s": round(total, 3),
-                               "daemon_s": head.get("daemon_s"), "retries": self.remote.retries}
+                               "daemon_s": daemon_s, "retries": self.remote.retries}
         if map_s:
             row["map_s"] = map_s
         self.log.write(json.dumps(row) + "\n")
@@ -416,7 +626,12 @@ def main(argv: List[str]) -> int:
         print(f"[relay] session ready after {time.monotonic() - t0:.0f} s", flush=True)
         map_layer = RelayMapLayer.from_env(session, e)
         with open(session / "relay.jsonl", "w") as log:
-            Relay(remote, up["session"], int(e.get("PROBE_PORT", "8790")), log, map_layer=map_layer).serve()
+            Relay(
+                remote, up["session"], int(e.get("PROBE_PORT", "8790")), log, map_layer=map_layer,
+                decision_addr=e.get("REINS_DECISION_ADDR", ""),
+                guard_mode=e.get("TFV6_GUARD_MODE", ""),
+                benchmark=e.get("BENCHMARK", "bench2drive"),
+            ).serve()
     rc = int(remote.run("finish", name)["rc"])
     print(f"[relay] session ended with exit code {rc} after {time.monotonic() - t0:.0f} s, {remote.retries} ssh retries", flush=True)
     return 0 if rc == 0 else 1

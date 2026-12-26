@@ -103,6 +103,43 @@ GUARD_MODES: Dict[str, Dict[str, Any]] = {
     "decision": DECISION_GUARD_CFG,
 }
 
+# AlpaSim-calibrated overrides for FlexFuser-D1 System-1 cruising (10 Hz steps, 18 s clips, 4.0 m corridor limit).
+ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
+    "stall_ticks": 30,            # 3.0 s at 10 Hz (AlpaSim clips are 18 s total)
+    "stall_ticks_red": 30,        # red lights are not penalized in AlpaSim
+    "off_route_lat_m": 2.4,       # AlpaSim corridor penalty fires at 4.0 m; warn/wake well before 4.0 m
+    "off_route_ticks": 3,         # 0.3 s sustained corridor drift
+    "off_route_min_ticks": 10,    # after first 0.5 s of cruise
+    "bev_offroad_m": 8.0,         # FlexFuser planned path leaving own BEV road within 8 m
+    "bev_offroad_frac": 0.30,
+    "bev_offroad_ticks": 3,       # 0.3 s sustained BEV curb/offroad encroachment
+    "ttc_brake_s": 1.15,
+    "ttc_score_min": 0.55,
+    "ttc_min_ego_speed_mps": 2.0,
+    "ttc_vet_ticks": 3,           # 0.3 s sustained TTC conflict -> immediate S1.5 vet
+    "curvature_max_lat_accel": 4.2,
+    "curvature_min_kappa": 0.045,
+    "curvature_min_speed_mps": 4.5,
+    "decision_every_ticks": 60,   # 3.0 s periodic System-1.5 check (~6 checks/clip + immediate soft-vet checks)
+    "decision_min_ticks": 10,
+}
+
+
+def check_bev_offroad(plan_resp: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[str]:
+    """Return a detail string when FlexFuser's planned path encroaches off its own drivable BEV mask."""
+    max_m = float(cfg.get("bev_offroad_m", 0.0))
+    min_frac = float(cfg.get("bev_offroad_frac", 0.0))
+    if max_m <= 0.0 and min_frac <= 0.0:
+        return None
+    bev = plan_resp.get("bev_hazards") or {}
+    first_m = bev.get("first_offroad_m")
+    frac = float(bev.get("offroad_frac", 0.0) or 0.0)
+    if first_m is None:
+        return None
+    if (max_m > 0.0 and float(first_m) <= max_m) and (min_frac <= 0.0 or frac >= min_frac):
+        return f"planned path leaves BEV road at {float(first_m):.1f}m (offroad_frac={frac:.2f})"
+    return None
+
 
 def select_target_points(
     route: Optional[np.ndarray],

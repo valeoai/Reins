@@ -354,20 +354,21 @@ def main(argv=None):
             sys.exit(str(e))
     map_sources = map_cfg["MAP_SOURCES"].split(",") if map_cfg else []
     needs_bev = cfg["bev"] and (not map_first or "tfv6" in map_sources or "flexfuser" in map_sources)
-    service = a.perception_addr if cfg["perception"] else ""   # the perception service of the session
+    pure_hpc_s1 = bool(a.hpc_pool and a.guarded_cruise and a.agent == "none")
+    service = a.perception_addr if (cfg["perception"] and not pure_hpc_s1) else ""   # the perception service of the session
     perception = "" if map_first else service                  # ... and of the driver's scripts
     if service and not healthy(service):
         sys.exit(f"no perception service at {service}: start scripts/run_perception_server.sh"
                  + (" with the BEV segmentation service" if needs_bev else ""))
-    if needs_bev and not has_scene(service):
+    if service and needs_bev and not has_scene(service):
         sys.exit(f"the perception service at {service} has no BEV segmentation service (--tfv6-addr)")
-    if needs_bev and alpasim != is_flexfuser(service):
+    if service and needs_bev and alpasim != is_flexfuser(service):
         sys.exit(f"the scene service behind {service} must be " + ("reins/flexfuser_server.py on AlpaSim"
                  if alpasim else "TransFuser (reins/tfv6_server.py) on CARLA, not FlexFuser"))
-    if a.guarded_cruise and not has_plan(service):
+    if a.guarded_cruise and not a.hpc_pool and not has_plan(service):
         sys.exit(f"the perception service at {service} has no /plan endpoint (restart perception & "
                  + ("flexfuser_server.py" if alpasim else "tfv6_server.py") + ")")
-    if a.guarded_cruise and a.guard_mode == "decision" and not healthy(a.decision_addr):
+    if a.guarded_cruise and a.guard_mode == "decision" and not pure_hpc_s1 and not healthy(a.decision_addr):
         sys.exit(f"no System-1.5 decision service at {a.decision_addr}: start bash scripts/start_decision.sh")
     tf_info = tfv6_info(service) if (needs_bev and not alpasim) else {}
     tf_use_lidar = bool(tf_info.get("use_lidar", False))
@@ -405,7 +406,8 @@ def main(argv=None):
         env.update(
             TFV6_CRUISE_ADDR=os.environ.get("TFV6_CRUISE_ADDR") or service,
             TFV6_GUARD_MODE=a.guard_mode,
-            REINS_DECISION_ADDR=a.decision_addr if a.guard_mode == "decision" else "",
+            REINS_DECISION_ADDR=a.decision_addr if (a.guard_mode == "decision" and not pure_hpc_s1) else "",
+            HPC_DECISION_RELAY="1" if (a.hpc_pool and a.guard_mode == "decision" and not pure_hpc_s1) else "0",
         )
         if not alpasim:
             env.update(
@@ -417,12 +419,13 @@ def main(argv=None):
         env.pop("TFV6_CRUISE_ADDR", None)
         env.pop("TFV6_GUARD_MODE", None)
         env.pop("REINS_DECISION_ADDR", None)
+        env.pop("HPC_DECISION_RELAY", None)
     env.pop("CARLA_PROBE_EXTRA_READ", None)
     # Security: never expose the System-1.5 API key to CARLA/AlpaSim or driving agent subprocesses.
     env.pop("REINS_DECISION_API_KEY", None)
     for k in MAP_ENV:
         env.pop(k, None)
-    if map_first:
+    if map_first and not pure_hpc_s1:
         # The daemon calls the service itself (config text_map) and reads the refined maps from the code dir.
         use_lidar_flag = "1" if (map_cfg["MAP_LIDAR"] == "1" or (a.guarded_cruise and not alpasim and tf_use_lidar)) else "0"
         env.update(map_cfg, MAP_FIRST="1", MAP_PERCEPTION_ADDR=service, PROBE_MAP_DIR=str(code),

@@ -79,6 +79,72 @@ class _Context:
         raise RuntimeError(f"{code}: {details}")
 
 
+_DRIVABLE_BEV_IDS = frozenset({1, 3, 5})  # road, centerline, vehicle
+
+
+def _plan_bev_offroad(
+    labels_fl: np.ndarray,
+    grid,
+    d: float,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    yaws: np.ndarray,
+    *,
+    half_width_m: float = 0.85,
+    min_fwd_m: float = 2.0,
+    max_fwd_m: float = 15.0,
+) -> dict:
+    """Check whether FlexFuser's planned ego body path leaves its own drivable BEV mask.
+
+    Samples ego centre + left/right body edges along ``[min_fwd_m, max_fwd_m]`` ahead.
+    Purely sensors-only (zero extra model calls).
+    """
+    if labels_fl is None or labels_fl.ndim != 2 or len(cx) == 0:
+        return {}
+    ppm = float(grid.bev_pixels_per_meter)
+    f0 = float(grid.bev_min_x_m) - float(d)
+    l0 = float(grid.bev_min_y_m)
+    nf, nl = labels_fl.shape
+    checked = 0
+    off = 0
+    first_off_m = None
+    for f_c, l_c, yw in zip(cx, cy, yaws):
+        dist = math.hypot(float(f_c), float(l_c))
+        if dist < min_fwd_m:
+            continue
+        if dist > max_fwd_m:
+            break
+        sn, cs = math.sin(float(yw)), math.cos(float(yw))
+        # Ego centre and left/right body flanks perpendicular to heading yaw
+        pts = (
+            (float(f_c), float(l_c)),
+            (float(f_c) - half_width_m * sn, float(l_c) + half_width_m * cs),
+            (float(f_c) + half_width_m * sn, float(l_c) - half_width_m * cs),
+        )
+        step_in_bounds = False
+        step_off = False
+        for pf, pl in pts:
+            r = int(math.floor((pf - f0) * ppm))
+            c = int(math.floor((pl - l0) * ppm))
+            if 0 <= r < nf and 0 <= c < nl:
+                step_in_bounds = True
+                if int(labels_fl[r, c]) not in _DRIVABLE_BEV_IDS:
+                    step_off = True
+        if step_in_bounds:
+            checked += 1
+            if step_off:
+                off += 1
+                if first_off_m is None:
+                    first_off_m = dist
+    if checked == 0:
+        return {}
+    return {
+        "offroad_frac": round(off / checked, 3),
+        "first_offroad_m": round(first_off_m, 2) if first_off_m is not None else None,
+        "checked_steps": checked,
+    }
+
+
 def _resample_poses_rig(poses_rig: np.ndarray, offsets_us, horizon: int = 40, step_s: float = 0.1) -> np.ndarray:
     """Resample FlexFuser's rig-frame ``(N, 3)`` ``[x, y, yaw]`` trajectory onto the 10 Hz AlpaSim grid."""
     pts = np.asarray(poses_rig, dtype=np.float64).reshape(-1, 3)
@@ -254,6 +320,7 @@ class FlexFuser:
         target_speed = float(np.linalg.norm(np.diff(xy0, axis=0), axis=1).sum() / 1.0)
         brake_prob = 1.0 if target_speed < 0.2 else 0.0
         boxes, _bev = self._extract_scene(rows, labels, d, score_min)
+        bev_hazards = _plan_bev_offroad(labels.T, self.grid, d, cx, cy, poses_10hz[:, 2])
         return {
             "model": "flexfuser",
             "poses_rig": [[round(float(x), 4), round(float(y), 4), round(float(yw), 5)] for x, y, yw in poses_10hz],
@@ -266,7 +333,7 @@ class FlexFuser:
             "speed_spread_mps": 0.0,
             "route_spread_m": 0.0,
             "boxes": boxes,
-            "bev_hazards": {},
+            "bev_hazards": bev_hazards,
         }
 
 
