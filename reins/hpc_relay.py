@@ -555,7 +555,18 @@ class Relay:
             except OSError:
                 pass
 
+            def _save_s1_overlay() -> None:
+                if not (has_plan_overlay and frames_dir_s and front_jpg):
+                    return
+                try:
+                    (Path(frames_dir_s) / "s1_plan_overlay.jpg").write_bytes(front_jpg)
+                    if isinstance(reply.get("files"), list) and "s1_plan_overlay.jpg" not in reply["files"]:
+                        reply["files"].append("s1_plan_overlay.jpg")
+                except OSError:
+                    pass
+
             if action == "wake":
+                _save_s1_overlay()
                 res["reason"] = "tfv6_guard:decision_wake"
                 tc["trigger"] = "decision_wake"
                 tc["trigger_detail"] = (
@@ -563,16 +574,21 @@ class Relay:
                 )
                 if dresp.get("reason"):
                     tc["trigger_detail"] += f" ({dresp['reason']})"
+                if has_plan_overlay:
+                    tc["trigger_detail"] += " [inspect s1_plan_overlay.jpg]"
                 break
             if action == "cautious":
                 acc_caut_hits += 1
                 consec_cautious += 1
                 if cautious_esc > 0 and consec_cautious >= cautious_esc:
+                    _save_s1_overlay()
                     res["reason"] = "tfv6_guard:decision_wake"
                     tc["trigger"] = "decision_wake"
                     tc["trigger_detail"] = f"persistent cautious corridor ({consec_cautious} consecutive): {d_detail}"
                     if dresp.get("reason"):
                         tc["trigger_detail"] += f" ({dresp['reason']})"
+                    if has_plan_overlay:
+                        tc["trigger_detail"] += " [inspect s1_plan_overlay.jpg]"
                     break
                 cautious_left = max(cautious_left, int(gcfg.get("cautious_hold_ticks", 20)))
                 if is_soft_vet:

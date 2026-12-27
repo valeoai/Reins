@@ -645,5 +645,96 @@ def test_v4_persistent_cautious_escalation_and_hard_guards(tmp_path):
     assert "persistent cautious corridor" in out["result"]["tfv6_cruise"]["trigger_detail"]
 
 
+def test_plan_route_divergence_detects_merge_and_ignores_uncovered_start():
+    cfg = dict(tfv6_guard.ALPASIM_GUARD_OVERRIDES)
+    assert cfg["decision_every_ticks"] == 40
+    assert cfg["off_route_lat_m"] == 2.0
+    assert cfg["plan_route_div_m"] == 3.0
+
+    # Aligned straight highway plan -> None
+    wps_straight = np.array([[5.0, 0.0], [10.0, 0.1], [18.0, 0.2], [26.0, 0.3]])
+    rt_straight = np.array([[0.0, 0.0], [15.0, 0.4], [30.0, 0.6], [45.0, 0.6]])
+    assert tfv6_guard.check_plan_route_divergence(wps_straight, rt_straight, cfg) is None
+
+    # Highway merge: route shifts +5.0 m left while S1 keeps going straight -> fires!
+    rt_merge = np.array([[0.0, 0.5], [10.0, 3.0], [20.0, 5.5], [35.0, 6.0]])
+    det = tfv6_guard.check_plan_route_divergence(wps_straight, rt_merge, cfg)
+    assert det is not None and "diverges" in det
+
+    # Clip start before ego reaches first 40..80 m route segment -> uncovered -> None
+    rt_far = np.array([[42.0, 8.0], [50.0, 8.0], [58.0, 8.0]])
+    assert tfv6_guard.check_plan_route_divergence(wps_straight, rt_far, cfg) is None
+
+
+def test_relay_saves_s1_plan_overlay_on_wake(tmp_path):
+    from reins import hpc_relay
+
+    fdir = tmp_path / "frames" / "frame_00020"
+    fdir.mkdir(parents=True)
+    (fdir / "CAM_FRONT.jpg").write_bytes(b"\xff\xd8\xffraw")
+
+    class FakeRemoteOverlay:
+        name = "sess_ov"
+        retries = 0
+        session = tmp_path
+
+        def run(self, what, *args, stdin=""):
+            req = json.loads(stdin)
+            return {
+                "daemon_s": 0.5,
+                "reply": {
+                    "ok": True,
+                    "frames_dir": "/remote/sess_ov/frames/frame_00020",
+                    "files": ["CAM_FRONT.jpg"],
+                    "observe": {"step": 20, "sim_time": 1.0, "ego": {"speed_mps": 7.0}, "nav": {}},
+                    "status": {"step": 20, "speed_mps": 7.0},
+                    "result": {
+                        "reason": "ticks",
+                        "ticks_advanced": req["max_ticks"],
+                        "tfv6_cruise": {
+                            "replan_calls": 10,
+                            "min_speed_mps": 6.5,
+                            "max_speed_mps": 7.2,
+                            "last_target_speed_mps": 7.0,
+                            "planned_waypoints_ego": [[4.0, 0.0], [8.0, 0.5], [12.0, 1.2]],
+                            "ego_half_width_m": 1.0,
+                        },
+                    },
+                },
+            }
+
+    log_io = (tmp_path / "relay_ov.jsonl").open("w")
+    relay = hpc_relay.Relay(
+        FakeRemoteOverlay(), "/remote/sess_ov", 0, log_io,
+        decision_addr="127.0.0.1:8786", guard_mode="decision", benchmark="alpasim",
+    )
+    wake = {"ok": True, "action": "wake", "trigger": "decision_wake", "detail": "curb clip", "reason": "cyan crosses curb"}
+    with mock.patch("reins.tfv6_guard.render_s1_plan_overlay", return_value=b"\xff\xd8\xffoverlay"), \
+         mock.patch("reins.tfv6_guard.request_decision", return_value=wake):
+        out = relay.ask({"cmd": "flexfuser_cruise", "max_ticks": 1800, "why": "cruise"})
+    relay.server.close()
+    log_io.close()
+    assert out["result"]["reason"] == "tfv6_guard:decision_wake"
+    assert (fdir / "s1_plan_overlay.jpg").read_bytes() == b"\xff\xd8\xffoverlay"
+    assert "s1_plan_overlay.jpg" in out["files"]
+    assert "s1_plan_overlay.jpg" in out["result"]["tfv6_cruise"]["trigger_detail"]
+
+
+def test_alpasim_decision_prompt_separates_handback_from_carla():
+    from reins import prompt as prompt_mod
+
+    carla_blk = prompt_mod._guarded_cruise_block("decision", alpasim=False, map_first=True, short=False)
+    alpa_blk = prompt_mod._guarded_cruise_block("decision", alpasim=True, map_first=True, short=False)
+    alpa_short = prompt_mod._guarded_cruise_block("decision", alpasim=True, map_first=True, short=True)
+
+    assert "NEVER chain multi-turn" in carla_blk
+    assert "NEVER chain multi-turn" not in alpa_blk
+    assert "s1_plan_overlay.jpg" in alpa_blk
+    assert ">= 1.5 s" in alpa_blk
+    assert "s1_plan_overlay.jpg" in alpa_short
+    assert "NEVER chain multi-turn" not in alpa_short
+
+
+
 
 

@@ -619,6 +619,14 @@ def make_agent_class():
             lat_thr = float(gcfg.get("off_route_lat_m", 0.0))
             if lat is not None and lat_thr > 0.0 and abs(float(lat)) >= lat_thr:
                 return f"alpasim corridor lateral_offset={float(lat):+.2f}m (limit {lat_thr:.1f}m)"
+            wps = getattr(self, "_tfv6_ego_wps", None)
+            ahead = getattr(self, "alpasim_ahead", None)
+            e = getattr(self, "_ego", None)
+            if wps is not None and ahead is not None and len(ahead) >= 2 and e is not None:
+                rt_ego = geo.world_to_ego((e["x"], e["y"]), e["yaw"], ahead)
+                div = tfv6_guard.check_plan_route_divergence(wps, rt_ego, gcfg)
+                if div is not None:
+                    return div
             return None
 
         def _tfv6_replan(self, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -725,7 +733,7 @@ def make_agent_class():
                 if start_idx >= 1 and len(self.alpasim_known) >= 2:
                     d_prev = float(np.linalg.norm(self.alpasim_known[start_idx - 1] - np.asarray(xy)))
                     d_next = float(np.linalg.norm(self.alpasim_known[start_idx] - np.asarray(xy)))
-                    if d_prev < 15.0 and d_next < 15.0:
+                    if d_prev < 25.0 and d_next < 25.0:
                         _, _, lat = geo.project_on_route(self.alpasim_known, xy, hint_idx=start_idx - 1, window=3)
                         self._alpasim_lat = float(lat)
                 self.alpasim_ahead = route_ahead(

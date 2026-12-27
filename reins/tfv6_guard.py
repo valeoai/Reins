@@ -107,8 +107,9 @@ GUARD_MODES: Dict[str, Dict[str, Any]] = {
 ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "stall_ticks": 30,            # 3.0 s at 10 Hz (AlpaSim clips are 18 s total)
     "stall_ticks_red": 30,        # red lights are not penalized in AlpaSim
-    "off_route_lat_m": 2.2,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
-    "off_route_ticks": 2,         # 0.2 s sustained corridor drift
+    "off_route_lat_m": 2.0,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
+    "plan_route_div_m": 3.0,      # FlexFuser planned path diverging >= 3.0 m from accumulated route ahead -> wake S2
+    "off_route_ticks": 2,         # 0.2 s sustained corridor drift or planned-path divergence
     "off_route_min_ticks": 6,     # after first 0.3 s of cruise
     "bev_offroad_m": 12.0,        # FlexFuser planned path leaving own BEV road within 12 m -> S1.5 vet
     "bev_offroad_hard_m": 6.5,    # imminent curb/off-road <= 6.5 m while moving -> direct S2 wake
@@ -130,7 +131,7 @@ ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "curvature_min_kappa": 0.045,
     "curvature_min_speed_mps": 4.5,
     "decision_first_ticks": 20,   # 1.0 s early S1.5 look to catch tight initial turns/ramps
-    "decision_every_ticks": 60,   # 3.0 s steady-state periodic System-1.5 check
+    "decision_every_ticks": 40,   # 2.0 s steady-state periodic System-1.5 check (cuts high-speed blind window by 33%)
     "decision_min_ticks": 6,
 }
 
@@ -172,6 +173,51 @@ def check_sharp_turn(plan_resp: Dict[str, Any], speed_mps: float, cfg: Dict[str,
     turn_deg = bev.get("planned_turn_deg")
     if turn_deg is not None and float(turn_deg) >= thr_deg:
         return f"sharp planned turn {float(turn_deg):.0f}deg at {speed_mps:.1f}m/s"
+    return None
+
+
+def check_plan_route_divergence(
+    waypoints_fwd_left: Optional[np.ndarray],
+    route_ego_fwd_left: Optional[np.ndarray],
+    cfg: Dict[str, Any],
+) -> Optional[str]:
+    """Proactive corridor guard: wake before ego drifts off-route when S1's planned path diverges from the route.
+
+    Only inspects planned waypoints within ``[6 m, 30 m]`` ahead whose forward coordinate falls inside the
+    accumulated route's forward span (so initial clips before reaching the first 40 m goal never false-trigger).
+    """
+    thr = float(cfg.get("plan_route_div_m", 0.0))
+    if thr <= 0.0 or waypoints_fwd_left is None or route_ego_fwd_left is None:
+        return None
+    wps = np.asarray(waypoints_fwd_left, dtype=np.float64).reshape(-1, 2)
+    rt = np.asarray(route_ego_fwd_left, dtype=np.float64).reshape(-1, 2)
+    if len(wps) < 2 or len(rt) < 2:
+        return None
+    r_fwd = rt[:, 0]
+    r_min = float(np.min(r_fwd)) - 2.0
+    r_max = float(np.max(r_fwd)) + 2.0
+    a, b = rt[:-1], rt[1:]
+    ab = b - a
+    denom = np.sum(ab * ab, axis=1)
+    valid_seg = denom > 1e-6
+    if not np.any(valid_seg):
+        return None
+    a, ab, denom = a[valid_seg], ab[valid_seg], denom[valid_seg]
+
+    worst_d = 0.0
+    worst_fwd = 0.0
+    for wp in wps:
+        fx = float(wp[0])
+        if fx < 6.0 or fx > 30.0 or fx < r_min or fx > r_max:
+            continue
+        t = np.clip(np.sum((wp - a) * ab, axis=1) / denom, 0.0, 1.0)
+        proj = a + t[:, None] * ab
+        d = float(np.min(np.linalg.norm(proj - wp, axis=1)))
+        if d > worst_d:
+            worst_d = d
+            worst_fwd = fx
+    if worst_d >= thr:
+        return f"planned path diverges {worst_d:.1f}m from route at fwd={worst_fwd:.0f}m (limit {thr:.1f}m)"
     return None
 
 

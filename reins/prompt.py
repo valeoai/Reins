@@ -260,17 +260,13 @@ This session provides a 3-tier driving stack:
      `{cruise_cmd}(max_ticks=1800, percept=true)` unless there is an unmistakable emergency vehicle, OOD/static
      lane blocker, or off-route error (if you spot one, call `percept` to get the full draft map).
 3. **On a guard wake (`decision_wake`, `hazard_ahead`, `stalled`, `off_route`):**
-   - First check `{front_cam}` and {back_cams_bold} to verify `trigger_detail`. If it is a false alarm in
-     normal moving traffic, immediately resume `{cruise_cmd}(max_ticks=1800, percept=true)`.
+   - {s2_verify_rule}
    - **Static / OOD / Blocked-Lane / Emergency-Yield exceptions** (animals, walls, debris, stalled behind a
      double-parked car/construction zone, or yielding to a flashing emergency vehicle): {s2_static_rule}
-     and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)` the very first tick you are clear!
-   - **Moving dynamic traffic** (unprotected turns, busy junctions, merging cars): **NEVER chain multi-turn
-     manual `apply_plan` or raw `set_control` through moving vehicles!** Use a brief `hold(ticks=20..40)`
-     to let a fast conflict pass, or a temporary speed-capped `{cruise_cmd}(max_ticks=200, max_speed=5.0)`,
-     then return to unconstrained `{cruise_cmd}(max_ticks=1800, percept=true)`.
+     and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)` {s2_handback_cond}
+   - {s2_dynamic_rule}
    - **Off-route (`off_route`) or physically wedged recovery:** Check `nav.route_points_ego` and cameras,
-     rejoin the route cleanly, and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)`.
+     rejoin the route cleanly, and hand straight back to `{cruise_cmd}(max_ticks=1800, percept=true)` {s2_handback_cond}
      **Never use raw `set_control` at speed (`> 1 m/s`)**; use `set_control(..., reverse=true)` ONLY at
      speed ≈ 0 if wedged nose-first against a curb/pole/barrier to back out cleanly in 15–30 ticks.
 """
@@ -329,6 +325,11 @@ def _guarded_cruise_block(guard_mode: str, *, alpasim: bool = False, map_first: 
         )
         s2_short_action = " using the attached draft text map"
         s2_short_wake = (
+            f"verify `{front_cam}`{back_cams} (plus `s1_plan_overlay.jpg` if present) against the **attached fused draft "
+            "text map**; drive through sharp turns, curb/median clips, cut-ins, braking traffic, corridor drift, or tight "
+            "parked-car corridors with Map-First `apply_plan(..., map=...)` (verifying tight turns with `TextMap.overlay()`) "
+            "until the turn is exited, headway is >= 1.5 s / >= 10 m, and `|lateral_offset_m| <= 1.0 m` before handing back"
+            if alpasim else
             f"verify `{front_cam}`{back_cams} against the **attached fused draft text map**, use `apply_plan(..., map=...)` "
             "(with `TextMap.overlay()` on tight static/OOD/blocked-lane bypasses, or `set_control(..., reverse=true)` "
             "ONLY at speed ≈ 0 if wedged), never chain manual plans in moving traffic (use short `hold` or temporary "
@@ -349,10 +350,42 @@ def _guarded_cruise_block(guard_mode: str, *, alpasim: bool = False, map_first: 
             "off-route recovery (and `set_control(..., reverse=true)` ONLY at speed ≈ 0 if wedged), never chain "
             f"manual plans in moving traffic (use short `hold` or temporary `{cruise_cmd}(max_ticks=200, max_speed=5.0)`),"
         )
+    if alpasim:
+        s2_verify_rule = (
+            f"First inspect `{front_cam}`, {back_cams_bold}, and **`s1_plan_overlay.jpg`** (when present — it shows "
+            "System 1's actual cyan trajectory ribbon that triggered the wake). Do **NOT** dismiss a `decision_wake` "
+            "citing curb/median clipping, cutting-in/braking traffic, or tight corridors with zero S2 control unless "
+            "`s1_plan_overlay.jpg` unmistakably shows the cyan ribbon centered on wide-open asphalt with no encroaching "
+            "curbs or vehicles; only then resume `flexfuser_cruise(max_ticks=1800, percept=true)`."
+        )
+        s2_handback_cond = (
+            "once the turn/corridor/hazard is **completely** cleared (centered on a straight/open lane with "
+            "`|lateral_offset_m| <= 1.0 m` and `>= 1.5 s` / `>= 10 m` safe headway)!"
+        )
+        s2_dynamic_rule = (
+            "**Sharp turns, cut-ins, braking traffic, merges, and tight corridors:** Do **NOT** rush back to "
+            "`flexfuser_cruise` after a single 0.5–1.0 s burst while a conflict is still unfolding (e.g., a cutting-in "
+            "or braking vehicle still `< 1.5 s` / `< 10 m` ahead, a tight parked-car/oncoming corridor not yet passed, "
+            "or a turn/ramp not yet straightened out). Keep driving smoothly with Map-First `apply_plan(..., map=...)` "
+            "until the hazard is completely resolved, then hand back to `flexfuser_cruise(max_ticks=1800, percept=true)`."
+        )
+    else:
+        s2_verify_rule = (
+            f"First check `{front_cam}` and {back_cams_bold} to verify `trigger_detail`. If it is a false alarm in "
+            f"normal moving traffic, immediately resume `{cruise_cmd}(max_ticks=1800, percept=true)`."
+        )
+        s2_handback_cond = "the very first tick you are clear!"
+        s2_dynamic_rule = (
+            "**Moving dynamic traffic** (unprotected turns, busy junctions, merging cars): **NEVER chain multi-turn "
+            "manual `apply_plan` or raw `set_control` through moving vehicles!** Use a brief `hold(ticks=20..40)` "
+            f"to let a fast conflict pass, or a temporary speed-capped `{cruise_cmd}(max_ticks=200, max_speed=5.0)`, "
+            f"then return to unconstrained `{cruise_cmd}(max_ticks=1800, percept=true)`."
+        )
     ctx = dict(
         cruise_cmd=cruise_cmd, s1_name=s1_name, s1_desc=s1_desc,
         front_cam=front_cam, back_cams=back_cams, back_cams_bold=back_cams_bold,
         s2_label=s2_label, s2_desc=s2_desc, s2_inspect=s2_inspect,
+        s2_verify_rule=s2_verify_rule, s2_handback_cond=s2_handback_cond, s2_dynamic_rule=s2_dynamic_rule,
         s2_action=s2_action, s2_static_rule=s2_static_rule,
         s2_short_action=s2_short_action, s2_short_wake=s2_short_wake,
     )
