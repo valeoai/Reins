@@ -335,7 +335,12 @@ class RelayMapLayer:
         return reply, map_s
 
 
-_SOFT_VET_REASONS = frozenset({"tfv6_guard:vet_ttc", "tfv6_guard:vet_bev_offroad", "tfv6_guard:vet_uncertain"})
+_SOFT_VET_REASONS = frozenset({
+    "tfv6_guard:vet_ttc",
+    "tfv6_guard:vet_bev_offroad",
+    "tfv6_guard:vet_sharp_turn",
+    "tfv6_guard:vet_uncertain",
+})
 
 
 def _read_decision_images(frames_dir: Path) -> Tuple[Optional[bytes], Optional[bytes], List[Tuple[str, bytes]]]:
@@ -398,8 +403,14 @@ class Relay:
         default_ticks = 1800
         total_budget = max(1, min(2400, int(request.get("max_ticks", default_ticks))))
         chunk_ticks = max(4, int(request.get("decision_every_ticks") or gcfg.get("decision_every_ticks", 60)))
+        first_chunk_ticks = int(gcfg.get("decision_first_ticks", 0) or 0)
+        if request.get("decision_every_ticks"):
+            first_chunk_ticks = 0
         user_max_speed = None if request.get("max_speed") is None else max(0.0, float(request["max_speed"]))
         cautious_left = 0
+        stall_carry = 0
+        vet_cd_ticks = 0
+        vet_cd_kind = ""
 
         acc_ticks = 0
         acc_replans = 0
@@ -416,10 +427,16 @@ class Relay:
 
         while acc_ticks < total_budget:
             rem = total_budget - acc_ticks
-            step_ticks = min(chunk_ticks, rem)
+            this_chunk = first_chunk_ticks if (acc_ticks == 0 and first_chunk_ticks > 0) else chunk_ticks
+            step_ticks = min(this_chunk, rem)
             sub_req = dict(request)
             sub_req["max_ticks"] = step_ticks
             sub_req["percept"] = True
+            if stall_carry > 0:
+                sub_req["init_stall_ticks"] = stall_carry
+            if vet_cd_ticks > 0 and vet_cd_kind:
+                sub_req["vet_cooldown_ticks"] = vet_cd_ticks
+                sub_req["vet_cooldown_kind"] = vet_cd_kind
             if cautious_left > 0:
                 cap = float(gcfg.get("cautious_speed_mps", 8.5))
                 sub_req["max_speed"] = cap if user_max_speed is None else min(user_max_speed, cap)
@@ -436,6 +453,10 @@ class Relay:
             acc_replans += int(tc.get("replan_calls") or 0)
             acc_ttc_brake += int(tc.get("ttc_brake_ticks") or 0)
             acc_curv_cap += int(tc.get("curvature_cap_ticks") or 0)
+            stall_carry = int(tc.get("cruise_stall_ticks") or 0)
+            vet_cd_ticks = max(0, vet_cd_ticks - dticks)
+            if vet_cd_ticks == 0:
+                vet_cd_kind = ""
             if tc.get("min_speed_mps") is not None:
                 min_spd = min(min_spd, float(tc["min_speed_mps"]))
             if tc.get("max_speed_mps") is not None:
@@ -467,10 +488,15 @@ class Relay:
                 "nav_command": "LANEFOLLOW",
                 "tfv6_target_speed_mps": round(float(tc.get("last_target_speed_mps") or 0.0), 2),
             }
+            if stall_carry > 0:
+                step_hz = 10.0 if self.benchmark == "alpasim" else 20.0
+                telem["stall_s"] = round(stall_carry / step_hz, 2)
             if nav.get("lateral_offset_m") is not None:
                 telem["lateral_offset_m"] = round(float(nav["lateral_offset_m"]), 2)
             if tc.get("bev_offroad_m") is not None:
                 telem["bev_offroad_m"] = round(float(tc["bev_offroad_m"]), 2)
+            if tc.get("planned_turn_deg") is not None:
+                telem["planned_turn_deg"] = round(float(tc["planned_turn_deg"]), 1)
             if is_soft_vet and tc.get("trigger_detail"):
                 telem["uncertain_trigger"] = f"{tc.get('trigger', reason)}: {tc['trigger_detail']}"
 
@@ -523,6 +549,9 @@ class Relay:
             else:
                 if is_soft_vet:
                     acc_suppressed += 1
+            if is_soft_vet:
+                vet_cd_kind = reason.split(":", 1)[-1]
+                vet_cd_ticks = int(gcfg.get("sharp_turn_cooldown_ticks", 40)) if vet_cd_kind == "vet_sharp_turn" else 20
 
         if last_reply is not None and last_reply.get("ok") and isinstance(last_reply.get("result"), dict):
             res = last_reply["result"]

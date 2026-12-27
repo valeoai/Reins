@@ -79,8 +79,11 @@ def make_handler(backend: DecisionBackend):
                     questions=DRIVING_WATCHDOG_QUESTIONS,
                 ))
                 latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                eff_thresholds = dict(getattr(backend, "default_thresholds", None) or {})
+                if isinstance(body.get("thresholds"), dict):
+                    eff_thresholds.update(body["thresholds"])
                 action, trigger, detail = evaluate_routing_policy(
-                    answers, thresholds=body.get("thresholds"),
+                    answers, thresholds=eff_thresholds or None,
                 )
                 resp_body: Dict[str, Any] = {
                     "ok": True,

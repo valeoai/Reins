@@ -111,6 +111,12 @@ class AgyDecisionBackend:
     """Stateless multimodal System-1.5 watchdog backed by Antigravity CLI (`agy`)."""
 
     name = "agy_decision"
+    # Self-reported JSON probabilities from Helium Low are conservative (~0.60-0.70 on clear wakes),
+    # unlike gemini-decision-2 logprobs (calibrated for 0.75).
+    default_thresholds: Dict[str, float] = {
+        "wake_system2": 0.55,
+        "cautious_autopilot": 0.50,
+    }
 
     def __init__(
         self,

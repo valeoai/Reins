@@ -116,6 +116,8 @@ def format_telemetry(telemetry: Mapping[str, Any]) -> str:
         parts.append(f"corridor_lat={float(telemetry['lateral_offset_m']):+.2f}m")
     if telemetry.get("bev_offroad_m") is not None:
         parts.append(f"bev_offroad_at={float(telemetry['bev_offroad_m']):.1f}m")
+    if telemetry.get("planned_turn_deg") is not None and float(telemetry["planned_turn_deg"]) >= 15.0:
+        parts.append(f"planned_turn={float(telemetry['planned_turn_deg']):.0f}deg")
     if telemetry.get("uncertain_trigger"):
         parts.append(f"ensemble_note={telemetry['uncertain_trigger']}")
     if telemetry.get("stall_s") is not None and float(telemetry["stall_s"]) > 0.5:

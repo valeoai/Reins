@@ -437,3 +437,109 @@ def test_hpc_relay_decision_chunked_cruise(tmp_path):
     assert out["map"] == ["MAP step=40 DRAFT"]
     assert (tmp_path / "decision_watchdog.jsonl").is_file()
 
+
+def test_v2_adjustments_agy_threshold_hard_bev_sharp_turn_and_stall_carry(tmp_path):
+    from reins import decision, decision_server, flexfuser_server, hpc_relay, tfv6_guard
+    from reins.decision.prompts import evaluate_routing_policy
+
+    # 1. agy_decision default_thresholds wakes when Helium Low reports keep=0.10, caut=0.25, wake=0.65
+    ans = {
+        "emergency_vehicle": decision.DecisionAnswer("bool", False, 0.0, {"true": 0.0, "false": 1.0}, 1.0),
+        "ood_obstacle": decision.DecisionAnswer("bool", False, 0.1, {"true": 0.1, "false": 0.9}, 0.9),
+        "lane_blocked": decision.DecisionAnswer("bool", False, 0.1, {"true": 0.1, "false": 0.9}, 0.9),
+        "readable_sign_or_text": decision.DecisionAnswer("bool", False, 0.0, {"true": 0.0, "false": 1.0}, 1.0),
+        "high_conflict_merge": decision.DecisionAnswer("bool", False, 0.2, {"true": 0.2, "false": 0.8}, 0.8),
+        "routing_action": decision.DecisionAnswer(
+            "choice", "wake_system2", 0.65,
+            {"keep_autopilot": 0.10, "cautious_autopilot": 0.25, "wake_system2": 0.65}, 0.65,
+        ),
+    }
+    act, trig, _ = evaluate_routing_policy(ans, thresholds=decision.AgyDecisionBackend.default_thresholds)
+    assert act == "wake" and trig == "decision_wake"
+
+    # 2. Hard BEV off-road (<= 6.5 m while moving) vs soft vet (6.5..12 m) and sharp turn check
+    gcfg = dict(tfv6_guard.ALPASIM_GUARD_OVERRIDES)
+    assert tfv6_guard.is_bev_offroad_hard({"bev_hazards": {"first_offroad_m": 5.5}}, 5.0, gcfg) is True
+    assert tfv6_guard.is_bev_offroad_hard({"bev_hazards": {"first_offroad_m": 5.5}}, 0.2, gcfg) is False
+    assert tfv6_guard.is_bev_offroad_hard({"bev_hazards": {"first_offroad_m": 9.5}}, 5.0, gcfg) is False
+    assert tfv6_guard.check_sharp_turn({"bev_hazards": {"planned_turn_deg": 35.0}}, 6.0, gcfg) is not None
+    assert tfv6_guard.check_sharp_turn({"bev_hazards": {"planned_turn_deg": 10.0}}, 6.0, gcfg) is None
+
+    # 3. _plan_bev_offroad emits planned_turn_deg
+    grid = types.SimpleNamespace(bev_pixels_per_meter=2.0, bev_min_x_m=-10.0, bev_min_y_m=-10.0)
+    lab = np.ones((60, 40), dtype=np.int8)
+    cx = np.linspace(1.0, 15.0, 25)
+    cy = np.zeros_like(cx)
+    yaws = np.radians(np.linspace(0.0, 40.0, 25))
+    hz = flexfuser_server._plan_bev_offroad(lab, grid, 1.5, cx, cy, yaws)
+    assert hz["planned_turn_deg"] == pytest.approx(40.0, abs=0.2)
+
+    # 4. HPC relay uses decision_first_ticks=20 on chunk 1, carries init_stall_ticks, and passes vet cooldown
+    for st in (20, 30):
+        fd = tmp_path / "frames" / f"frame_{st:05d}"
+        fd.mkdir(parents=True, exist_ok=True)
+        (fd / "CAM_FRONT.jpg").write_bytes(b"\xff\xd8front")
+    calls = []
+
+    class FakeRemote2:
+        name = "sess2"
+        retries = 0
+        session = tmp_path
+
+        def run(self, what, *args, stdin=""):
+            req = json.loads(stdin)
+            calls.append(req)
+            if len(calls) == 1:
+                return {
+                    "daemon_s": 0.5,
+                    "reply": {
+                        "ok": True,
+                        "frames_dir": "/remote/sess2/frames/frame_00020",
+                        "observe": {"step": 20, "sim_time": 1.0, "ego": {"speed_mps": 0.0}, "nav": {}},
+                        "status": {"step": 20, "speed_mps": 0.0},
+                        "result": {
+                            "reason": "tfv6_guard:vet_sharp_turn",
+                            "ticks_advanced": 12,
+                            "tfv6_cruise": {
+                                "replan_calls": 6, "min_speed_mps": 0.0, "max_speed_mps": 0.0,
+                                "last_target_speed_mps": 0.0, "cruise_stall_ticks": 10,
+                                "planned_turn_deg": 35.0, "trigger": "vet_sharp_turn", "trigger_detail": "sharp",
+                            },
+                        },
+                    },
+                }
+            return {
+                "daemon_s": 0.5,
+                "reply": {
+                    "ok": True,
+                    "frames_dir": "/remote/sess2/frames/frame_00030",
+                    "observe": {"step": 30, "sim_time": 1.5, "ego": {"speed_mps": 0.0}, "nav": {}},
+                    "status": {"step": 30, "speed_mps": 0.0},
+                    "result": {
+                        "reason": "tfv6_guard:stalled",
+                        "ticks_advanced": 20,
+                        "tfv6_cruise": {
+                            "replan_calls": 10, "min_speed_mps": 0.0, "max_speed_mps": 0.0,
+                            "last_target_speed_mps": 0.0, "cruise_stall_ticks": 30,
+                            "trigger": "stalled", "trigger_detail": "stalled 3.0s",
+                        },
+                    },
+                },
+            }
+
+    log_io = (tmp_path / "relay2.jsonl").open("w")
+    relay = hpc_relay.Relay(
+        FakeRemote2(), "/remote/sess2", 0, log_io,
+        decision_addr="127.0.0.1:8786", guard_mode="decision", benchmark="alpasim",
+    )
+    with mock.patch("reins.tfv6_guard.request_decision", return_value={"ok": True, "action": "keep", "detail": "ok"}):
+        out = relay.ask({"cmd": "flexfuser_cruise", "max_ticks": 1800, "why": "cruise"})
+    relay.server.close()
+    log_io.close()
+    assert calls[0]["max_ticks"] == 20  # decision_first_ticks=20 on chunk 1
+    assert calls[1]["init_stall_ticks"] == 10
+    assert calls[1]["vet_cooldown_kind"] == "vet_sharp_turn"
+    assert calls[1]["vet_cooldown_ticks"] == 40
+    assert out["result"]["reason"] == "tfv6_guard:stalled"
+
+

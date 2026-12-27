@@ -90,9 +90,9 @@ def _plan_bev_offroad(
     cy: np.ndarray,
     yaws: np.ndarray,
     *,
-    half_width_m: float = 0.85,
-    min_fwd_m: float = 2.0,
-    max_fwd_m: float = 15.0,
+    half_width_m: float = 1.00,
+    min_fwd_m: float = 1.5,
+    max_fwd_m: float = 18.0,
 ) -> dict:
     """Check whether FlexFuser's planned ego body path leaves its own drivable BEV mask.
 
@@ -137,12 +137,18 @@ def _plan_bev_offroad(
                 if first_off_m is None:
                     first_off_m = dist
     if checked == 0:
-        return {}
-    return {
-        "offroad_frac": round(off / checked, 3),
-        "first_offroad_m": round(first_off_m, 2) if first_off_m is not None else None,
-        "checked_steps": checked,
-    }
+        out: dict = {}
+    else:
+        out = {
+            "offroad_frac": round(off / checked, 3),
+            "first_offroad_m": round(first_off_m, 2) if first_off_m is not None else None,
+            "checked_steps": checked,
+        }
+    if len(yaws) > 0:
+        # Peak heading change (deg) over the next 2.5 s (first 25 poses at 10 Hz).
+        turn_deg = float(np.max(np.abs(np.degrees(yaws[:25]))))
+        out["planned_turn_deg"] = round(turn_deg, 1)
+    return out
 
 
 def _resample_poses_rig(poses_rig: np.ndarray, offsets_us, horizon: int = 40, step_s: float = 0.1) -> np.ndarray:

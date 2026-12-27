@@ -107,12 +107,18 @@ GUARD_MODES: Dict[str, Dict[str, Any]] = {
 ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "stall_ticks": 30,            # 3.0 s at 10 Hz (AlpaSim clips are 18 s total)
     "stall_ticks_red": 30,        # red lights are not penalized in AlpaSim
-    "off_route_lat_m": 2.4,       # AlpaSim corridor penalty fires at 4.0 m; warn/wake well before 4.0 m
-    "off_route_ticks": 3,         # 0.3 s sustained corridor drift
-    "off_route_min_ticks": 10,    # after first 0.5 s of cruise
-    "bev_offroad_m": 8.0,         # FlexFuser planned path leaving own BEV road within 8 m
-    "bev_offroad_frac": 0.30,
-    "bev_offroad_ticks": 3,       # 0.3 s sustained BEV curb/offroad encroachment
+    "off_route_lat_m": 2.2,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
+    "off_route_ticks": 2,         # 0.2 s sustained corridor drift
+    "off_route_min_ticks": 6,     # after first 0.3 s of cruise
+    "bev_offroad_m": 12.0,        # FlexFuser planned path leaving own BEV road within 12 m -> S1.5 vet
+    "bev_offroad_hard_m": 6.5,    # imminent curb/off-road <= 6.5 m while moving -> direct S2 wake
+    "bev_offroad_hard_min_speed_mps": 1.5,
+    "bev_offroad_frac": 0.25,
+    "bev_offroad_ticks": 2,       # 0.2 s sustained BEV curb/offroad encroachment
+    "sharp_turn_deg": 28.0,       # >= 28 deg heading change in next 2.5 s -> immediate S1.5 vet
+    "sharp_turn_min_speed_mps": 2.5,
+    "sharp_turn_ticks": 2,
+    "sharp_turn_cooldown_ticks": 40,
     "ttc_brake_s": 1.15,
     "ttc_score_min": 0.55,
     "ttc_min_ego_speed_mps": 2.0,
@@ -120,8 +126,9 @@ ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "curvature_max_lat_accel": 4.2,
     "curvature_min_kappa": 0.045,
     "curvature_min_speed_mps": 4.5,
-    "decision_every_ticks": 60,   # 3.0 s periodic System-1.5 check (~6 checks/clip + immediate soft-vet checks)
-    "decision_min_ticks": 10,
+    "decision_first_ticks": 20,   # 1.0 s early S1.5 look to catch tight initial turns/ramps
+    "decision_every_ticks": 60,   # 3.0 s steady-state periodic System-1.5 check
+    "decision_min_ticks": 6,
 }
 
 
@@ -138,6 +145,30 @@ def check_bev_offroad(plan_resp: Dict[str, Any], cfg: Dict[str, Any]) -> Optiona
         return None
     if (max_m > 0.0 and float(first_m) <= max_m) and (min_frac <= 0.0 or frac >= min_frac):
         return f"planned path leaves BEV road at {float(first_m):.1f}m (offroad_frac={frac:.2f})"
+    return None
+
+
+def is_bev_offroad_hard(plan_resp: Dict[str, Any], speed_mps: float, cfg: Dict[str, Any]) -> bool:
+    """True when BEV off-road encroachment is imminent while moving (direct S2 wake, skip S1.5 latency)."""
+    hard_m = float(cfg.get("bev_offroad_hard_m", 0.0))
+    min_spd = float(cfg.get("bev_offroad_hard_min_speed_mps", 1.5))
+    if hard_m <= 0.0 or speed_mps < min_spd:
+        return False
+    bev = plan_resp.get("bev_hazards") or {}
+    first_m = bev.get("first_offroad_m")
+    return first_m is not None and float(first_m) <= hard_m
+
+
+def check_sharp_turn(plan_resp: Dict[str, Any], speed_mps: float, cfg: Dict[str, Any]) -> Optional[str]:
+    """Return a detail string when the autopilot plans a sharp turn at speed (for immediate S1.5 vet)."""
+    thr_deg = float(cfg.get("sharp_turn_deg", 0.0))
+    min_spd = float(cfg.get("sharp_turn_min_speed_mps", 2.5))
+    if thr_deg <= 0.0 or speed_mps < min_spd:
+        return None
+    bev = plan_resp.get("bev_hazards") or {}
+    turn_deg = bev.get("planned_turn_deg")
+    if turn_deg is not None and float(turn_deg) >= thr_deg:
+        return f"sharp planned turn {float(turn_deg):.0f}deg at {speed_mps:.1f}m/s"
     return None
 
 

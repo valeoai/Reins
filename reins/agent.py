@@ -860,6 +860,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "ttc_brake_ticks": st.get("ttc_brake_ticks", 0),
                     "curvature_cap_ticks": st.get("curvature_cap_ticks", 0),
                     "bev_offroad_m": st.get("bev_offroad_m"),
+                    "planned_turn_deg": st.get("planned_turn_deg"),
+                    "cruise_stall_ticks": st.get("cruise_stall_ticks", 0),
                 }
                 self._tfv6_state = None
                 self._mode = "hold"
@@ -1128,11 +1130,17 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "replan_calls": 0,
                 "min_speed": spd0,
                 "max_speed": spd0,
-                "cruise_stall_ticks": 0,
+                "cruise_stall_ticks": max(0, int(cmd.get("init_stall_ticks", 0))),
                 "off_route_ticks": 0,
                 "bev_offroad_ticks": 0,
                 "bev_offroad_detail": "",
                 "bev_offroad_m": None,
+                "sharp_turn_ticks": 0,
+                "sharp_turn_detail": "",
+                "planned_turn_deg": None,
+                "last_sharp_turn_vet_tick": -10_000,
+                "vet_skip_until_tick": max(0, int(cmd.get("vet_cooldown_ticks", 0))),
+                "vet_skip_kind": str(cmd.get("vet_cooldown_kind", "")),
                 "ttc_consec_ticks": 0,
                 "ttc_brake_ticks": 0,
                 "ttc_detail": "",
@@ -1733,6 +1741,29 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             st["bev_offroad_m"] = None
         bev_lim = int(gcfg.get("bev_offroad_ticks", 0))
         need_bev_vet = bev_lim > 0 and st["bev_offroad_ticks"] >= bev_lim
+        # Imminent BEV off-road while moving (<= bev_offroad_hard_m): hard-wake S2 immediately without S1.5 latency.
+        if need_bev_vet and tfv6_guard.is_bev_offroad_hard(resp, spd, gcfg):
+            st["trigger"] = "bev_offroad"
+            st["trigger_detail"] = st.get("bev_offroad_detail") or "bev_offroad"
+            return "tfv6_guard:bev_offroad"
+
+        turn_val = (resp.get("bev_hazards") or {}).get("planned_turn_deg")
+        if turn_val is not None:
+            st["planned_turn_deg"] = float(turn_val)
+        turn_det = tfv6_guard.check_sharp_turn(resp, spd, gcfg)
+        if turn_det is not None:
+            st["sharp_turn_ticks"] = int(st.get("sharp_turn_ticks", 0)) + 1
+            st["sharp_turn_detail"] = turn_det
+        else:
+            st["sharp_turn_ticks"] = 0
+            st["sharp_turn_detail"] = ""
+        turn_lim = int(gcfg.get("sharp_turn_ticks", 0))
+        turn_cd = int(gcfg.get("sharp_turn_cooldown_ticks", 40))
+        need_turn_vet = (
+            turn_lim > 0
+            and st["sharp_turn_ticks"] >= turn_lim
+            and (a["ticks"] - int(st.get("last_sharp_turn_vet_tick", -10_000))) >= turn_cd
+        )
 
         if trigger is not None and trigger != "ensemble_uncertain":
             st["trigger"] = trigger
@@ -1745,6 +1776,17 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             and int(st.get("ttc_consec_ticks", 0)) >= ttc_vet
             and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= ttc_vet
         )
+        # Honor per-kind soft-vet cooldown passed across HPC relay chunks.
+        skip_until = int(st.get("vet_skip_until_tick", 0))
+        skip_kind = str(st.get("vet_skip_kind", ""))
+        if a["ticks"] < skip_until:
+            if skip_kind in ("vet_bev_offroad", "all"):
+                need_bev_vet = False
+            if skip_kind in ("vet_sharp_turn", "all"):
+                need_turn_vet = False
+            if skip_kind in ("vet_ttc", "all"):
+                need_ttc_vet = False
+
         # In HPC relay decision mode, the relay host (with internet) runs System 1.5 on soft-vet events.
         if self._hpc_decision_relay and self._tfv6_guard_mode == "decision" and not self._decision_addr:
             min_dec_ticks = int(gcfg.get("decision_min_ticks", 0))
@@ -1757,6 +1799,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     st["trigger"] = "vet_bev_offroad"
                     st["trigger_detail"] = st.get("bev_offroad_detail") or "bev_offroad"
                     return "tfv6_guard:vet_bev_offroad"
+                if need_turn_vet:
+                    st["last_sharp_turn_vet_tick"] = a["ticks"]
+                    st["trigger"] = "vet_sharp_turn"
+                    st["trigger_detail"] = st.get("sharp_turn_detail") or "sharp_turn"
+                    return "tfv6_guard:vet_sharp_turn"
                 if trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True)):
                     st["trigger"] = "vet_uncertain"
                     st["trigger_detail"] = detail
@@ -1771,6 +1818,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 (trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True)))
                 or need_ttc_vet
                 or need_bev_vet
+                or need_turn_vet
             )
             need_poll = dec_every > 0 and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= dec_every
             if a["ticks"] < min_dec_ticks:
@@ -1778,6 +1826,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     st["decision_suppressed_uncertain"] = int(st.get("decision_suppressed_uncertain", 0)) + 1
                 return None
             if need_vet or need_poll:
+                if need_turn_vet:
+                    st["last_sharp_turn_vet_tick"] = a["ticks"]
                 front_jpg, back_jpg, extra_imgs = self._decision_images()
                 if front_jpg is not None:
                     telem = {
@@ -1791,10 +1841,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         telem["lateral_offset_m"] = round(float(self._alpasim_lat), 2)
                     if st.get("bev_offroad_m") is not None:
                         telem["bev_offroad_m"] = round(float(st["bev_offroad_m"]), 2)
+                    if st.get("planned_turn_deg") is not None:
+                        telem["planned_turn_deg"] = round(float(st["planned_turn_deg"]), 1)
                     if need_ttc_vet and st.get("ttc_detail"):
                         telem["uncertain_trigger"] = f"ttc_conflict: {st['ttc_detail']}"
                     elif need_bev_vet and st.get("bev_offroad_detail"):
                         telem["uncertain_trigger"] = f"bev_offroad: {st['bev_offroad_detail']}"
+                    elif need_turn_vet and st.get("sharp_turn_detail"):
+                        telem["uncertain_trigger"] = f"sharp_turn: {st['sharp_turn_detail']}"
                     elif need_vet and detail:
                         telem["uncertain_trigger"] = detail
                     try:
