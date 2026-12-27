@@ -630,6 +630,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if a["stop_on_collision"] and len(self._collisions) > a["coll0"]:
             return "collision"
         if a["kind"] == "ticks":
+            guard_r = self._manual_step_guard(a)
+            if guard_r is not None:
+                return guard_r
             return "ticks" if a["ticks"] >= a["n"] else None
         if a["kind"] == "tfv6":
             return self._tfv6_step_reason(a)
@@ -669,6 +672,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "decision_calls": st.get("decision_calls", 0),
                 "decision_cautious_hits": st.get("decision_cautious_hits", 0),
                 "decision_suppressed_uncertain": st.get("decision_suppressed_uncertain", 0),
+                "decision_deferred_lane_blocked": st.get("decision_deferred_lane_blocked", 0),
                 "ttc_brake_ticks": st.get("ttc_brake_ticks", 0),
                 "curvature_cap_ticks": st.get("curvature_cap_ticks", 0),
             }
@@ -839,6 +843,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 "decision_calls": 0,
                 "decision_cautious_hits": 0,
                 "decision_suppressed_uncertain": 0,
+                "decision_deferred_lane_blocked": 0,
                 "last_nav_cmd": "LANEFOLLOW",
             }
             self._tfv6_replan(state)
@@ -855,10 +860,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             raw["reverse"] = bool(cmd.get("reverse", False))
             ticks = int(cmd["ticks"])
             assert ticks >= 1, "set_control: ticks must be >= 1"
+            if raw["reverse"] and self._tfv6_guard_mode == "decision" and ticks > 30:
+                self._next_notices.append(
+                    "reverse gear in decision mode is speed-capped at 2.0 m/s with an off-route abort guard; "
+                    "use 15-30 ticks only for low-speed dead-end recovery, never to back down active traffic lanes")
             if self._tfv6_ctrl is not None:
                 self._tfv6_ctrl.reset_lateral()
             self._raw, self._mode, self._tfv6_state = raw, "raw", None
-            self._start_advance("ticks", cmd, n=ticks)
+            self._start_advance("ticks", cmd, n=ticks, rev_lat0=abs(float(self._route_lat)))
             return None
         if name == "hold":
             if self._tfv6_ctrl is not None:
@@ -908,6 +917,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             control.throttle = float(np.clip(self._raw["throttle"], 0.0, 1.0))
             control.brake = float(np.clip(self._raw["brake"], 0.0, 1.0))
             control.reverse = bool(self._raw.get("reverse", False))
+            if control.reverse and self._tfv6_guard_mode == "decision":
+                dcfg = tfv6_guard.DECISION_GUARD_CFG
+                max_rev_thr = float(dcfg.get("reverse_max_throttle", 0.45))
+                max_rev_spd = float(dcfg.get("reverse_max_speed_mps", 2.0))
+                control.throttle = min(control.throttle, max_rev_thr)
+                if abs(float(e["speed"])) >= max_rev_spd:
+                    control.throttle = 0.0
+                    control.brake = max(control.brake, 0.5)
             return control
         if self._mode not in ("plan", "tfv6") or self._plan_world is None:
             control.brake = 1.0
@@ -1053,6 +1070,78 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         state["max_route_spread"] = max(state["max_route_spread"], float(resp.get("route_spread_m", 0.0)))
         return resp
 
+    def _manual_step_guard(self, a: Dict[str, Any]) -> Optional[str]:
+        """Sensors-only safety guards during System-2 manual `apply_plan` and `set_control(reverse=True)`."""
+        if self._tfv6_guard_mode != "decision" or self._ego is None:
+            return None
+        dcfg = tfv6_guard.DECISION_GUARD_CFG
+        e = self._ego
+        spd = float(e.get("speed", 0.0))
+
+        # 1. Prevent panic reversing out of the route corridor into a fatal CARLA route_dev.
+        if self._mode == "raw" and bool(self._raw.get("reverse", False)):
+            lat_lim = float(dcfg.get("reverse_off_route_lat_m", 14.0))
+            lat_now = abs(float(self._route_lat))
+            lat0 = float(a.get("rev_lat0", lat_now))
+            if lat_lim > 0.0 and lat_now >= lat_lim and lat_now > max(lat0, lat_lim - 2.0) + 1.0:
+                self._mode = "hold"
+                a.setdefault("notices", []).append(
+                    f"raw_guard:off_route_reverse (lateral_offset={self._route_lat:+.1f}m moving away from route); "
+                    "full brake applied to prevent fatal route_dev"
+                )
+                return "raw_guard:off_route_reverse"
+            return None
+
+        # 2. 5 Hz moving-actor TTC abort during open-loop `apply_plan` (protects two-way overtakes against oncoming cars).
+        if (
+            self._mode == "plan"
+            and self._plan_world is not None
+            and self._tfv6_cruise_addr
+            and self._tfv6_cameras
+            and not self._plan_done
+        ):
+            every = int(dcfg.get("plan_ttc_every_ticks", 4))
+            min_ego = float(dcfg.get("plan_ttc_min_ego_speed_mps", 2.0))
+            if every > 0 and a["ticks"] > 0 and a["ticks"] % every == 0 and spd >= min_ego:
+                try:
+                    if self._tfv6_route_planner is not None:
+                        tp_prev, tp_curr, tp_next, cmd, next_cmd = self._tfv6_route_planner.select_target_points(
+                            (e["x"], e["y"]), e["yaw"],
+                        )
+                    else:
+                        tp_prev, tp_curr, tp_next, cmd, next_cmd = tfv6_guard.select_target_points(
+                            self._route, self._route_options, self._route_cum, self._route_s,
+                            (e["x"], e["y"]), e["yaw"],
+                        )
+                    lidar_b64, radar_b64 = self._tfv6_lidar_radar_b64()
+                    resp = tfv6_guard.request_plan(
+                        self._tfv6_cruise_addr, self._encode_tfv6_jpeg(), spd,
+                        tp_prev, tp_curr, tp_next, cmd, next_cmd,
+                        lidar_npy_b64=lidar_b64, radar_npy_b64=radar_b64,
+                    )
+                    p = self._track_pose or e
+                    plan_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_world)
+                    i0 = min(int(np.argmin(np.linalg.norm(plan_ego, axis=1))), len(plan_ego) - 2)
+                    plan_cfg = {
+                        **dcfg,
+                        "ttc_brake_s": float(dcfg.get("plan_ttc_brake_s", 1.40)),
+                        "ttc_min_ego_speed_mps": min_ego,
+                    }
+                    hit = tfv6_guard.predict_ttc_hazard(
+                        plan_ego[i0:], spd, resp.get("boxes") or [], plan_cfg,
+                        min_actor_speed_mps=float(dcfg.get("plan_ttc_min_actor_speed_mps", 1.5)),
+                    )
+                    if hit is not None:
+                        self._mode = "hold"
+                        a.setdefault("notices", []).append(
+                            f"plan_guard:ttc_hazard ({hit[1]}); full brake applied before impact — "
+                            "merge smoothly back right or hold, NEVER reverse into oncoming traffic"
+                        )
+                        return "plan_guard:ttc_hazard"
+                except Exception:
+                    pass
+        return None
+
     def _tfv6_step_reason(self, a: Dict[str, Any]) -> Optional[str]:
         """Tick update & sensors-only watchdog check during `tfv6_cruise`."""
         st = self._tfv6_state
@@ -1104,20 +1193,23 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             st["off_route_ticks"] = int(st.get("off_route_ticks", 0)) + 1
         else:
             st["off_route_ticks"] = 0
-        off_lim = int(gcfg.get("off_route_ticks", 0))
+        off_lim = tfv6_guard.effective_off_route_ticks(spd, gcfg)
         off_min = int(gcfg.get("off_route_min_ticks", 40))
         if off_lim > 0 and a["ticks"] >= off_min and st["off_route_ticks"] >= off_lim:
+            self._mode = "hold"
             st["trigger"] = "off_route"
             st["trigger_detail"] = off_det or f"lateral_offset={self._route_lat:+.1f}m"
             return "tfv6_guard:off_route"
 
-        # Hard local guards (emergency box, stall, strict signal/maneuver/hazard) wake immediately.
-        if trigger is not None and trigger != "ensemble_uncertain":
+        # Hard local guards (stall, strict signal/maneuver/hazard) wake immediately.
+        # In decision mode, `ensemble_uncertain` and `emergency_suspect` are vetted by System 1.5 first.
+        vettable_triggers = ("ensemble_uncertain", "emergency_suspect")
+        if trigger is not None and trigger not in vettable_triggers:
             st["trigger"] = trigger
             st["trigger_detail"] = detail
             return f"tfv6_guard:{trigger}"
 
-        # System-1.5 multimodal Decision API watchdog (vetting uncertainty + persistent TTC conflict + 1 Hz heartbeat).
+        # System-1.5 multimodal Decision API watchdog (vetting uncertainty/emergency + persistent TTC conflict + 1 Hz heartbeat).
         use_decision = self._tfv6_guard_mode == "decision" and bool(self._decision_addr)
         if use_decision:
             dec_every = int(gcfg.get("decision_every_ticks", 20))
@@ -1128,9 +1220,17 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 and int(st.get("ttc_consec_ticks", 0)) >= ttc_vet
                 and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= ttc_vet
             )
-            need_vet = (trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True))) or need_ttc_vet
+            need_emg_vet = (
+                trigger == "emergency_suspect"
+                and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= 10
+            )
+            need_vet = (
+                (trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True)))
+                or need_ttc_vet
+                or need_emg_vet
+            )
             need_poll = dec_every > 0 and (a["ticks"] - int(st.get("last_decision_tick", 0))) >= dec_every
-            if a["ticks"] < min_dec_ticks:
+            if a["ticks"] < min_dec_ticks and not need_emg_vet:
                 if need_vet:
                     st["decision_suppressed_uncertain"] = int(st.get("decision_suppressed_uncertain", 0)) + 1
                 return None
@@ -1145,7 +1245,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         "tfv6_member_speeds_mps": resp.get("member_speeds_mps") or [],
                         "stall_s": round(st["cruise_stall_ticks"] / 20.0, 2),
                     }
-                    if need_ttc_vet and st.get("ttc_detail"):
+                    if need_emg_vet and detail:
+                        telem["uncertain_trigger"] = f"emergency_suspect: {detail}"
+                    elif need_ttc_vet and st.get("ttc_detail"):
                         telem["uncertain_trigger"] = f"ttc_conflict: {st['ttc_detail']}"
                     elif need_vet and detail:
                         telem["uncertain_trigger"] = detail
@@ -1155,6 +1257,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         st["last_decision_tick"] = a["ticks"]
                         action = str(dresp.get("action", "keep"))
                         d_detail = str(dresp.get("detail", ""))
+                        if action == "wake" and tfv6_guard.should_defer_lane_blocked_wake(dresp, spd, gcfg):
+                            st["decision_deferred_lane_blocked"] = int(st.get("decision_deferred_lane_blocked", 0)) + 1
+                            action = "cautious"
                         if action == "wake":
                             st["trigger"] = "decision_wake"
                             st["trigger_detail"] = f"{d_detail} [vetted {detail}]" if need_vet else d_detail
@@ -1173,13 +1278,13 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                             st["decision_suppressed_uncertain"] = int(st.get("decision_suppressed_uncertain", 0)) + 1
                         return None
                     except Exception as exc:
-                        # Fail-safe: if vetting uncertainty fails, wake System 2; on routine heartbeat, keep cruising.
+                        # Fail-safe: if vetting uncertainty/emergency fails, wake System 2; on routine heartbeat, keep cruising.
                         if need_vet:
-                            st["trigger"] = trigger
+                            st["trigger"] = trigger or "decision_error"
                             st["trigger_detail"] = f"{detail} (decision_err={type(exc).__name__})"
-                            return f"tfv6_guard:{trigger}"
+                            return f"tfv6_guard:{st['trigger']}"
 
-        if trigger is not None:
+        if trigger is not None and trigger != "emergency_suspect":
             st["trigger"] = trigger
             st["trigger_detail"] = detail
             return f"tfv6_guard:{trigger}"

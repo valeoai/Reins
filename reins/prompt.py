@@ -152,11 +152,13 @@ This session provides a 3-tier driving stack:
   signs, turns, merges, and highway speeds far more reliably than open-loop manual `apply_plan` in moving
   traffic.
 - **System 1.5 (Multimodal Watchdog):** Monitors `CAM_FRONT` + `CAM_BACK` at 1 Hz (plus immediate checks on
-  ensemble uncertainty or persistent TTC conflicts). It trims excessive speed in tight corridors without
-  waking you, and wakes you (`reason: "tfv6_guard:decision_wake"`) ONLY for high-confidence semantic
-  exceptions (emergency vehicles, OOD obstacles/animals, physically blocked lanes, or unusual detour/road-closed
-  message boards). Local 20 Hz guards also wake you on `hazard_ahead` (close emergency vehicle), `stalled`
-  (stopped >= 12 s without a red light, or 30 s at a red light), or `off_route` (missed turn or wrong fork).
+  moving emergency vehicles, ensemble uncertainty, or persistent TTC conflicts). It trims excessive speed in
+  tight corridors without waking you, lets System 1 complete standard moving roadwork/accident overtakes, and
+  wakes you (`reason: "tfv6_guard:decision_wake"`) ONLY for high-confidence semantic exceptions (active
+  approaching emergency vehicles, OOD obstacles/animals, physically blocked lanes once slowed/stalled, or
+  unusual detour/road-closed message boards). Local 20 Hz guards also wake you on `stalled` (stopped >= 12 s
+  without a red light, or 45 s at a red light) or `off_route` (missed turn or wrong fork). During manual
+  `apply_plan`, a 5 Hz moving-actor TTC guard (`plan_guard:ttc_hazard`) brakes before oncoming/crossing impact.
 
 ### Hard Operating Rules (CRITICAL)
 1. **ALWAYS default to long, event-driven `tfv6_cruise(max_ticks=1800, percept=true)`:**
@@ -175,20 +177,26 @@ This session provides a 3-tier driving stack:
    - First check `CAM_FRONT.jpg` and **`CAM_BACK.jpg`** to verify `trigger_detail`. If it is a false alarm in
      normal moving traffic, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)`.
    - **Static / OOD / Blocked-Lane / Emergency-Yield exceptions** (animals, walls, debris, stalled behind a
-     double-parked car/construction zone, or yielding to a flashing emergency vehicle): inspect clearance
-     with `lib/scene.py` / `lib/lanes.py`, execute a clean surgical `apply_plan` (or `hold` while yielding),
-     and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` the very first tick you are clear!
+     double-parked car/construction zone, or yielding to a flashing approaching emergency vehicle):
+     - Ignore **parked** police/fire/ambulance vehicles at roadworks unless your lane is actually stalled/blocked.
+     - Before crossing into an **opposing lane** to pass a blocked lane or roadwork zone, verify oncoming
+       clearance (`>= 60 m` clear on rural/high-speed two-lane roads!), wait with `hold` if an oncoming car is
+       closing, execute ONE clean surgical `apply_plan` (if `plan_guard:ttc_hazard` aborts early, merge back
+       right or `hold` — **NEVER reverse in an opposing lane**!), and hand straight back to
+       `tfv6_cruise(max_ticks=1800, percept=true)` the very first tick you clear the blockage!
    - **Moving dynamic traffic** (unprotected turns, busy 4-way stops, merging cars): **NEVER chain multi-turn
      manual `apply_plan` or raw `set_control` through moving vehicles!** Instead use a brief `hold(ticks=20..40)`
      to let a fast conflict pass, or a temporary speed-capped `tfv6_cruise(max_ticks=200, max_speed=5.0)`,
      then return to unconstrained `tfv6_cruise(max_ticks=1800, percept=true)`.
    - **Off-route (`off_route`) or physically wedged recovery:** Check `nav.route_points_ego` and cameras,
      rejoin the route cleanly, and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)`.
-     **Never use raw `set_control` at speed (`> 1 m/s`)**; use `set_control(..., reverse=true)` ONLY at
-     speed ≈ 0 if wedged nose-first against a curb/pole/barrier to back out cleanly in 15–30 ticks.
+     **Never use raw `set_control` at speed (`> 1 m/s`)**, and **NEVER use `set_control(..., reverse=true)` in
+     an opposing lane or to escape oncoming traffic** (reversing in traffic causes collisions and fatal
+     `route_dev`; reverse is speed-capped at `2.0 m/s` with `raw_guard:off_route_reverse`). Use `reverse=true`
+     ONLY at speed ≈ 0 when wedged nose-first against a static barrier/curb/dead-end for 15–30 ticks.
 """
 
-GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Always use `tfv6_cruise(max_ticks=1800, percept=true, why=...)` with NO `max_speed` cap — **NEVER shorten `max_ticks` to 100–250 to check in before turns/lights/stop signs**. On routine `reason="ticks"` wakeups, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)` unless there is an unmistakable OOD/static blocker, emergency vehicle, or off-route error. On guard wakes (`decision_wake`, `hazard_ahead`, `stalled`, `off_route`), verify `CAM_FRONT` + `CAM_BACK`: use `apply_plan` ONLY for static/OOD/blocked-lane/emergency-yield/off-route recovery (and `set_control(..., reverse=true)` ONLY at speed ≈ 0 if wedged), never chain manual plans in moving traffic (use short `hold` or temporary `tfv6_cruise(max_speed=5.0)`), and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` immediately once clear.
+GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Always use `tfv6_cruise(max_ticks=1800, percept=true, why=...)` with NO `max_speed` cap — **NEVER shorten `max_ticks` to 100–250 to check in before turns/lights/stop signs**. On routine `reason="ticks"` wakeups, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)` unless there is an unmistakable OOD/static blocker, active approaching emergency vehicle, or off-route error. On guard wakes (`decision_wake`, `stalled`, `off_route`, `plan_guard:ttc_hazard`), verify `CAM_FRONT` + `CAM_BACK`: wait for clear oncoming lane (`>= 60 m`) before overtaking blocked lanes, **NEVER use `set_control(..., reverse=true)` in an opposing lane or to escape oncoming traffic** (use `reverse=true` ONLY at speed ≈ 0 when wedged against a static barrier, 15–30 ticks, capped at 2 m/s), never chain manual plans in moving traffic (use short `hold` or temporary `tfv6_cruise(max_speed=5.0)`), and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` immediately once clear.
 """
 
 PRIVILEGED = """

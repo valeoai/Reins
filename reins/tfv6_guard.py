@@ -55,11 +55,18 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
     "stall_ticks": 240,
     "stall_ticks_red": 900,
     "stall_red_dist_m": 45.0,
+    # Route moving/approaching `special` vehicles through System-1.5 emergency vetting (never trap on parked/passed police/fire vehicles).
+    "emergency_dist_m": 50.0,
     "emergency_score_min": 0.50,
     "emergency_lat_m": 8.0,
+    "emergency_require_moving": True,
+    "emergency_min_speed_mps": 1.5,
+    "vet_emergency": True,
     "decision_every_ticks": 20,
     "decision_min_ticks": 20,
     "vet_uncertainty": True,
+    # Let System-1 complete standard roadwork/accident overtakes while actively moving; wake on lane_blocked once slowed/stalled.
+    "defer_lane_blocked_min_speed_mps": 2.0,
     # High-floor cautious moderation: trims >10 m/s speed in tight corridors without tripping min-speed infractions.
     "cautious_speed_cap_enabled": True,
     "cautious_speed_mps": 8.5,
@@ -75,12 +82,23 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
     "ttc_score_min": 0.55,
     "ttc_min_ego_speed_mps": 2.0,
     "ttc_vet_ticks": 8,
-    # Geometric missed-turn / wrong-fork off-route detector (immune to sparse 200 m approaching-bend chords).
+    # 5 Hz moving-actor TTC abort guard during System-2 open-loop `apply_plan` (ignores stationary obstacles so tight creeping never false-aborts).
+    "plan_ttc_every_ticks": 4,
+    "plan_ttc_brake_s": 1.40,
+    "plan_ttc_min_ego_speed_mps": 2.0,
+    "plan_ttc_min_actor_speed_mps": 1.5,
+    # Safe reverse-gear guardrails for `set_control(reverse=True)` (low-speed dead-end recovery only).
+    "reverse_max_speed_mps": 2.0,
+    "reverse_max_throttle": 0.45,
+    "reverse_off_route_lat_m": 14.0,
+    # Geometric missed-turn / wrong-fork off-route detector (speed-adaptive ticks; immune to approaching-bend chords).
     "off_route_lat_m": 10.0,
     "off_route_fork_lat_m": 12.0,
     "off_route_fork_fwd_m": 12.0,
     "off_route_fork_angle_deg": 82.0,
     "off_route_ticks": 10,
+    "off_route_ticks_fast": 4,
+    "off_route_fast_speed_mps": 12.0,
     "off_route_min_ticks": 40,
 }
 
@@ -198,12 +216,16 @@ def predict_ttc_hazard(
     ego_speed_mps: float,
     boxes: Sequence[Dict[str, Any]],
     cfg: Dict[str, Any],
+    *,
+    min_actor_speed_mps: float = 0.0,
 ) -> Optional[Tuple[float, str]]:
     """20 Hz sensors-only footprint-overlap TTC check on TFv6's own boxes & planned waypoints.
 
     Returns ``(ttc_s, detail)`` if a high-confidence forward/crossing actor will overlap ego's
     projected path within ``ttc_brake_s`` seconds, else ``None``. Purely kinematic (no privileged
-    data) and conservative against adjacent-lane / rear-traffic false alarms.
+    data) and conservative against adjacent-lane / rear-traffic false alarms. When
+    ``min_actor_speed_mps > 0``, stationary actors are skipped (used by System-2 ``apply_plan`` so
+    slow creeping around static obstacles never false-aborts while oncoming/crossing traffic does).
     """
     horizon_s = float(cfg.get("ttc_brake_s", 0.0))
     if horizon_s <= 0.0 or waypoints_fwd_left is None or len(waypoints_fwd_left) < 2:
@@ -215,7 +237,8 @@ def predict_ttc_hazard(
 
     ego_half_l = 2.45
     ego_half_w = 0.96
-    times = [0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.05, horizon_s]
+    times = [0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.05, 1.20, horizon_s]
+    times = sorted({t for t in times if t <= horizon_s + 1e-6})
     ego_poses = [_sample_path_pose(wps, ego_speed_mps * t) for t in times]
 
     best: Optional[Tuple[float, str]] = None
@@ -233,9 +256,11 @@ def predict_ttc_hazard(
         ax0 = float(b.get("fwd", 999.0))
         ay0 = float(b.get("left", 999.0))
         # Ignore actors behind ego's front half or far away beyond horizon reach.
-        if ax0 < -0.5 or math.hypot(ax0, ay0) > max(28.0, ego_speed_mps * horizon_s + 18.0):
+        if ax0 < -0.5 or math.hypot(ax0, ay0) > max(28.0, ego_speed_mps * horizon_s + 22.0):
             continue
         av = max(0.0, float(b.get("speed_mps", 0.0)))
+        if min_actor_speed_mps > 0.0 and av < min_actor_speed_mps:
+            continue
         ayaw = math.radians(float(b.get("yaw_rel_deg", 0.0)))
         avx = av * math.cos(ayaw)
         avy = av * math.sin(ayaw)
@@ -300,6 +325,75 @@ def check_off_route(
     return None
 
 
+def effective_off_route_ticks(speed_mps: float, cfg: Dict[str, Any]) -> int:
+    """Speed-adaptive confirmation ticks so high-speed missed exits trigger before CARLA's 30 m limit."""
+    base = int(cfg.get("off_route_ticks", 0))
+    if base <= 0:
+        return 0
+    fast_lim = int(cfg.get("off_route_ticks_fast", base))
+    fast_spd = float(cfg.get("off_route_fast_speed_mps", 12.0))
+    if speed_mps >= fast_spd and fast_lim > 0:
+        return min(base, fast_lim)
+    return base
+
+
+def is_approaching_special(
+    box: Dict[str, Any],
+    ego_speed_mps: float,
+    cfg: Dict[str, Any],
+) -> bool:
+    """True if a TFv6 ``special`` box is an active, relevant emergency vehicle (not a parked/passed vehicle)."""
+    if float(box.get("length_m", 1.0)) < 0.2 or float(box.get("width_m", 1.0)) < 0.2:
+        return False
+    if str(box.get("class", "")) != "special":
+        return False
+    e_score = float(cfg.get("emergency_score_min", 0.0))
+    if float(box.get("score", 1.0)) < e_score:
+        return False
+    e_dist = float(cfg.get("emergency_dist_m", 35.0))
+    e_lat = float(cfg.get("emergency_lat_m", 12.0))
+    fwd = float(box.get("fwd", 999.0))
+    left = float(box.get("left", 999.0))
+    if abs(fwd) > e_dist or abs(left) > e_lat:
+        return False
+    if not bool(cfg.get("emergency_require_moving", False)):
+        return True
+    min_spd = float(cfg.get("emergency_min_speed_mps", 1.5))
+    bspd = max(0.0, float(box.get("speed_mps", 0.0)))
+    if bspd < min_spd:
+        return False
+    if fwd < -2.0:
+        # Behind ego: require same-direction forward closing velocity so already-passed/receding cars never trap S2.
+        yaw_rad = math.radians(float(box.get("yaw_rel_deg", 0.0)))
+        vx = bspd * math.cos(yaw_rad)
+        if vx <= 1.0 or vx < float(ego_speed_mps) - 1.5:
+            return False
+    return True
+
+
+def should_defer_lane_blocked_wake(
+    dresp: Dict[str, Any],
+    speed_mps: float,
+    cfg: Dict[str, Any],
+) -> bool:
+    """Downgrade a ``lane_blocked``-only wake to cautious while System 1 is actively moving.
+
+    Prevents interrupting System 1's 20 Hz closed-loop two-way overtake on roadworks/accidents
+    while preserving immediate wakes on OOD obstacles, emergency vehicles, text signs, or once
+    ego actually slows/stops (< ``defer_lane_blocked_min_speed_mps``) before a blockage.
+    """
+    if str(dresp.get("action", "")) != "wake":
+        return False
+    min_spd = float(cfg.get("defer_lane_blocked_min_speed_mps", 0.0))
+    if min_spd <= 0.0 or float(speed_mps) < min_spd:
+        return False
+    detail = str(dresp.get("detail", "")).strip()
+    if not detail:
+        return False
+    keys = {part.strip().split("=")[0].strip() for part in detail.split(",") if part.strip()}
+    return bool(keys) and keys.issubset({"lane_blocked"})
+
+
 def evaluate_guards(
     plan_resp: Dict[str, Any],
     *,
@@ -315,21 +409,16 @@ def evaluate_guards(
     boxes: List[Dict[str, Any]] = list(plan_resp.get("boxes") or [])
     bev: Dict[str, Any] = dict(plan_resp.get("bev_hazards") or {})
 
-    # 1a. Emergency (`special`) vehicles anywhere nearby — active even when routine hazard wake is off.
+    # 1a. Emergency (`special`) vehicles nearby — in decision mode, require moving/approaching and vet via System 1.5.
     if cfg.get("wake_on_emergency", True):
-        e_dist = float(cfg.get("emergency_dist_m", 35.0))
-        e_lat = float(cfg.get("emergency_lat_m", 12.0))
-        e_score = float(cfg.get("emergency_score_min", 0.0))
+        vet_emg = bool(cfg.get("vet_emergency", False))
         for b in boxes:
-            if float(b.get("length_m", 1.0)) < 0.2 or float(b.get("width_m", 1.0)) < 0.2:
-                continue
-            if str(b.get("class", "")) == "special":
-                if float(b.get("score", 1.0)) < e_score:
-                    continue
+            if is_approaching_special(b, speed_mps, cfg):
                 fwd = float(b.get("fwd", 999.0))
                 left = float(b.get("left", 999.0))
-                if abs(fwd) <= e_dist and abs(left) <= e_lat:
-                    return "hazard_ahead", f"special vehicle at fwd={fwd:.1f}m left={left:.1f}m"
+                bspd = float(b.get("speed_mps", 0.0))
+                trig = "emergency_suspect" if vet_emg else "hazard_ahead"
+                return trig, f"special vehicle at fwd={fwd:.1f}m left={left:.1f}m v={bspd:.1f}m/s"
 
     # 1b. Routine hazards ahead (pedestrians, cyclists, cones/debris, or stopped lane-blocker).
     if cfg.get("wake_on_hazard", True):
@@ -426,6 +515,10 @@ def evaluate_wait_guards(
         if str(b.get("class", "")) == "special":
             fwd = float(b.get("fwd", 999.0))
             left = float(b.get("left", 999.0))
+            bspd = max(0.0, float(b.get("speed_mps", 0.0)))
+            # Ignore explicitly stationary/passed police or fire vehicles parked behind ego while waiting at a red light.
+            if fwd < -3.0 and "speed_mps" in b and max(0.0, float(b["speed_mps"])) < 1.0:
+                continue
             if abs(fwd) <= 35.0 and abs(left) <= 12.0:
                 return "hazard_ahead", f"special vehicle at fwd={fwd:.1f}m left={left:.1f}m"
 

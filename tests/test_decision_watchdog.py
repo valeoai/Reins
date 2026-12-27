@@ -200,24 +200,73 @@ def test_decision_stall_patience_and_emergency_box_filter():
     )
     assert trig3 is None
 
-    # Low-score or far-lateral `special` detections do NOT falsely wake S2 in decision mode.
+    # Low-score, far-lateral, stationary parked, or receding behind `special` detections do NOT wake S2 in decision mode.
     trig4, _ = tfv6_guard.evaluate_guards(
         {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [8.0, 8.0, 8.0], "boxes": [
-            {"class": "special", "fwd": 20.0, "left": 0.5, "score": 0.35, "length_m": 4.5, "width_m": 2.0},
-            {"class": "special", "fwd": 15.0, "left": -11.5, "score": 0.85, "length_m": 4.5, "width_m": 2.0},
+            {"class": "special", "fwd": 20.0, "left": 0.5, "score": 0.35, "speed_mps": 10.0, "length_m": 4.5, "width_m": 2.0},
+            {"class": "special", "fwd": 15.0, "left": -11.5, "score": 0.85, "speed_mps": 10.0, "length_m": 4.5, "width_m": 2.0},
+            # Parked police/fire vehicle at roadwork/accident ahead or already passed behind:
+            {"class": "special", "fwd": 18.0, "left": -1.0, "score": 0.90, "speed_mps": 0.0, "length_m": 5.5, "width_m": 2.2},
+            {"class": "special", "fwd": -26.8, "left": -4.5, "score": 0.92, "speed_mps": 0.2, "length_m": 5.5, "width_m": 2.2},
+            # Moving emergency vehicle receding behind ego in opposite direction:
+            {"class": "special", "fwd": -20.0, "left": 3.5, "score": 0.92, "speed_mps": 12.0, "yaw_rel_deg": 180.0, "length_m": 5.5, "width_m": 2.2},
         ], "bev_hazards": {}},
         speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
     )
     assert trig4 is None
 
-    # Confident in-corridor special vehicle still wakes S2 immediately.
+    # Moving rear-approaching emergency vehicle (closing from -45m at 16m/s) -> routes through System 1.5 (`emergency_suspect`).
     trig5, det5 = tfv6_guard.evaluate_guards(
         {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [8.0, 8.0, 8.0], "boxes": [
-            {"class": "special", "fwd": -18.0, "left": 0.2, "score": 0.72, "length_m": 5.5, "width_m": 2.2},
+            {"class": "special", "fwd": -45.0, "left": 0.2, "score": 0.72, "speed_mps": 16.0, "yaw_rel_deg": 0.0, "length_m": 5.5, "width_m": 2.2},
         ], "bev_hazards": {}},
         speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
     )
-    assert trig5 == "hazard_ahead" and "special" in det5
+    assert trig5 == "emergency_suspect" and "special" in det5
+
+    # Exception mode (no System 1.5) still hard-wakes on `special` boxes as `hazard_ahead`.
+    trig6, det6 = tfv6_guard.evaluate_guards(
+        {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [8.0, 8.0, 8.0], "boxes": [
+            {"class": "special", "fwd": -18.0, "left": 0.2, "score": 0.72, "length_m": 5.5, "width_m": 2.2},
+        ], "bev_hazards": {}},
+        speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=tfv6_guard.EXCEPTION_GUARD_CFG,
+    )
+    assert trig6 == "hazard_ahead" and "special" in det6
+
+
+def test_v4_lane_blocked_deferral_plan_ttc_and_fast_off_route():
+    import numpy as np
+
+    cfg = tfv6_guard.DECISION_GUARD_CFG
+    # 1. `lane_blocked`-only wake while actively moving (>= 2 m/s) -> deferred to cautious so S1 finishes 20 Hz overtake.
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82"}, 6.0, cfg) is True
+    # Once ego slows/stops (< 2 m/s) before a real blockage -> wake immediately!
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82"}, 0.8, cfg) is False
+    # Never defer OOD obstacles, emergency vehicles, or combined triggers!
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "ood_obstacle=0.75"}, 8.0, cfg) is False
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82, ood_obstacle=0.70"}, 8.0, cfg) is False
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "emergency_vehicle=0.72"}, 8.0, cfg) is False
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82, routing=wake_system2(0.80)"}, 8.0, cfg) is False
+
+    # 2. Moving-actor TTC guard for `apply_plan`: ignores stationary obstacles (creeping around walls/parked cars)
+    #    but aborts on fast oncoming vehicle in our overtake path within 1.4 s.
+    straight = np.array([[float(i), 0.0] for i in range(1, 20)])
+    plan_cfg = {**cfg, "ttc_brake_s": cfg["plan_ttc_brake_s"], "ttc_min_ego_speed_mps": cfg["plan_ttc_min_ego_speed_mps"]}
+    static_box = [{"class": "vehicle", "fwd": 5.0, "left": 0.0, "yaw_rel_deg": 0.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 0.0, "score": 0.90}]
+    assert tfv6_guard.predict_ttc_hazard(straight, 5.0, static_box, plan_cfg, min_actor_speed_mps=1.5) is None
+    oncoming_box = [{"class": "vehicle", "fwd": 24.0, "left": 0.2, "yaw_rel_deg": 180.0, "length_m": 4.5, "width_m": 2.0, "speed_mps": 16.0, "score": 0.90}]
+    hit = tfv6_guard.predict_ttc_hazard(straight, 6.0, oncoming_box, plan_cfg, min_actor_speed_mps=1.5)
+    assert hit is not None and hit[0] <= 1.40
+
+    # 3. Speed-adaptive off-route ticks: 10 at urban speed, 4 at highway speed (>= 12 m/s).
+    assert tfv6_guard.effective_off_route_ticks(8.0, cfg) == 10
+    assert tfv6_guard.effective_off_route_ticks(18.0, cfg) == 4
+
+    # 4. Wait guard ignores stationary parked police car behind ego while waiting at red light.
+    wt, _ = tfv6_guard.evaluate_wait_guards(
+        {"boxes": [{"class": "special", "fwd": -15.0, "left": -1.0, "score": 0.9, "speed_mps": 0.0, "length_m": 5.0, "width_m": 2.2}], "bev_hazards": {"red_light_fwd_m": 12.0}},
+    )
+    assert wt is None
 
 
 def test_backend_registry_extensibility():
@@ -289,6 +338,8 @@ def test_decision_guard_mode_config_and_prompts():
     assert "decision" in tfv6_guard.GUARD_MODES
     cfg = tfv6_guard.DECISION_GUARD_CFG
     assert cfg["vet_uncertainty"] is True
+    assert cfg["vet_emergency"] is True
+    assert cfg["emergency_require_moving"] is True
     assert cfg["decision_every_ticks"] == 20
     assert cfg["wake_on_emergency"] is True
     assert cfg["wake_on_signal"] is False
@@ -298,10 +349,10 @@ def test_decision_guard_mode_config_and_prompts():
         gem, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True,
         max_context=95000, guarded_cruise=True, guard_mode="decision",
     )
-    assert "decision_wake" in p_dec and "System-1.5" in p_dec
+    assert "decision_wake" in p_dec and "System-1.5" in p_dec and "plan_guard:ttc_hazard" in p_dec
     c_dec = prompt.build_stateless_continuation_prefix(
         gem, "Bench2Drive", "sensors", "127.0.0.1:8795", library=True, bev=True,
         max_context=95000, guarded_cruise=True, guard_mode="decision",
     )
-    assert "System-1.5" in c_dec
+    assert "System-1.5" in c_dec and "plan_guard:ttc_hazard" in c_dec
     assert "ego_speed=8.0m/s" in format_telemetry({"speed_mps": 8.0, "nav_command": "LEFT"})
