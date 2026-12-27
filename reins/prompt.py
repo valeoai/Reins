@@ -318,6 +318,12 @@ def _guarded_cruise_block(guard_mode: str, *, alpasim: bool = False, map_first: 
         s2_action = " using the pre-built draft text map (`lib/textmap.py` / `TextMap.overlay()`)"
         s2_static_rule = (
             "read the **already-attached fused draft text map** (objects, gaps, `LANES`, `CUTS`, `DOUBTS`), "
+            "verify tight bypass/turn clearance with `TextMap.overlay()` if needed, execute clean surgical "
+            "`apply_plan(..., map=...)` steps (or `hold` while yielding) — and on tight turns, ramps, "
+            "roundabouts, or curb-clipping/corridor-drift recoveries, keep driving with `apply_plan` until "
+            "fully through the turn exit and centered in a straight/open lane before handing back,"
+            if alpasim else
+            "read the **already-attached fused draft text map** (objects, gaps, `LANES`, `CUTS`, `DOUBTS`), "
             "verify tight bypass clearance with `TextMap.overlay()` if needed, execute a clean surgical "
             "`apply_plan(..., map=...)` (or `hold` while yielding),"
         )

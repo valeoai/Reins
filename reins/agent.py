@@ -862,6 +862,12 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "bev_offroad_m": st.get("bev_offroad_m"),
                     "planned_turn_deg": st.get("planned_turn_deg"),
                     "cruise_stall_ticks": st.get("cruise_stall_ticks", 0),
+                    "planned_waypoints_ego": (
+                        [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in getattr(self, "_tfv6_ego_wps", None)]
+                        if getattr(self, "_tfv6_ego_wps", None) is not None and len(getattr(self, "_tfv6_ego_wps", None)) >= 2
+                        else []
+                    ),
+                    "ego_half_width_m": round(float(self._ego_body["half_width_m"]), 3),
                 }
                 self._tfv6_state = None
                 self._mode = "hold"

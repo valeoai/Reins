@@ -80,8 +80,11 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
                 "yielding to an emergency vehicle, navigating an unusual/OOD obstacle or animal, "
                 "overtaking a physically blocked lane into opposing traffic, reading a road-closed/"
                 "detour message board, or imminent curb-clipping/off-road trajectory or wrong-fork "
-                "corridor drift where the autopilot is leaving the drivable road or route corridor. "
-                "Do NOT wake for routine turns, merges, or normal traffic."
+                "corridor drift where the autopilot is leaving the drivable road or route corridor "
+                "(including whenever the FRONT image's CYAN RIBBON showing the autopilot's planned "
+                "vehicle edges crosses a curb, raised median, sidewalk, grass, oncoming lane divider, "
+                "or clips a vehicle/obstacle). Do NOT wake for routine turns, merges, or normal traffic "
+                "where the cyan ribbon stays cleanly inside the drivable lane."
             ),
         },
     ),

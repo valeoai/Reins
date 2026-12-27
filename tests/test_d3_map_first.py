@@ -543,3 +543,52 @@ def test_v2_adjustments_agy_threshold_hard_bev_sharp_turn_and_stall_carry(tmp_pa
     assert out["result"]["reason"] == "tfv6_guard:stalled"
 
 
+def test_render_s1_plan_overlay_and_agy_ribbon_prompt(tmp_path):
+    from reins import decision, tfv6_guard
+    from reins.decision.agy_decision import _build_prompt
+
+    # Create a realistic cameras.json + dark night CAM_FRONT_full.jpg
+    frames = tmp_path / "frames"
+    f0 = frames / "frame_00010"
+    f0.mkdir(parents=True)
+    cam_spec = {
+        "CAM_FRONT": {
+            "mount": {"x": 0.5, "y": 0.0, "z": 1.35, "yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+            "intrinsics": {
+                "full_jpg": {"fx": 360.0, "fy": 360.0, "cx": 512.0, "cy": 256.0, "width": 1024, "height": 512},
+                "jpg": {"fx": 281.25, "fy": 281.25, "cx": 400.0, "cy": 200.0, "width": 800, "height": 400},
+            },
+        }
+    }
+    (frames / "cameras.json").write_text(json.dumps({"cameras": cam_spec}))
+    dark = np.full((512, 1024, 3), 25, dtype=np.uint8)
+    cv2.imwrite(str(f0 / "CAM_FRONT_full.jpg"), dark)
+
+    wps = [[3.0, 0.0], [6.0, 0.4], [10.0, 1.4], [14.0, 3.0], [18.0, 5.0]]
+    route = [[10.0, 0.2], [20.0, 0.8]]
+    ov = tfv6_guard.render_s1_plan_overlay(f0, wps, half_width_m=1.05, route_points_ego=route)
+    assert ov is not None and len(ov) > 5000
+    assert (f0 / "s1_plan_overlay.jpg").is_file()
+    decoded = cv2.imdecode(np.frombuffer(ov, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None and decoded.shape == (512, 1024, 3)
+    # Auto-brightened + cyan ribbon pixels must be present (high B & G, low R)
+    cyan_mask = (decoded[:, :, 0] > 200) & (decoded[:, :, 1] > 200) & (decoded[:, :, 2] < 80)
+    assert int(cyan_mask.sum()) > 500
+
+    # Verify agy_decision prompt explains CYAN RIBBON and honors medium vs low resolution
+    req = decision.DecisionRequest(
+        images=[
+            decision.DecisionImage("FRONT (CAM_FRONT WITH CYAN S1 AUTOPILOT TRAJECTORY RIBBON)", ov, resolution="medium"),
+            decision.DecisionImage("REAR_LEFT (CAM_BACK_LEFT)", b"x", resolution="low"),
+        ],
+        context_text="ego_speed=8.0m/s",
+        questions=decision.prompts.DRIVING_WATCHDOG_QUESTIONS,
+    )
+    txt = _build_prompt(req, [("FRONT (CAM_FRONT WITH CYAN S1 AUTOPILOT TRAJECTORY RIBBON)", f0 / "s1_plan_overlay.jpg", "medium"),
+                              ("REAR_LEFT (CAM_BACK_LEFT)", f0 / "rear.jpg", "low")])
+    assert "CYAN RIBBON" in txt
+    assert "MediaResolution=medium" in txt
+    assert "MediaResolution=low" in txt
+
+
+

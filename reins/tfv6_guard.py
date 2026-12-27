@@ -576,6 +576,146 @@ def request_flexfuser_plan(
     return out
 
 
+def _resample_polyline(pts: np.ndarray, step_m: float = 0.5, max_arc_m: float = 28.0) -> Tuple[np.ndarray, np.ndarray]:
+    """Uniformly resample a 2D ego-frame polyline `[fwd, left]` and return `(points, unit_tangents)`."""
+    arr = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    if len(arr) < 2:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros((0, 2), dtype=np.float64)
+    # Remove near-duplicate points
+    keep = [arr[0]]
+    for p in arr[1:]:
+        if math.hypot(float(p[0] - keep[-1][0]), float(p[1] - keep[-1][1])) >= 0.05:
+            keep.append(p)
+    arr = np.asarray(keep, dtype=np.float64)
+    if len(arr) < 2:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros((0, 2), dtype=np.float64)
+    seg = np.diff(arr, axis=0)
+    lens = np.linalg.norm(seg, axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(lens)])
+    total = min(float(cum[-1]), max_arc_m)
+    if total < 0.5:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros((0, 2), dtype=np.float64)
+    s_grid = np.arange(0.0, total + 1e-6, step_m)
+    if s_grid[-1] < total - 0.1:
+        s_grid = np.append(s_grid, total)
+    fx = np.interp(s_grid, cum, arr[:, 0])
+    fy = np.interp(s_grid, cum, arr[:, 1])
+    out = np.column_stack([fx, fy])
+    d = np.gradient(out, axis=0)
+    dn = np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-6)
+    return out, d / dn
+
+
+def render_s1_plan_overlay(
+    frames_dir,
+    waypoints_ego: Sequence[Sequence[float]],
+    *,
+    half_width_m: float = 0.96,
+    route_points_ego: Optional[Sequence[Sequence[float]]] = None,
+    cam_id: str = "CAM_FRONT",
+    save_name: Optional[str] = "s1_plan_overlay.jpg",
+) -> Optional[bytes]:
+    """Project System-1's planned trajectory + vehicle body edges (±half_width_m) onto CAM_FRONT.
+
+    Uses the exact camera intrinsics/extrinsics from `<frames_dir>/../cameras.json` (same 3D
+    flat-road geometry as `TextMap.overlay()`), auto-brightens dark/night frames so curbs are
+    legible, draws a semi-transparent cyan vehicle footprint ribbon with crisp left/right rails
+    and 3 m cross-bars, and optionally marks `route_points_ego` with yellow crosses.
+    """
+    try:
+        import cv2
+        from pathlib import Path
+        from reins.driver_lib import camera as cam_lib
+    except Exception:
+        return None
+    fdir = Path(frames_dir)
+    if not fdir.is_dir() or not waypoints_ego:
+        return None
+    cam = None
+    for sz in ("full", "half"):
+        try:
+            cams = cam_lib.load(str(fdir), size=sz)
+            if cam_id in cams and Path(cams[cam_id].image_path(str(fdir))).is_file():
+                cam = cams[cam_id]
+                break
+        except Exception:
+            continue
+    if cam is None:
+        return None
+    img = cv2.imread(cam.image_path(str(fdir)))
+    if img is None:
+        return None
+
+    # Auto-brighten dark/night scenes (same threshold as TextMap.overlay()) so curbs stay crisp.
+    v_chan = img.max(axis=2) if img.ndim == 3 else img
+    valid = v_chan[v_chan > 5]
+    if valid.size and float(np.median(valid)) < 55.0:
+        img = (255.0 * (cv2.GaussianBlur(img, (3, 3), 0) / 255.0) ** (1.0 / 2.2)).astype(np.uint8)
+
+    h, w = img.shape[:2]
+    sx = w / float(cam.width) if cam.width > 0 else 1.0
+    sy = h / float(cam.height) if cam.height > 0 else 1.0
+
+    def px(f: float, l: float, up: float = 0.0) -> Optional[Tuple[int, int]]:
+        u, v, z = cam.to_pixels(np.array([[float(f), float(l), float(up)]]))[0]
+        if z < 0.5 or not (-4000 < u < 8000 and -4000 < v < 8000):
+            return None
+        return int(round(u * sx)), int(round(v * sy))
+
+    wps = [[0.0, 0.0]] + [[float(p[0]), float(p[1])] for p in waypoints_ego if len(p) >= 2]
+    pts, tang = _resample_polyline(np.asarray(wps, dtype=np.float64), step_m=0.5, max_arc_m=28.0)
+    if len(pts) >= 2:
+        nrm = np.column_stack([-tang[:, 1], tang[:, 0]])  # unit left normal
+        l_pts = pts + float(half_width_m) * nrm
+        r_pts = pts - float(half_width_m) * nrm
+        c_px = [px(p[0], p[1]) for p in pts]
+        l_px = [px(p[0], p[1]) for p in l_pts]
+        r_px = [px(p[0], p[1]) for p in r_pts]
+
+        # Semi-transparent cyan fill of the swept vehicle footprint
+        poly_l = [q for q, r in zip(l_px, r_px) if q is not None and r is not None]
+        poly_r = [r for q, r in zip(l_px, r_px) if q is not None and r is not None]
+        if len(poly_l) >= 2:
+            poly = np.array(poly_l + poly_r[::-1], dtype=np.int32)
+            tint = img.copy()
+            cv2.fillPoly(tint, [poly], (255, 255, 0))
+            cv2.addWeighted(tint, 0.16, img, 0.84, 0.0, img)
+
+        cyan = (255, 255, 0)
+        for series, thick in ((c_px, 1), (l_px, 2), (r_px, 2)):
+            for a, b in zip(series[:-1], series[1:]):
+                if a and b:
+                    cv2.line(img, a, b, cyan, thick, cv2.LINE_AA)
+        # Cross-bars every 3 m so vehicle width and curb clearance are visually obvious
+        for k in range(4, len(pts), 6):
+            if l_px[k] and r_px[k]:
+                cv2.line(img, l_px[k], r_px[k], cyan, 1, cv2.LINE_AA)
+
+    for rp in (route_points_ego or []):
+        if len(rp) < 2:
+            continue
+        rf, rl = float(rp[0]), float(rp[1])
+        if 3.0 <= rf <= 55.0:
+            q = px(rf, rl)
+            if q and 0 <= q[0] < w and 0 <= q[1] < h:
+                cv2.drawMarker(img, q, (0, 230, 255), cv2.MARKER_CROSS, 14, 2, cv2.LINE_AA)
+
+    banner = f"CYAN RIBBON = S1 AUTOPILOT PATH (+/-{half_width_m:.2f}m car edges) | YELLOW X = ROUTE"
+    cv2.rectangle(img, (0, 0), (min(w, 720), 26), (0, 0, 0), -1)
+    cv2.putText(img, banner, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1, cv2.LINE_AA)
+
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 86])
+    if not ok:
+        return None
+    out_bytes = buf.tobytes()
+    if save_name:
+        try:
+            (fdir / save_name).write_bytes(out_bytes)
+        except OSError:
+            pass
+    return out_bytes
+
+
 def request_decision(
     addr: str,
     front_jpg: bytes,
@@ -584,12 +724,15 @@ def request_decision(
     *,
     extra_images: Optional[List[Tuple[str, bytes]]] = None,
     resolution: str = "medium",
+    rear_resolution: Optional[str] = None,
+    front_label: str = "FRONT (CAM_FRONT)",
     thresholds: Optional[Dict[str, float]] = None,
     timeout: float = 12.0,
 ) -> Dict[str, Any]:
     """Send a synchronous POST /decide request to the isolated System-1.5 decision server."""
+    r_res = rear_resolution or resolution
     images: List[Dict[str, Any]] = [{
-        "label": "FRONT (CAM_FRONT)",
+        "label": front_label,
         "data_b64": base64.b64encode(front_jpg).decode(),
         "mime_type": "image/jpeg",
         "resolution": resolution,
@@ -599,7 +742,7 @@ def request_decision(
             "label": "REAR (CAM_BACK)",
             "data_b64": base64.b64encode(back_jpg).decode(),
             "mime_type": "image/jpeg",
-            "resolution": resolution,
+            "resolution": r_res,
         })
     for label, img_bytes in (extra_images or []):
         if img_bytes:
@@ -607,7 +750,7 @@ def request_decision(
                 "label": label,
                 "data_b64": base64.b64encode(img_bytes).decode(),
                 "mime_type": "image/jpeg",
-                "resolution": resolution,
+                "resolution": r_res,
             })
     body: Dict[str, Any] = {"images": images, "telemetry": telemetry}
     if thresholds:

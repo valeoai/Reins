@@ -48,14 +48,27 @@ def _build_json_schema(questions: Dict[str, QuestionSpec]) -> Dict[str, Any]:
     return {"type": "object", "properties": props, "required": required}
 
 
-def _build_prompt(req: DecisionRequest, image_paths: List[tuple[str, Path]]) -> str:
+def _build_prompt(req: DecisionRequest, image_paths: List[tuple[str, Path, str]]) -> str:
     lines: List[str] = [
         "You are a fast System-1.5 driving safety watchdog supervising a closed-loop neural autopilot.",
-        "Read ALL camera images below in one parallel batch using `read_file` with `ImageOptions: {\"MediaResolution\": \"low\"}`.",
+        "Read ALL camera images below in one parallel batch using `read_file` with the requested `ImageOptions.MediaResolution`.",
         "Camera frames:",
     ]
-    for label, path in image_paths:
-        lines.append(f"- {label}: {path}")
+    has_ribbon = False
+    for label, path, res in image_paths:
+        if "RIBBON" in label.upper() or "OVERLAY" in label.upper():
+            has_ribbon = True
+        lines.append(f"- {label} (MediaResolution={res}): {path}")
+    if has_ribbon:
+        lines.append("")
+        lines.append(
+            "IMPORTANT OVERLAY GUIDE: The FRONT image has a CYAN RIBBON projected in exact 3D onto the road "
+            "showing the System-1 autopilot's planned path WITH the car's actual left and right body edges "
+            "(±half_width_m, cross-bars every 3 m). Yellow X markers show the route. Carefully inspect whether "
+            "either cyan body-edge rail crosses a curb, raised median island, sidewalk, grass, solid road edge, "
+            "double-yellow/oncoming lane line, or clips a vehicle/obstacle — if it does (or diverges sharply from "
+            "the yellow route), you MUST set `routing_action=\"wake_system2\"` with `wake_system2 >= 0.70`!"
+        )
     if req.context_text:
         lines.append("")
         lines.append(req.context_text)
@@ -147,12 +160,13 @@ class AgyDecisionBackend:
             root = Path(td).resolve()
             img_dir = root / "imgs"
             img_dir.mkdir()
-            image_paths: List[tuple[str, Path]] = []
+            image_paths: List[tuple[str, Path, str]] = []
             for idx, img in enumerate(req.images):
                 ext = ".png" if "png" in (img.mime_type or "").lower() else ".jpg"
                 p = img_dir / f"cam_{idx}{ext}"
                 p.write_bytes(img.data)
-                image_paths.append((img.label, p))
+                res = img.resolution if img.resolution in ("low", "medium", "high") else "low"
+                image_paths.append((img.label, p, res))
 
             settings = {
                 "agentMode": "",

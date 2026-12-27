@@ -483,6 +483,22 @@ class Relay:
             ego_st = obs.get("ego") or obs.get("ego_status") or {}
             spd_now = float(ego_st.get("speed_mps") if ego_st.get("speed_mps") is not None else (st_d.get("speed_mps") or 0.0))
             nav = obs.get("nav") or {}
+            # Project System-1's planned trajectory + vehicle body edges (±half_width_m) onto CAM_FRONT
+            # so System 1.5 can directly see curb-clipping, median encroachment, or lane violations.
+            has_plan_overlay = False
+            front_label = "FRONT (CAM_FRONT)"
+            planned_wps = tc.get("planned_waypoints_ego") or []
+            if frames_dir_s and planned_wps:
+                ov_jpg = tfv6_guard.render_s1_plan_overlay(
+                    Path(frames_dir_s),
+                    planned_wps,
+                    half_width_m=float(tc.get("ego_half_width_m") or 0.96),
+                    route_points_ego=nav.get("route_points_ego"),
+                )
+                if ov_jpg is not None:
+                    front_jpg = ov_jpg
+                    has_plan_overlay = True
+                    front_label = "FRONT (CAM_FRONT WITH CYAN S1 AUTOPILOT TRAJECTORY RIBBON)"
             telem: Dict[str, Any] = {
                 "speed_mps": round(spd_now, 2),
                 "nav_command": "LANEFOLLOW",
@@ -502,7 +518,11 @@ class Relay:
 
             try:
                 dresp = tfv6_guard.request_decision(
-                    self.decision_addr, front_jpg, back_jpg, telem, extra_images=extra_imgs, timeout=50.0,
+                    self.decision_addr, front_jpg, back_jpg, telem, extra_images=extra_imgs,
+                    resolution="medium" if has_plan_overlay else "low",
+                    rear_resolution="low",
+                    front_label=front_label,
+                    timeout=50.0,
                 )
             except Exception as exc:
                 if is_soft_vet:
@@ -519,6 +539,7 @@ class Relay:
                         "step": obs.get("step"),
                         "ticks_acc": acc_ticks,
                         "soft_vet": reason if is_soft_vet else None,
+                        "has_plan_overlay": has_plan_overlay,
                         "telemetry": telem,
                         "action": action,
                         "trigger": dresp.get("trigger", ""),
