@@ -65,9 +65,12 @@ def _build_prompt(req: DecisionRequest, image_paths: List[tuple[str, Path, str]]
             "IMPORTANT OVERLAY GUIDE: The FRONT image has a CYAN RIBBON projected in exact 3D onto the road "
             "showing the System-1 autopilot's planned path WITH the car's actual left and right body edges "
             "(±half_width_m, cross-bars every 3 m). Yellow X markers show the route. Carefully inspect whether "
-            "either cyan body-edge rail crosses a curb, raised median island, sidewalk, grass, solid road edge, "
-            "double-yellow/oncoming lane line, or clips a vehicle/obstacle — if it does (or diverges sharply from "
-            "the yellow route), you MUST set `routing_action=\"wake_system2\"` with `wake_system2 >= 0.70`!"
+            "either cyan body-edge rail clearly crosses onto a physical curb, raised median island, sidewalk, "
+            "grass, oncoming lane, or clips a vehicle/obstacle — if it does (or diverges sharply from the "
+            "yellow route), set `routing_action=\"wake_system2\"` with `wake_system2 >= 0.70`. Note: flat-road "
+            "projection has ~0.2 m parallax on road crowns/slopes, so do NOT wake on a straight open road "
+            "(`planned_turn < 10 deg`, `|corridor_lat| < 1.2 m`) merely because a cyan rail lightly grazes "
+            "a painted lane stripe while the car stays centered in its lane."
         )
     if req.context_text:
         lines.append("")

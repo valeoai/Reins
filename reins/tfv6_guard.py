@@ -115,14 +115,17 @@ ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "bev_offroad_hard_min_speed_mps": 1.5,
     "bev_offroad_frac": 0.25,
     "bev_offroad_ticks": 2,       # 0.2 s sustained BEV curb/offroad encroachment
-    "sharp_turn_deg": 28.0,       # >= 28 deg heading change in next 2.5 s -> immediate S1.5 vet
+    "sharp_turn_deg": 28.0,       # >= 28 deg heading change in next 2.5 s -> wake S2 directly
     "sharp_turn_min_speed_mps": 2.5,
     "sharp_turn_ticks": 2,
+    "sharp_turn_hard_wake": True, # FlexFuser-D1 fails 50-67% of tight turns; hand tight turns straight to Map-First S2
     "sharp_turn_cooldown_ticks": 40,
     "ttc_brake_s": 1.15,
+    "ttc_hard_s": 0.65,           # imminent <= 0.65 s TTC collision -> hard-wake S2 (never let S1.5 suppress)
     "ttc_score_min": 0.55,
     "ttc_min_ego_speed_mps": 2.0,
-    "ttc_vet_ticks": 3,           # 0.3 s sustained TTC conflict -> immediate S1.5 vet
+    "ttc_vet_ticks": 3,           # 0.3 s sustained softer TTC conflict -> immediate S1.5 vet
+    "cautious_escalate_streak": 2,# 2 consecutive S1.5 cautious flags -> escalate persistent tight corridor to S2
     "curvature_max_lat_accel": 4.2,
     "curvature_min_kappa": 0.045,
     "curvature_min_speed_mps": 4.5,

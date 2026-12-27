@@ -589,6 +589,61 @@ def test_render_s1_plan_overlay_and_agy_ribbon_prompt(tmp_path):
     assert "CYAN RIBBON" in txt
     assert "MediaResolution=medium" in txt
     assert "MediaResolution=low" in txt
+    assert "parallax" in txt
+
+
+def test_v4_persistent_cautious_escalation_and_hard_guards(tmp_path):
+    from reins import hpc_relay, tfv6_guard
+
+    assert tfv6_guard.ALPASIM_GUARD_OVERRIDES["sharp_turn_hard_wake"] is True
+    assert tfv6_guard.ALPASIM_GUARD_OVERRIDES["ttc_hard_s"] == pytest.approx(0.65)
+    assert tfv6_guard.ALPASIM_GUARD_OVERRIDES["cautious_escalate_streak"] == 2
+
+    for st in (20, 80):
+        fd = tmp_path / "frames" / f"frame_{st:05d}"
+        fd.mkdir(parents=True, exist_ok=True)
+        (fd / "CAM_FRONT.jpg").write_bytes(b"\xff\xd8front")
+
+    calls = []
+
+    class FakeRemote3:
+        name = "sess3"
+        retries = 0
+        session = tmp_path
+
+        def run(self, what, *args, stdin=""):
+            req = json.loads(stdin)
+            calls.append(req)
+            step = 20 if len(calls) == 1 else 80
+            return {
+                "daemon_s": 0.5,
+                "reply": {
+                    "ok": True,
+                    "frames_dir": f"/remote/sess3/frames/frame_{step:05d}",
+                    "observe": {"step": step, "sim_time": step * 0.05, "ego": {"speed_mps": 1.5}, "nav": {}},
+                    "status": {"step": step, "speed_mps": 1.5},
+                    "result": {
+                        "reason": "ticks",
+                        "ticks_advanced": req["max_ticks"],
+                        "tfv6_cruise": {"replan_calls": 10, "min_speed_mps": 1.0, "max_speed_mps": 2.0, "last_target_speed_mps": 1.5},
+                    },
+                },
+            }
+
+    log_io = (tmp_path / "relay3.jsonl").open("w")
+    relay = hpc_relay.Relay(
+        FakeRemote3(), "/remote/sess3", 0, log_io,
+        decision_addr="127.0.0.1:8786", guard_mode="decision", benchmark="alpasim",
+    )
+    caut = {"ok": True, "action": "cautious", "trigger": "decision_cautious", "detail": "tight corridor", "reason": "parked cars"}
+    with mock.patch("reins.tfv6_guard.request_decision", side_effect=[caut, caut]):
+        out = relay.ask({"cmd": "flexfuser_cruise", "max_ticks": 1800, "why": "cruise"})
+    relay.server.close()
+    log_io.close()
+    assert len(calls) == 2
+    assert out["result"]["reason"] == "tfv6_guard:decision_wake"
+    assert "persistent cautious corridor" in out["result"]["tfv6_cruise"]["trigger_detail"]
+
 
 
 

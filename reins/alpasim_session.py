@@ -661,9 +661,11 @@ def make_agent_class():
                 state["ttc_consec_ticks"] = int(state.get("ttc_consec_ticks", 0)) + 1
                 state["ttc_brake_ticks"] = int(state.get("ttc_brake_ticks", 0)) + 1
                 state["ttc_detail"] = ttc_hit[1]
+                state["ttc_min_s"] = float(ttc_hit[0])
             else:
                 state["ttc_consec_ticks"] = 0
                 state["ttc_detail"] = ""
+                state["ttc_min_s"] = None
             self._plan_speed = max(0.0, ts)
             if len(poses_rig) == HORIZON:
                 if state.get("pure"):

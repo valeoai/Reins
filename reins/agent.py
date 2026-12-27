@@ -1665,9 +1665,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             state["ttc_consec_ticks"] = int(state.get("ttc_consec_ticks", 0)) + 1
             state["ttc_brake_ticks"] = int(state.get("ttc_brake_ticks", 0)) + 1
             state["ttc_detail"] = ttc_hit[1]
+            state["ttc_min_s"] = float(ttc_hit[0])
         else:
             state["ttc_consec_ticks"] = 0
             state["ttc_detail"] = ""
+            state["ttc_min_s"] = None
         self._plan_speed = max(0.0, ts)
         state["last_nav_cmd"] = cmd
         state["last_tp_curr"] = list(tp_curr)
@@ -1770,6 +1772,20 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             and st["sharp_turn_ticks"] >= turn_lim
             and (a["ticks"] - int(st.get("last_sharp_turn_vet_tick", -10_000))) >= turn_cd
         )
+        # Hard-wake S2 directly on sharp turns when configured (e.g. AlpaSim FlexFuser-D1).
+        if need_turn_vet and bool(gcfg.get("sharp_turn_hard_wake", False)):
+            st["last_sharp_turn_vet_tick"] = a["ticks"]
+            st["trigger"] = "sharp_turn"
+            st["trigger_detail"] = st.get("sharp_turn_detail") or "sharp_turn"
+            return "tfv6_guard:sharp_turn"
+
+        # Hard-wake S2 immediately on imminent TTC collision (<= ttc_hard_s); never allow S1.5 to suppress.
+        ttc_hard_s = float(gcfg.get("ttc_hard_s", 0.0))
+        ttc_now = st.get("ttc_min_s")
+        if ttc_hard_s > 0.0 and ttc_now is not None and float(ttc_now) <= ttc_hard_s and int(st.get("ttc_consec_ticks", 0)) >= 2:
+            st["trigger"] = "ttc_hazard"
+            st["trigger_detail"] = st.get("ttc_detail") or f"ttc={float(ttc_now):.2f}s"
+            return "tfv6_guard:ttc_hazard"
 
         if trigger is not None and trigger != "ensemble_uncertain":
             st["trigger"] = trigger

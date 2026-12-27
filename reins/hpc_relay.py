@@ -408,6 +408,8 @@ class Relay:
             first_chunk_ticks = 0
         user_max_speed = None if request.get("max_speed") is None else max(0.0, float(request["max_speed"]))
         cautious_left = 0
+        consec_cautious = 0
+        cautious_esc = int(gcfg.get("cautious_escalate_streak", 0) or 0)
         stall_carry = 0
         vet_cd_ticks = 0
         vet_cd_kind = ""
@@ -564,10 +566,19 @@ class Relay:
                 break
             if action == "cautious":
                 acc_caut_hits += 1
+                consec_cautious += 1
+                if cautious_esc > 0 and consec_cautious >= cautious_esc:
+                    res["reason"] = "tfv6_guard:decision_wake"
+                    tc["trigger"] = "decision_wake"
+                    tc["trigger_detail"] = f"persistent cautious corridor ({consec_cautious} consecutive): {d_detail}"
+                    if dresp.get("reason"):
+                        tc["trigger_detail"] += f" ({dresp['reason']})"
+                    break
                 cautious_left = max(cautious_left, int(gcfg.get("cautious_hold_ticks", 20)))
                 if is_soft_vet:
                     acc_suppressed += 1
             else:
+                consec_cautious = 0
                 if is_soft_vet:
                     acc_suppressed += 1
             if is_soft_vet:
