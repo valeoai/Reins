@@ -356,7 +356,10 @@ def _guarded_cruise_block(guard_mode: str, *, alpasim: bool = False, map_first: 
             "System 1's actual cyan trajectory ribbon that triggered the wake). Do **NOT** dismiss a `decision_wake` "
             "citing curb/median clipping, cutting-in/braking traffic, or tight corridors with zero S2 control unless "
             "`s1_plan_overlay.jpg` unmistakably shows the cyan ribbon centered on wide-open asphalt with no encroaching "
-            "curbs or vehicles; only then resume `flexfuser_cruise(max_ticks=1800, percept=true)`."
+            "curbs or vehicles; never wave away an S1.5-flagged obstacle or lane obstruction in a dark shadow or "
+            "underpass as a \"NuRec smear/artifact\" just because FlexFuser/SAM 3 missed it — slow down or keep "
+            "lateral clearance until clear of the shadow. Only if genuinely clear, resume "
+            "`flexfuser_cruise(max_ticks=1800, percept=true)`."
         )
         s2_handback_cond = (
             "once the turn/corridor/hazard is **completely** cleared (centered on a straight/open lane with "

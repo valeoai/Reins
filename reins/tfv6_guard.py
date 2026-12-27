@@ -108,7 +108,9 @@ ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "stall_ticks": 30,            # 3.0 s at 10 Hz (AlpaSim clips are 18 s total)
     "stall_ticks_red": 30,        # red lights are not penalized in AlpaSim
     "off_route_lat_m": 2.0,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
-    "plan_route_div_m": 3.0,      # FlexFuser planned path diverging >= 3.0 m from accumulated route ahead -> wake S2
+    "plan_route_div_m": 2.4,      # FlexFuser planned path diverging >= 2.4 m from accumulated route ahead -> wake S2
+    "offset_turn_lat_m": 1.2,     # combined off-center + curve guard: |lat| >= 1.2 m AND turn >= 22 deg -> wake S2
+    "offset_turn_deg": 22.0,
     "off_route_ticks": 2,         # 0.2 s sustained corridor drift or planned-path divergence
     "off_route_min_ticks": 6,     # after first 0.3 s of cruise
     "bev_offroad_m": 12.0,        # FlexFuser planned path leaving own BEV road within 12 m -> S1.5 vet
@@ -173,6 +175,30 @@ def check_sharp_turn(plan_resp: Dict[str, Any], speed_mps: float, cfg: Dict[str,
     turn_deg = bev.get("planned_turn_deg")
     if turn_deg is not None and float(turn_deg) >= thr_deg:
         return f"sharp planned turn {float(turn_deg):.0f}deg at {speed_mps:.1f}m/s"
+    return None
+
+
+def check_offset_turn(
+    planned_turn_deg: Optional[float],
+    lateral_offset_m: Optional[float],
+    speed_mps: float,
+    cfg: Dict[str, Any],
+) -> Optional[str]:
+    """Wake S2 when ego is simultaneously off-center and entering/holding a curve (before curb clip)."""
+    lat_thr = float(cfg.get("offset_turn_lat_m", 0.0))
+    deg_thr = float(cfg.get("offset_turn_deg", 0.0))
+    min_spd = float(cfg.get("sharp_turn_min_speed_mps", 2.5))
+    if lat_thr <= 0.0 or deg_thr <= 0.0 or speed_mps < min_spd:
+        return None
+    if planned_turn_deg is None or lateral_offset_m is None:
+        return None
+    abs_lat = abs(float(lateral_offset_m))
+    tdeg = float(planned_turn_deg)
+    if abs_lat >= lat_thr and tdeg >= deg_thr:
+        return (
+            f"off-center curve lateral_offset={float(lateral_offset_m):+.2f}m "
+            f"(>= {lat_thr:.1f}m) + planned_turn={tdeg:.0f}deg (>= {deg_thr:.0f}deg)"
+        )
     return None
 
 

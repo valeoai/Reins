@@ -649,21 +649,30 @@ def test_plan_route_divergence_detects_merge_and_ignores_uncovered_start():
     cfg = dict(tfv6_guard.ALPASIM_GUARD_OVERRIDES)
     assert cfg["decision_every_ticks"] == 40
     assert cfg["off_route_lat_m"] == 2.0
-    assert cfg["plan_route_div_m"] == 3.0
+    assert cfg["plan_route_div_m"] == 2.4
+    assert cfg["offset_turn_lat_m"] == 1.2
+    assert cfg["offset_turn_deg"] == 22.0
 
     # Aligned straight highway plan -> None
     wps_straight = np.array([[5.0, 0.0], [10.0, 0.1], [18.0, 0.2], [26.0, 0.3]])
     rt_straight = np.array([[0.0, 0.0], [15.0, 0.4], [30.0, 0.6], [45.0, 0.6]])
     assert tfv6_guard.check_plan_route_divergence(wps_straight, rt_straight, cfg) is None
 
-    # Highway merge: route shifts +5.0 m left while S1 keeps going straight -> fires!
-    rt_merge = np.array([[0.0, 0.5], [10.0, 3.0], [20.0, 5.5], [35.0, 6.0]])
+    # Highway merge: route shifts +2.8 m left while S1 keeps going straight -> fires at 2.4 m threshold!
+    rt_merge = np.array([[0.0, 0.3], [10.0, 1.5], [20.0, 3.0], [35.0, 3.5]])
     det = tfv6_guard.check_plan_route_divergence(wps_straight, rt_merge, cfg)
     assert det is not None and "diverges" in det
 
     # Clip start before ego reaches first 40..80 m route segment -> uncovered -> None
     rt_far = np.array([[42.0, 8.0], [50.0, 8.0], [58.0, 8.0]])
     assert tfv6_guard.check_plan_route_divergence(wps_straight, rt_far, cfg) is None
+
+    # Combined offset + curve guard: off-center (-1.78 m) + 24.9 deg curve at 6.1 m/s -> fires!
+    assert tfv6_guard.check_offset_turn(24.9, -1.78, 6.1, cfg) is not None
+    # Straight Easy road (|lat|=0.8 m, turn=5 deg) or centered 24 deg curve (|lat|=0.4 m) -> None
+    assert tfv6_guard.check_offset_turn(5.0, -0.8, 12.0, cfg) is None
+    assert tfv6_guard.check_offset_turn(24.9, -0.4, 6.1, cfg) is None
+    assert tfv6_guard.check_offset_turn(24.9, -1.78, 1.0, cfg) is None
 
 
 def test_relay_saves_s1_plan_overlay_on_wake(tmp_path):
@@ -731,6 +740,7 @@ def test_alpasim_decision_prompt_separates_handback_from_carla():
     assert "NEVER chain multi-turn" not in alpa_blk
     assert "s1_plan_overlay.jpg" in alpa_blk
     assert ">= 1.5 s" in alpa_blk
+    assert "dark shadow or underpass" in alpa_blk
     assert "s1_plan_overlay.jpg" in alpa_short
     assert "NEVER chain multi-turn" not in alpa_short
 

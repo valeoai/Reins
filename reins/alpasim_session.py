@@ -619,9 +619,13 @@ def make_agent_class():
             lat_thr = float(gcfg.get("off_route_lat_m", 0.0))
             if lat is not None and lat_thr > 0.0 and abs(float(lat)) >= lat_thr:
                 return f"alpasim corridor lateral_offset={float(lat):+.2f}m (limit {lat_thr:.1f}m)"
+            e = getattr(self, "_ego", None)
+            spd = float((e or {}).get("speed", 0.0))
+            off_turn = tfv6_guard.check_offset_turn(st.get("planned_turn_deg"), lat, spd, gcfg)
+            if off_turn is not None:
+                return off_turn
             wps = getattr(self, "_tfv6_ego_wps", None)
             ahead = getattr(self, "alpasim_ahead", None)
-            e = getattr(self, "_ego", None)
             if wps is not None and ahead is not None and len(ahead) >= 2 and e is not None:
                 rt_ego = geo.world_to_ego((e["x"], e["y"]), e["yaw"], ahead)
                 div = tfv6_guard.check_plan_route_divergence(wps, rt_ego, gcfg)
@@ -638,6 +642,8 @@ def make_agent_class():
             resp = tfv6_guard.request_flexfuser_plan(
                 self._tfv6_cruise_addr, {**self.alpasim_plan_input(), "horizon": HORIZON},
             )
+            turn_deg = (resp.get("bev_hazards") or {}).get("planned_turn_deg")
+            state["planned_turn_deg"] = None if turn_deg is None else float(turn_deg)
             poses_rig = np.asarray(resp.get("poses_rig") or [], dtype=np.float64).reshape(-1, 3)
             wps = np.asarray(resp.get("waypoints") or [], dtype=np.float64)
             if wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2:
