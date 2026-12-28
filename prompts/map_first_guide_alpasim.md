@@ -86,21 +86,18 @@ Write `Q1:n/y Q2:n/y Q3:n/y Q4:n/y Q5:n/y` at the start of `why=`:
 turn/junction speed · else flow speed (recover briskly to `v0` or surrounding arterial speed, e.g.
 12–15 m/s on wide clear roads — never crawl at 8–9 m/s when `REAR:` or rear cameras show closing
 traffic).
-**Burst (even ticks):** tight turn/roundabout (`R < 30 m`) -> **`ticks = 14–16`** (0.7–0.8 s);
-any yes to Q2–Q4 -> `ticks <= 20` (0.6–1.0 s); clear open road -> `20`–`40` (1.0–2.0 s).
+**Burst (even ticks):** tight turn/roundabout (`R < 25 m`) or close conflict -> **`ticks = 14–16`**;
+turn exit / moderate curve -> **`ticks = 20–24`**; open road -> `24`–`40` (or resume `flexfuser_cruise(max_ticks=1800, percept=true)` once centered).
 
 ## 5. AlpaSim linear MPC controller & planning
 
-- Plans are tracked by **AlpaSim's linear MPC** (`controller=default`), NOT CARLA's PID. Prefer
-  `apply_plan` to `set_control` and always pass `target_speed` (any smooth speed works).
-- **Smoothing & limits:** Exact non-holonomic bicycle tracking with ~0.8 s rejoin; max accel ~3.0 m/s²,
-  max brake ~6.0 m/s², jerk 12 m/s³. Plan braking smoothly (deceleration ramps up over ~0.5 s).
-- **Waypoints & check:** Space points smoothly **2–4 m apart** (`>= 0.6 m`, reaching
-  `target_speed * ticks * 0.05 + 15 m`). Stay aligned with remembered route crosses (never drift
-  > 3.5 m wide). On turns, curbs, or passes, run **`m.check_plan(waypoints, target_speed, ticks)`**
-  (1 ms, 0 tokens: 4-corner drivable margin, gaps, corridor drift, `R_min`, spacing); open
-  **`m.overlay("CAM_FRONT", waypoints=...)`** ONLY when it warns, `!! ROAD EDGE` fires, or `lane`
-  is missing (smooth spline + `+/-half_width_m` edges, auto-brightened at night).
+- **Linear MPC (`controller=default`), not CARLA PID:** Prefer `apply_plan` (always pass `target_speed`).
+  Max accel ~3.0 m/s², max brake ~6.0 m/s², jerk 12 m/s³ (~0.5 s brake ramp).
+- **Waypoints & `lib/eval_plan.py`:** Space points 2–4 m apart (`>= 0.6 m`, length `>= target_speed*ticks*0.05 + 15 m`),
+  aligned with route crosses (< 3.5 m drift). On turns/curbs/passes, run `run_script("lib/eval_plan.py",
+  [frames_dir, "--speed", "...", "--ticks", "...", "--mode", "auto"])` (supports `--wps`, `--shifts`, `--drop`,
+  `--note`, `--checked`) in ONE turn instead of writing throwaway `plan_*.py` scripts. Open its overlay PNG
+  (`MediaResolution="medium"`) ONLY when `OVERLAY: <path>` is printed.
 - **Divided roads & sidewalk safety:** On a **left turn onto a divided road**, drive deep enough
   past any raised centre-median nose so the median stays on your **LEFT** (never enter left of a
   centre median; verify route crosses lie in your carriageway). Never put a wheel onto a curb,

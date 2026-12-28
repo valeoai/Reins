@@ -1,4 +1,15 @@
-# Refining the text map (`lib/textmap.py`)
+## Built-in plan checker & quick-editor (`lib/eval_plan.py` — 0 `write_script` turns)
+
+Prefer `run_script("lib/eval_plan.py", args=[...])` over writing throwaway `plan_*.py` scripts:
+```
+args=[frames_dir, "--speed", "6.0", "--ticks", "18", "--mode", "auto"]            # sweeps lane/route + shifts 0,±0.5m
+args=[frames_dir, "--wps", "[[4,0],[9,-1],[16,-3.5],[24,-7]]", "--speed", "5.5", "--ticks", "16", "--shifts", "0,-0.5,0.5"]
+args=[..., "--drop", "V5:reflection", "--note", "V1:braking", "--checked", "CAM_FRONT: verified"]  # edits + saves map
+```
+Prints ranked `check_plan()` margins + copy-pasteable `wps=[[...]]`. With `--overlay auto` (default),
+renders `plan_*_CAM_FRONT.png` ONLY when tight/warned (`OVERLAY: <path>`); pass `--overlay always` or `never` to override.
+
+## Refining the text map (`lib/textmap.py`)
 
 ```python
 import sys

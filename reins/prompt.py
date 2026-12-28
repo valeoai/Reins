@@ -141,16 +141,26 @@ appear. Use `zoom.crop(...)` on `CAM_TELE_full.jpg` for distant lights rather th
 MAP_DIRECT_READ_GEMINI = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
 `<frames_dir>/CAM_BACK.jpg`, `<frames_dir>/TFV6_1.jpg`, `<frames_dir>/TFV6_3.jpg`) and any
 PNG/JPEG plots saved in your code directory (`<code_dir>/*.png`) DIRECTLY with `read_file` in one
-step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}). Use {read}
-only for text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
+parallel step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}).
+Always set `ImageOptions={{"MediaResolution": "medium"}}` on `CAM_FRONT.jpg` and `plan_*.png`, and
+`ImageOptions={{"MediaResolution": "low"}}` on flank/rear views (`CAM_BACK.jpg`, `TFV6_1.jpg`, `TFV6_3.jpg`).
+Use `"high"` ONLY for zoomed crops (`zoom_*.png`). Use {read} only for text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
 """
 
 MAP_DIRECT_READ_GEMINI_ALPASIM = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
 `<frames_dir>/CAM_FRONT_LEFT.jpg`, `<frames_dir>/CAM_FRONT_RIGHT.jpg`, `<frames_dir>/CAM_BACK_LEFT.jpg`,
-`<frames_dir>/CAM_BACK_RIGHT.jpg`, and `<frames_dir>/lights_sheet.png` whenever listed in `files`) plus
-any PNG/JPEG plots saved in your code directory (`<code_dir>/*.png`) DIRECTLY with `read_file` in one
-step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}). Use {read} only for
-text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
+`<frames_dir>/CAM_BACK_RIGHT.jpg`, `<frames_dir>/s1_plan_overlay.jpg`, and `<frames_dir>/lights_sheet.png`
+whenever listed in `files`) plus any PNG/JPEG plots in `<code_dir>/*.png` DIRECTLY with `read_file` in ONE
+parallel step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}).
+**Image resolution budget (REQUIRED):**
+- Always pass `ImageOptions={{"MediaResolution": "medium"}}` for `CAM_FRONT.jpg`, `s1_plan_overlay.jpg`, and `plan_*.png`.
+- Always pass `ImageOptions={{"MediaResolution": "low"}}` for peripheral views (`CAM_FRONT_LEFT.jpg`,
+  `CAM_FRONT_RIGHT.jpg`, `CAM_BACK_LEFT.jpg`, `CAM_BACK_RIGHT.jpg`).
+- Use `ImageOptions={{"MediaResolution": "high"}}` ONLY for `lights_sheet.png` or `zoom_*.png`.
+- On **consecutive mid-turn/corridor `apply_plan` ticks** (continuing an active maneuver with no `REAR:` alert
+  and no lane change or junction cross-traffic), open ONLY `CAM_FRONT.jpg` (`medium`) + the turn-side flank
+  (`CAM_FRONT_LEFT.jpg` or `CAM_FRONT_RIGHT.jpg`, `low`) instead of all 5 cameras.
+Use {read} only for text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
 """
 
 GEMINI_DIRECT_READ_NOTE = (
@@ -159,10 +169,14 @@ GEMINI_DIRECT_READ_NOTE = (
     "subagent tools are denied)."
 )
 
-MAP_DRAFT_FASTPATH = """Fast path when the draft needs NO edits: after inspecting the camera images, skip
-{run_script} and pass `map: "draft"` and `checked: "<views opened, what you found>"` directly on
-`apply_plan`, `hold`, or `crossing`. When edits ARE needed (move/add/drop/change/lanes/light), run
-`refine.py` via {run_script} and issue the `probe` command in the same exec turn when possible.
+MAP_DRAFT_FASTPATH = """Fast path & zero-boilerplate plan checks:
+- When the draft needs NO edits and your path is straightforward, skip {run_script} and pass `map: "draft"`
+  and `checked: "<views opened, what you found>"` directly on `apply_plan`, `hold`, or `crossing`.
+- When checking turn/curb clearance, sweeping lateral offsets, or making quick edits/saves, call the
+  built-in pure-geometry helper `{run_script}(path="lib/eval_plan.py", args=[frames_dir, "--speed", ...,
+  "--ticks", ..., "--mode", "auto"])` (or pass `--wps "[[...]]"`, `--shifts`, `--drop`, `--note`, `--light`,
+  `--checked`) in ONE turn instead of writing a new throwaway `plan_*.py` script every tick! Only open its
+  overlay PNG (`MediaResolution="medium"`) if `eval_plan.py` prints `OVERLAY: <path>`.
 """
 
 MAP_ADAPTIVE_BURSTS = """On clear straight road with all-no Q1-Q5 (> 35 m clear ahead, no junction within
@@ -525,7 +539,8 @@ _ALPASIM_SPEED_RULE = (
     "(stop; replayed cars do NOT brake for you — obey `REAR:` closing alerts and check `CAM_BACK_LEFT`/"
     "`CAM_BACK_RIGHT`; recover briskly to `v0` / arterial flow speed on clear open roads) · Q5 stationary "
     "blockage with clear room (< 4 m lateral offset). Always use even `ticks` (14–16 in tight turns/"
-    "roundabouts, 12–20 near traffic, 20–40 open road); AlpaSim linear MPC tracks plans."
+    "roundabouts or close conflicts, 20–24 on turn exits/moderate curves, 24–40 open road); prefer "
+    "`run_script('lib/eval_plan.py', ...)` over writing new `plan_*.py` scripts each tick."
 )
 
 
@@ -622,10 +637,15 @@ def _format_history_lines(history: list) -> str:
         rem = rt.get("distance_remaining_m")
         why = str(args.get("why") or "").replace("\n", " ")[:180]
         tgt = f" tgt_v={args['target_speed']}" if "target_speed" in args else ""
+        req_t = args.get("ticks", args.get("max_ticks", "?"))
+        tc = res.get("tfv6_cruise") or {}
+        trig = ""
+        if tc.get("trigger") or tc.get("trigger_detail"):
+            trig = f" | wake={tc.get('trigger', '')}: {str(tc.get('trigger_detail') or '')[:220]}"
         lines.append(
-            f"- {cmd}{tgt} req_ticks={args.get('ticks', '?')} -> adv={res.get('ticks_advanced', '?')} "
+            f"- {cmd}{tgt} req_ticks={req_t} -> adv={res.get('ticks_advanced', '?')} "
             f"({res.get('reason', '?')}), end_step={st.get('step', '?')}, v={spd} m/s, "
-            f"lat={lat} m, rem={rem} m | why: {why}"
+            f"lat={lat} m, rem={rem} m{trig} | why: {why}"
         )
     return "\n".join(lines)
 

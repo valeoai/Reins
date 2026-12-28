@@ -405,3 +405,163 @@ def test_hpc_relay_map_first_alpasim_end_to_end(tmp_path, monkeypatch, flex_serv
     finally:
         (pool / "stop").write_text("")
         lane_t.join(timeout=10)
+
+
+def test_eval_plan_cli_modes_overlay_and_save(tmp_path, monkeypatch, capsys):
+    from reins.map_lib import eval_plan
+    from reins import run as run_mod
+
+    # 1. install_map_library installs eval_plan.py alongside textmap.py
+    lib_dir = tmp_path / "lib"
+    run_mod.install_map_library(lib_dir, stop_zones=False, tfv6=False, tracks=False, flexfuser=True, compact_docs=True)
+    assert (lib_dir / "eval_plan.py").is_file()
+    assert "eval_plan.py" in (lib_dir / "README.md").read_text()
+
+    # 2. Build a synthetic frame dir with wide drivable mask + lane + route + dummy camera/image
+    fdir = tmp_path / "frame_00010"
+    fdir.mkdir()
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    monkeypatch.setenv("CARLA_PROBE_CODE_DIR", str(code_dir))
+
+    # Drivable mask: fwd 0..60 m, left -16..+16 m at 4 px/m; road open in left -4..+4 m
+    mask = np.zeros((240, 128), dtype=np.uint8)
+    # left_min=-16, ppm=4 -> col = (left - (-16)) * 4; left=-4..+4 -> col 48..80
+    mask[:, 48:80] = 1
+    np.savez_compressed(fdir / "drivable.npz", mask=mask)
+    img = np.full((450, 800, 3), 120, dtype=np.uint8)
+    cv2.imwrite(str(fdir / "CAM_FRONT_full.jpg"), img)
+    (tmp_path / "cameras.json").write_text(json.dumps({
+        "cameras": {
+            "CAM_FRONT": {
+                "mount": {"x": 1.5, "y": 0.0, "z": 1.5, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                "intrinsics": {"full_jpg": {"fx": 400.0, "fy": 400.0, "cx": 400.0, "cy": 225.0,
+                                            "width": 800, "height": 450}},
+            }
+        }
+    }))
+    mdata = {
+        "step": 10, "speed_mps": 6.0, "alpasim": True, "compact": True, "save_delta": True,
+        "ego": {"front_m": 2.4, "rear_m": 2.4, "half_width_m": 0.95},
+        "lane": {"width": 3.5, "path": [[float(x), 0.0] for x in range(0, 45, 5)],
+                 "left_lanes": [], "right_lanes": [], "end": "range"},
+        "route": [[10.0, 0.0], [20.0, 0.0], [30.0, 0.0], [40.0, 0.0]],
+        "objects": [{"id": "V1", "cls": "vehicle", "fwd": 25.0, "left": 3.5,
+                     "length_m": 4.5, "width_m": 2.0, "yaw_rel_deg": 0.0, "speed_mps": 0.0, "by": "SAM3"}],
+        "lights": [], "cuts": [],
+        "drivable": {"file": "drivable.npz", "px_per_m": 4.0, "fwd_min": 0.0, "left_min": -16.0},
+    }
+    (fdir / "map.json").write_text(json.dumps(mdata))
+
+    # Safe straight plan -> skips overlay in --overlay auto mode
+    rc = eval_plan.main([str(fdir), "--speed", "6.0", "--ticks", "20", "--mode", "auto",
+                         "--drop", "V1:parked off road", "--checked", "CAM_FRONT: open straight"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "CHECK_PLAN OK" in out
+    assert "OVERLAY: skipped" in out
+    assert "refined map saved: map=" in out
+    assert (code_dir / "map_00010.txt").is_file()
+
+    # Off-mask / tight explicit wps -> triggers automatic overlay PNG
+    rc2 = eval_plan.main([str(fdir), "--wps", "[[4,0],[10,2.5],[16,4.2],[22,4.5]]",
+                          "--shifts", "0", "--speed", "6.0", "--ticks", "16", "--overlay", "auto"])
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "OVERLAY: " in out2 and "skipped" not in out2
+    assert (code_dir / "plan_00010_CAM_FRONT.png").is_file()
+
+
+def test_drive_stateless_lazy_s2_spawn_skips_routine_and_wakes_on_guard(tmp_path, monkeypatch):
+    from reins import drive as drive_mod, prompt as prompt_mod, tokopt as tokopt_mod
+    from reins.adapters.gemini import Gemini
+
+    session = tmp_path / "sess"
+    (session / "frames" / "frame_00006").mkdir(parents=True)
+    code = tmp_path / "code"
+    code.mkdir()
+    agent = Gemini()
+    monkeypatch.setattr(agent, "version", lambda: "agy-test")
+    monkeypatch.setattr(agent, "environment", lambda home: {})
+    monkeypatch.setattr(agent, "prepare", lambda home, work, argv, allowed: None)
+    monkeypatch.setattr(agent, "command", lambda home, prompt, model, effort: ["true"])
+    monkeypatch.setattr(agent, "stdin", lambda prompt: None)
+
+    preflight_calls = []
+    monkeypatch.setattr(drive_mod, "preflight", lambda *a, **kw: preflight_calls.append(a))
+
+    # Case 1: routine scene reaches route_end -> 0 preflights, 0 spawns, 0 S2 tokens
+    monkeypatch.setattr(drive_mod, "_probe_call", lambda addr, cmd, **kw: {
+        "ok": True,
+        "result": {"reason": "route_end", "ticks_advanced": 358, "tfv6_cruise": {"decision_calls": 4}},
+        "status": {"step": 358, "ticks_left": 0, "speed_mps": 9.5},
+    })
+    rc = drive_mod.drive_stateless(
+        agent, session, "127.0.0.1:9999", code, "", "gemini-helium-high", "high",
+        "PREFIX", max_context=100_000, direct_read=True, lazy_cruise_cmd="flexfuser_cruise",
+    )
+    assert rc == 0
+    assert len(preflight_calls) == 0
+    meta = json.loads((session / "driver.json").read_text())
+    assert meta["lazy_s2_skipped"] is True
+    assert meta["num_spawns"] == 0
+    assert meta["token_usage"] == {}
+
+    # Case 2: guard wakes S2 at step 6 -> 1 preflight, spawn_000 starts at wake step with trigger_detail
+    session2 = tmp_path / "sess2"
+    f6 = session2 / "frames" / "frame_00006"
+    f6.mkdir(parents=True)
+    (f6 / "s1_plan_overlay.jpg").write_bytes(b"jpg")
+    monkeypatch.setattr(drive_mod, "_probe_call", lambda addr, cmd, **kw: {
+        "ok": True,
+        "frames_dir": str(f6),
+        "files": ["CAM_FRONT.jpg", "s1_plan_overlay.jpg"],
+        "map": ["MAP step=6 DRAFT", "ROAD: test"],
+        "result": {
+            "reason": "tfv6_guard:decision_wake",
+            "ticks_advanced": 6,
+            "tfv6_cruise": {"trigger": "decision_wake", "trigger_detail": "Cyan ribbon cuts right curb"},
+        },
+        "status": {"step": 6, "ticks_left": 354, "speed_mps": 6.5},
+    })
+
+    def fake_run_agent(ag, cmd, env, cwd, transcript, stderr, stdin_text, allowed,
+                       timeout=None, usage_out=None, context_file=None):
+        transcript.write_text("")
+        stderr.write_text("")
+        if usage_out is not None:
+            usage_out["input_tokens"] = 1234
+        # Simulate spawn finishing route_end via step_state.json
+        step_state = Path(cwd).parent / "step_state.json"
+        step_state.write_text(json.dumps({
+            "advances": 1, "command": "apply_plan", "arguments": {"ticks": 16},
+            "reply": {"ok": True, "result": {"reason": "route_end", "ticks_advanced": 16}},
+        }))
+        return 0, [], None
+
+    monkeypatch.setattr(drive_mod, "run_agent", fake_run_agent)
+    rc2 = drive_mod.drive_stateless(
+        agent, session2, "127.0.0.1:9999", code, "", "gemini-helium-high", "high",
+        "PREFIX", max_context=100_000, direct_read=True, lazy_cruise_cmd="flexfuser_cruise",
+    )
+    assert rc2 == 0
+    assert len(preflight_calls) == 1
+    suffix = (session2 / "ticks" / "spawn_000_suffix.txt").read_text()
+    assert "sim step 6" in suffix
+    assert "Cyan ribbon cuts right curb" in suffix
+    assert "s1_plan_overlay.jpg" in suffix
+    meta2 = json.loads((session2 / "driver.json").read_text())
+    assert meta2["lazy_s2_spawn"] is True
+    assert meta2["lazy_s2_skipped"] is False
+    assert meta2["num_spawns"] == 1
+
+    # Case 3: Gemini direct_read AlpaSim prompt includes MediaResolution tiers + eval_plan.py
+    tok = tokopt_mod.parse({"REINS_TOKOPT": "E"})
+    p = prompt_mod.build(
+        agent, "AlpaSim", "sensors", alpasim_body={"front_m": 2.4, "rear_m": 2.4, "half_width_m": 0.95},
+        map_first={"stop_zones": False, "tfv6": False, "flexfuser": True, "tracks": False, "lidar": False},
+        tokopt=tok, guarded_cruise=True, guard_mode="decision",
+    )
+    assert '"MediaResolution": "medium"' in p
+    assert '"MediaResolution": "low"' in p
+    assert "lib/eval_plan.py" in p

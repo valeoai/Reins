@@ -42,7 +42,7 @@ _TRACKED_ENV = (
     "CODE_FULL_RES", "PRIV_EXTRAS", "INFO_EXTRAS", "GT_DENSE",
     "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "TM_PORT",
     "AGENT_MAX_TICKS", "SIM_RECORD", "RECORD_CAMERA_EVERY",
-    "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "REINS_AUTOCOMPACT", "REINS_MAX_CONTEXT", "REINS_TOKOPT",
+    "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE", "REINS_AUTOCOMPACT", "REINS_MAX_CONTEXT", "REINS_TOKOPT", "REINS_LAZY_S2",
 )
 
 REPO = Path(__file__).resolve().parents[1]
@@ -76,7 +76,8 @@ LEADERBOARD = {
 DAEMON_ONLY = ("ascii_bev.py", "road.py")
 # The map-editing half of the driver library: nothing in it calls a perception model.
 MAP_LIBRARY = [LIBRARY / "camera.py", LIBRARY / "lanes.py", LIBRARY / "zoom.py",
-               REPO / "reins/map_lib/__init__.py", REPO / "reins/map_lib/textmap.py", REPO / "reins/map_lib/README.md"]
+               REPO / "reins/map_lib/__init__.py", REPO / "reins/map_lib/textmap.py",
+               REPO / "reins/map_lib/eval_plan.py", REPO / "reins/map_lib/README.md"]
 # Map-first knobs (config text_map), read from the environment: MAP_SOURCES (models the draft is made from),
 # MAP_FORMAT (the map's spatial part: lanes | cuts | ascii, or several joined with +), MAP_GATE (0: moving commands
 # do not need a refined map), MAP_STOP_ZONES (0: stop signs are plain objects, no stop_at=Z), MAP_TRACKS (ask
@@ -581,10 +582,16 @@ def main(argv=None):
             service_hidden(session, code, service, perception) or abort("map-first: the driver's scripts can reach the perception service")
         try:
             if use_chunked:
+                lazy_cmd = (
+                    ("flexfuser_cruise" if alpasim else "tfv6_cruise")
+                    if (a.guarded_cruise and a.guard_mode in ("decision", "exception")
+                        and os.environ.get("REINS_LAZY_S2", "1") != "0")
+                    else ""
+                )
                 rc = drive_stateless(
                     agent, session, addr, code, perception, a.model, a.effort,
                     text, continuation_prefix=cont_text, max_context=eff_max_ctx,
-                    direct_read=direct_read,
+                    direct_read=direct_read, lazy_cruise_cmd=lazy_cmd,
                 )
             else:
                 rc = drive(agent, session, addr, code, perception, a.model, a.effort, text,

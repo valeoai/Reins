@@ -239,31 +239,35 @@ def _list_user_code(code: Path) -> list[str]:
     return files
 
 
-def _fetch_percept(addr: str):
+def _probe_call(addr: str, command: str, **kwargs):
     client = ProbeClient(addr)
     try:
-        return client.call("percept")
+        return client.call(command, **kwargs)
     except (OSError, EOFError, ValueError):
         return None
     finally:
         client.close()
 
 
+def _fetch_percept(addr: str):
+    return _probe_call(addr, "percept")
+
+
 def _probe_alive(addr: str) -> bool:
-    client = ProbeClient(addr)
-    try:
-        reply = client.call("status")
-        return bool(reply.get("ok"))
-    except (OSError, EOFError, ValueError):
-        return False
-    finally:
-        client.close()
+    reply = _probe_call(addr, "status")
+    return bool(reply and reply.get("ok"))
 
 
 def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, perception: str, model: str,
                     effort: str, prefix: str, continuation_prefix: str = "", max_context: int = 90_000,
-                    direct_read: bool = False, max_spawns: int = 200) -> int:
-    """Drive a map-first route by respawning a fresh agent whenever context reaches max_context."""
+                    direct_read: bool = False, max_spawns: int = 200,
+                    lazy_cruise_cmd: str = "") -> int:
+    """Drive a map-first route by respawning a fresh agent whenever context reaches max_context.
+
+    When `lazy_cruise_cmd` is set (e.g. "flexfuser_cruise" or "tfv6_cruise" under --guarded-cruise
+    with decision/exception guard modes), System 1 + System 1.5 drive from step 0 first; System 2
+    (and its preflight) is spawned lazily ONLY if a guard wakes it before route_end.
+    """
     session, code = session.resolve(), code.resolve()
     ticks_dir = session / "ticks"
     logs_dir = session / "mission_logs"
@@ -276,6 +280,64 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
     combined_stderr = session / "driver_stderr.log"
     combined_transcript.write_text("")
     combined_stderr.write_text("")
+
+    meta_path = session / "driver.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+
+    recent_history: list[dict] = []
+    cached_percept = None
+    if lazy_cruise_cmd:
+        while True:
+            cruise_reply = _probe_call(
+                addr, lazy_cruise_cmd, max_ticks=1800, percept=True,
+                why="initial guarded S1+S1.5 cruise (lazy System-2 spawn)",
+            )
+            if cruise_reply is None or not cruise_reply.get("ok"):
+                meta.update(
+                    agent=agent.name, agent_cli=agent.version(), model=model or "lazy-skipped",
+                    reasoning_effort=effort or "model-default", isolation_check="skipped_s2_not_needed",
+                    mode="map_chunked_context", max_context=max_context,
+                    direct_read=bool(direct_read and agent.name == "gemini"),
+                    lazy_s2_spawn=True, lazy_s2_skipped=True,
+                    num_spawns=0, token_usage={}, per_spawn_usage=[],
+                    prompt_sha256=hashlib.sha256(prefix.encode()).hexdigest(),
+                    continuation_prefix_sha256=hashlib.sha256(cont_prefix.encode()).hexdigest(),
+                    driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
+                                        for k, p in mcp_server.DOCS.items()},
+                )
+                meta_path.write_text(json.dumps(meta, indent=1))
+                return 0
+            recent_history = (recent_history + [{
+                "command": lazy_cruise_cmd,
+                "arguments": {"max_ticks": 1800, "percept": True, "why": "initial guarded S1+S1.5 cruise"},
+                "result": cruise_reply.get("result"),
+                "status": cruise_reply.get("status"),
+            }])[-3:]
+            reason = (cruise_reply.get("result") or {}).get("reason")
+            if reason == "route_end":
+                meta.update(
+                    agent=agent.name, agent_cli=agent.version(), model=model or "lazy-skipped",
+                    reasoning_effort=effort or "model-default", isolation_check="skipped_s2_not_needed",
+                    mode="map_chunked_context", max_context=max_context,
+                    direct_read=bool(direct_read and agent.name == "gemini"),
+                    lazy_s2_spawn=True, lazy_s2_skipped=True,
+                    num_spawns=0, token_usage={}, per_spawn_usage=[],
+                    prompt_sha256=hashlib.sha256(prefix.encode()).hexdigest(),
+                    continuation_prefix_sha256=hashlib.sha256(cont_prefix.encode()).hexdigest(),
+                    driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
+                                        for k, p in mcp_server.DOCS.items()},
+                )
+                meta_path.write_text(json.dumps(meta, indent=1))
+                print(f"    {lazy_cruise_cmd} reached route_end without waking System 2 (0 S2 tokens)", flush=True)
+                return 0
+            if reason == "ticks":
+                continue
+            if cruise_reply.get("frames_dir"):
+                cached_percept = {k: v for k, v in cruise_reply.items()
+                                  if k not in ("result", "_reins_tick_done", "_reins_handoff")}
+            tc = (cruise_reply.get("result") or {}).get("tfv6_cruise") or {}
+            print(f"    {lazy_cruise_cmd} woke System 2 ({reason}: {tc.get('trigger_detail', '')[:120]})", flush=True)
+            break
 
     with tempfile.TemporaryDirectory(prefix=f"reins-{agent.name}-") as temp:
         home = Path(temp)
@@ -298,12 +360,11 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
         allowed = set(mcp_server.TOOLS_WITH_MISSION_LOG)
         agent.prepare(home, work, mcp_argv, mcp_server.TOOLS_WITH_MISSION_LOG)
 
-        meta_path = session / "driver.json"
-        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         meta.update(
             agent=agent.name, agent_cli=agent.version(), model=model,
             reasoning_effort=effort or "model-default", isolation_check="passed",
             mode="map_chunked_context", max_context=max_context, direct_read=bool(allowlist),
+            lazy_s2_spawn=bool(lazy_cruise_cmd), lazy_s2_skipped=False,
             prompt_sha256=hashlib.sha256(prefix.encode()).hexdigest(),
             continuation_prefix_sha256=hashlib.sha256(cont_prefix.encode()).hexdigest(),
             driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -313,8 +374,6 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
         print(f"    {agent.name} isolation check passed; driving (chunked max_context={max_context}, direct_read={bool(allowlist)})",
               flush=True)
 
-        recent_history: list[dict] = []
-        cached_percept = None
         no_advance_streak = 0
         reminder = ""
         tot_usage: dict[str, int] = {}
