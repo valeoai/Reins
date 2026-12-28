@@ -646,12 +646,15 @@ def make_agent_class():
             r_min = (1.0 / k_max) if k_max > 1e-4 else 999.0
             new_ticks = ticks
             why_clamp = ""
-            if r_min < 25.0 or turn_deg > 18.0:
+            if r_min < 15.0 or turn_deg > 28.0:
                 new_ticks = min(ticks, 16)
-                why_clamp = f"tight curve R={r_min:.1f}m ({turn_deg:.0f}deg)"
-            elif r_min < 65.0 or turn_deg > 8.0 or v >= 14.0:
+                why_clamp = f"sharp turn R={r_min:.1f}m ({turn_deg:.0f}deg)"
+            elif r_min < 30.0 or turn_deg > 14.0:
                 new_ticks = min(ticks, 20)
-                why_clamp = f"curve/speed R={r_min:.1f}m ({turn_deg:.0f}deg) v={v:.1f}m/s"
+                why_clamp = f"turn R={r_min:.1f}m ({turn_deg:.0f}deg)"
+            elif r_min < 65.0 or v >= 14.0:
+                new_ticks = min(ticks, 24)
+                why_clamp = f"curve/speed R={r_min:.1f}m v={v:.1f}m/s"
             if new_ticks < ticks:
                 self._next_notices.append(
                     f"apply_plan burst clamped {ticks} -> {new_ticks} ticks ({new_ticks * 0.05:.1f}s) for {why_clamp}"

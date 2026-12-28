@@ -181,18 +181,21 @@ tight it pre-renders **`plan_auto_CAM_FRONT.jpg`** directly into `frames_dir` (l
 MAP_CODE_MODE_NOTE = """
 ## Confined Code-Mode Batching (`{exec_tool}`)
 When none of the pre-computed `PLAN_CANDIDATES` fits and you need custom waypoints, lateral shifts,
-or map edits (`--drop`/`--note`/`--light`), batch `eval_plan.py` + conditional `apply_plan` in
-**ONE** `{exec_tool}` Python call (globals: `carla.run_script`, `carla.probe`, `carla.write_script`,
+or map edits (`--drop`/`--note`/`--light`), batch `eval_plan.py` + `apply_plan` in **ONE**
+`{exec_tool}` Python call (globals: `carla.run_script`, `carla.probe`, `carla.write_script`,
 `carla.read`, `carla.write_mission_log`, `json`, `math`, `re`, `print`; no imports/files; max 1
 advancing `probe` per `exec` call):
 ```python
-out = carla.run_script("lib/eval_plan.py", [fdir, "--wps", json.dumps(wps), "--speed", "5.5", "--ticks", "16", "--shifts", "0,-0.5,0.5"])
+out = carla.run_script("lib/eval_plan.py", [fdir, "--wps", json.dumps(wps), "--speed", "7.0", "--ticks", "20", "--shifts", "0,-0.5,0.5", "--overlay", "never"])
 print(out)
-if "CHECK_PLAN OK" in out:
-    carla.probe("apply_plan", waypoints=wps, target_speed=5.5, ticks=16, percept=True, map="draft", checked="...", why="...")
+first = out.splitlines()[0]
+if not any(k in first for k in ("OFF-MASK", "high lat accel", "close to", "drifts")):
+    carla.probe("apply_plan", waypoints=wps, target_speed=7.0, ticks=20, percept=True, map="draft", checked="...", why="...")
 ```
-If `CHECK_PLAN WARN` appears, do **NOT** call `apply_plan` inside `{exec_tool}` — return so you can
-inspect the rendered overlay PNG (`MediaResolution="medium"`) with `read_file` first!
+Only skip `apply_plan` and re-run with `--overlay always` to inspect the PNG when a real hazard
+(`OFF-MASK`, `high lat accel`, `close to`, or `drifts`) fires — do NOT abort on advisory `tight turn`
+notes once you have already checked `CAM_FRONT` / `plan_auto_CAM_FRONT.jpg`! And hand back to
+`flexfuser_cruise(max_ticks=1800, percept=true)` promptly once centered in a clear lane.
 """
 
 GEMINI_DIRECT_READ_NOTE = (

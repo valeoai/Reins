@@ -208,7 +208,7 @@ def _apply_edits(m: textmap.TextMap, args: argparse.Namespace) -> None:
 def evaluate_frame(
     frame_dir: str,
     speed: Optional[float] = None,
-    ticks: int = 16,
+    ticks: int = 20,
     mode: str = "auto",
     shifts: Sequence[float] = (0.0, -0.5, 0.5),
     step_m: float = 3.0,
@@ -239,9 +239,10 @@ def evaluate_frame(
     best_name, best_chk, _ = evaluated[0]
     is_ok, min_edge, obj_gap, corr, r_min = _parse_check_metrics(best_chk)
     lane_missing = not bool((m.data.get("lane") or {}).get("path"))
+    hard_warn = ("OFF-MASK" in best_chk) or (min_edge < 0.40) or (obj_gap < 0.8) or (corr > 2.6) or (r_min < 15.0) or lane_missing
     needs_overlay = (
         overlay_mode == "always"
-        or (overlay_mode == "auto" and (not is_ok or min_edge < 0.50 or obj_gap < 1.0 or corr > 2.4 or r_min < 25.0 or lane_missing))
+        or (overlay_mode == "auto" and hard_warn)
     )
     ov_path: Optional[str] = None
     if needs_overlay and overlay_mode != "never":

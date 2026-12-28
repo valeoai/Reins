@@ -581,11 +581,11 @@ def test_alpasim_burst_clamp_auto_plan_and_code_mode_exec(tmp_path, monkeypatch)
     tight_wps = np.array([[4.0, -0.4], [8.0, -2.0], [11.0, -5.0], [13.0, -9.0]], dtype=float)
     assert ag._clamp_apply_plan_ticks(tight_wps, 9.0, 46) == 16
     assert any("clamped 46 -> 16" in n for n in ag._next_notices)
-    # High-speed straight/gentle curve (v=21 m/s): ticks=36 -> clamped to 20
+    # High-speed straight/gentle curve (v=21 m/s): ticks=36 -> clamped to 24
     ag._next_notices = []
     fast_wps = np.array([[5.0, 0.0], [12.0, -0.2], [20.0, -0.6], [30.0, -1.2]], dtype=float)
-    assert ag._clamp_apply_plan_ticks(fast_wps, 21.0, 36) == 20
-    assert any("clamped 36 -> 20" in n for n in ag._next_notices)
+    assert ag._clamp_apply_plan_ticks(fast_wps, 21.0, 36) == 24
+    assert any("clamped 36 -> 24" in n for n in ag._next_notices)
     # Moderate-speed straight (v=8 m/s): ticks=30 -> untouched
     ag._next_notices = []
     straight_wps = np.array([[5.0, 0.0], [10.0, 0.0], [15.0, 0.0], [25.0, 0.0]], dtype=float)
