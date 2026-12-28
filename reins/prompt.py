@@ -121,8 +121,9 @@ reply carries the next look's camera images (`CAM_FRONT`, `CAM_BACK`, `TFV6_1`, 
 
 MAP_ATTACH_ALPASIM = """Pass `attach: true` on `percept` and on every driving command with `percept: true`: the same
 reply carries the next look's camera images (`CAM_FRONT`, `CAM_FRONT_LEFT`, `CAM_FRONT_RIGHT`,
-`CAM_BACK_LEFT`, `CAM_BACK_RIGHT`, plus `lights_sheet.png` when lights are detected), so no separate
-{read} turn is needed for them. Use `attach: [...]` to pick specific cameras when needed.
+`CAM_BACK_LEFT`, `CAM_BACK_RIGHT`, plus `s1_plan_overlay.jpg` / `lights_sheet.png` when present), so no separate
+{read} turn is needed for them. Use `attach: [...]` to pick specific cameras when needed (e.g.
+`attach: ["CAM_FRONT", "CAM_FRONT_LEFT"]` on consecutive mid-turn ticks with no `REAR:` alert).
 """
 
 MAP_ATTACH_SELECTIVE = """Pass `attach` on `percept` and driving commands with `percept: true`: use

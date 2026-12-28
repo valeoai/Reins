@@ -262,6 +262,8 @@ class DriverTools:
                 names = list(ATTACH_DEFAULT)
             else:
                 names = [n for n in ATTACH_DEFAULT_STANDARD if n in files]
+                if "s1_plan_overlay" in files:
+                    names.append("s1_plan_overlay")
                 if "lights_sheet" in files:
                     names.append("lights_sheet")
                 if not names:
