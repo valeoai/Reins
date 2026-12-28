@@ -592,6 +592,8 @@ def main(argv=None):
                     agent, session, addr, code, perception, a.model, a.effort,
                     text, continuation_prefix=cont_text, max_context=eff_max_ctx,
                     direct_read=direct_read, lazy_cruise_cmd=lazy_cmd,
+                    auto_plan=bool(map_first and tok.auto_plan),
+                    code_mode=bool(map_first and tok.code_mode),
                 )
             else:
                 rc = drive(agent, session, addr, code, perception, a.model, a.effort, text,

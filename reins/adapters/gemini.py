@@ -200,7 +200,7 @@ def strip_header(text):
 class Gemini(Agent):
     name = "gemini"
     cli = "agy"
-    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
+    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log", "exec")}
     prompt_note = (
         "When mcp_carla_read offloads an image or truncates a long document to a file under "
         ".system_generated/steps/, open that offloaded path with read_file to view the full image or text. "

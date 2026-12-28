@@ -150,18 +150,49 @@ Use `"high"` ONLY for zoomed crops (`zoom_*.png`). Use {read} only for text docs
 
 MAP_DIRECT_READ_GEMINI_ALPASIM = """Open camera frames returned by percept using their absolute paths (`<frames_dir>/CAM_FRONT.jpg`,
 `<frames_dir>/CAM_FRONT_LEFT.jpg`, `<frames_dir>/CAM_FRONT_RIGHT.jpg`, `<frames_dir>/CAM_BACK_LEFT.jpg`,
-`<frames_dir>/CAM_BACK_RIGHT.jpg`, `<frames_dir>/s1_plan_overlay.jpg`, and `<frames_dir>/lights_sheet.png`
-whenever listed in `files`) plus any PNG/JPEG plots in `<code_dir>/*.png` DIRECTLY with `read_file` in ONE
-parallel step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}).
+`<frames_dir>/CAM_BACK_RIGHT.jpg`, `<frames_dir>/s1_plan_overlay.jpg`, `<frames_dir>/plan_auto_CAM_FRONT.jpg`,
+and `<frames_dir>/lights_sheet.png` whenever listed in `files`) plus any PNG/JPEG plots in `<code_dir>/*.png`
+DIRECTLY with `read_file` in ONE parallel step (do NOT pass `attach: true` on `probe`, and do NOT pass image paths to {read}).
 **Image resolution budget (REQUIRED):**
-- Always pass `ImageOptions={{"MediaResolution": "medium"}}` for `CAM_FRONT.jpg`, `s1_plan_overlay.jpg`, and `plan_*.png`.
+- Always pass `ImageOptions={{"MediaResolution": "medium"}}` for `CAM_FRONT.jpg`, `s1_plan_overlay.jpg`,
+  `plan_auto_CAM_FRONT.jpg`, and `plan_*.png`.
 - Always pass `ImageOptions={{"MediaResolution": "low"}}` for peripheral views (`CAM_FRONT_LEFT.jpg`,
   `CAM_FRONT_RIGHT.jpg`, `CAM_BACK_LEFT.jpg`, `CAM_BACK_RIGHT.jpg`).
 - Use `ImageOptions={{"MediaResolution": "high"}}` ONLY for `lights_sheet.png` or `zoom_*.png`.
 - On **consecutive mid-turn/corridor `apply_plan` ticks** (continuing an active maneuver with no `REAR:` alert
-  and no lane change or junction cross-traffic), open ONLY `CAM_FRONT.jpg` (`medium`) + the turn-side flank
-  (`CAM_FRONT_LEFT.jpg` or `CAM_FRONT_RIGHT.jpg`, `low`) instead of all 5 cameras.
+  and no lane change or junction cross-traffic), open ONLY `CAM_FRONT.jpg` (`medium`) + `plan_auto_CAM_FRONT.jpg`
+  (`medium`, if listed in `files`) + the turn-side flank (`CAM_FRONT_LEFT.jpg` or `CAM_FRONT_RIGHT.jpg`, `low`)
+  in ONE parallel turn instead of all 5 cameras.
 Use {read} only for text docs (`{guide_doc}`, `lib/README.md`, `.py`/`.md`/`.json`).
+"""
+
+MAP_AUTO_PLAN_NOTE = """
+## Pre-Computed `PLAN_CANDIDATES` & 2-Turn Driving Loop
+Every draft map already includes a `PLAN_CANDIDATES` block (auto-evaluated `lane`/`route` ±0.5 m
+splines with `check_plan` margins and copy-pasteable `wps=[[...]]`), and whenever a turn/edge is
+tight it pre-renders **`plan_auto_CAM_FRONT.jpg`** directly into `frames_dir` (listed in `files`).
+- **Turn 1:** Open `CAM_FRONT.jpg` (`medium`), relevant flank (`low`), AND `plan_auto_CAM_FRONT.jpg`
+  (`medium`, if listed in `files`) in **ONE parallel `read_file` call**.
+- **Turn 2:** If one of the pre-verified candidates looks clean on the cameras/overlay, call
+  `apply_plan(waypoints=..., map="draft", checked=..., ...)` **IMMEDIATELY** — ZERO `run_script`
+  and ZERO extra `read_overlay` turn needed!
+"""
+
+MAP_CODE_MODE_NOTE = """
+## Confined Code-Mode Batching (`{exec_tool}`)
+When none of the pre-computed `PLAN_CANDIDATES` fits and you need custom waypoints, lateral shifts,
+or map edits (`--drop`/`--note`/`--light`), batch `eval_plan.py` + conditional `apply_plan` in
+**ONE** `{exec_tool}` Python call (globals: `carla.run_script`, `carla.probe`, `carla.write_script`,
+`carla.read`, `carla.write_mission_log`, `json`, `math`, `re`, `print`; no imports/files; max 1
+advancing `probe` per `exec` call):
+```python
+out = carla.run_script("lib/eval_plan.py", [fdir, "--wps", json.dumps(wps), "--speed", "5.5", "--ticks", "16", "--shifts", "0,-0.5,0.5"])
+print(out)
+if "CHECK_PLAN OK" in out:
+    carla.probe("apply_plan", waypoints=wps, target_speed=5.5, ticks=16, percept=True, map="draft", checked="...", why="...")
+```
+If `CHECK_PLAN WARN` appears, do **NOT** call `apply_plan` inside `{exec_tool}` — return so you can
+inspect the rendered overlay PNG (`MediaResolution="medium"`) with `read_file` first!
 """
 
 GEMINI_DIRECT_READ_NOTE = (
@@ -448,6 +479,10 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
             text += "\n" + media
         if tok.draft_fastpath:
             text += "\n" + MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
+        if tok.auto_plan:
+            text += "\n" + MAP_AUTO_PLAN_NOTE
+        if tok.code_mode and "exec" in n:
+            text += "\n" + MAP_CODE_MODE_NOTE.format(exec_tool=n["exec"])
         if tok.adaptive_bursts:
             text += "\n" + MAP_ADAPTIVE_BURSTS
         if map_first["stop_zones"]:
@@ -587,6 +622,10 @@ def build_map_continuation_prefix(agent, leaderboard: str, track: str, alpasim_b
         text += "\n" + media
     if tok.draft_fastpath:
         text += "\n" + MAP_DRAFT_FASTPATH.format(run_script=n["run_script"])
+    if tok.auto_plan:
+        text += "\n" + MAP_AUTO_PLAN_NOTE
+    if tok.code_mode and "exec" in n:
+        text += "\n" + MAP_CODE_MODE_NOTE.format(exec_tool=n["exec"])
     if map_first and map_first.get("stop_zones"):
         text += "\n" + (MAP_STOP_ZONES if map_first.get("tfv6") else MAP_STOP_AT)
     if map_first and map_first.get("tracks"):

@@ -615,6 +615,49 @@ def make_agent_class():
         def _cruise_guard_overrides(self) -> Dict[str, Any]:
             return dict(tfv6_guard.ALPASIM_GUARD_OVERRIDES)
 
+        def _clamp_apply_plan_ticks(self, wps: np.ndarray, plan_speed: Optional[float], ticks: int) -> int:
+            """Soft open-loop burst clamp on AlpaSim curves/high speed so S2 re-observes before drifting off-road."""
+            if ticks <= 16 or len(wps) < 2:
+                return ticks
+            v = float(plan_speed) if plan_speed is not None else float((self._ego or {}).get("speed", 0.0))
+            pts = np.vstack([[[0.0, 0.0]], np.asarray(wps, dtype=np.float64)])
+            seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+            keep = np.concatenate([[True], seg > 1e-3])
+            pts = pts[keep]
+            if len(pts) < 2:
+                return ticks
+            seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+            cum = np.concatenate([[0.0], np.cumsum(seg)])
+            d_horizon = min(float(cum[-1]), max(10.0, v * ticks * 0.05 + 6.0))
+            # Sample densely along polyline (1 m steps) to estimate turn angle and minimum turning radius
+            s_vals = np.arange(0.0, max(d_horizon, 2.0) + 1e-6, 1.0)
+            xs = np.interp(s_vals, cum, pts[:, 0])
+            ys = np.interp(s_vals, cum, pts[:, 1])
+            dx, dy = np.diff(xs), np.diff(ys)
+            ds = np.maximum(np.hypot(dx, dy), 1e-6)
+            yaws = np.unwrap(np.arctan2(dy, dx))
+            turn_deg = float(np.degrees(np.ptp(yaws))) if len(yaws) else 0.0
+            if len(yaws) >= 2:
+                # 2-step smoothed curvature reduces vertex noise on sparse waypoints
+                kappa = np.abs(np.diff(yaws)) / np.maximum(0.5 * (ds[:-1] + ds[1:]), 1e-3)
+                k_max = float(kappa.max()) if len(kappa) else 0.0
+            else:
+                k_max = 0.0
+            r_min = (1.0 / k_max) if k_max > 1e-4 else 999.0
+            new_ticks = ticks
+            why_clamp = ""
+            if r_min < 25.0 or turn_deg > 18.0:
+                new_ticks = min(ticks, 16)
+                why_clamp = f"tight curve R={r_min:.1f}m ({turn_deg:.0f}deg)"
+            elif r_min < 65.0 or turn_deg > 8.0 or v >= 14.0:
+                new_ticks = min(ticks, 20)
+                why_clamp = f"curve/speed R={r_min:.1f}m ({turn_deg:.0f}deg) v={v:.1f}m/s"
+            if new_ticks < ticks:
+                self._next_notices.append(
+                    f"apply_plan burst clamped {ticks} -> {new_ticks} ticks ({new_ticks * 0.05:.1f}s) for {why_clamp}"
+                )
+            return new_ticks
+
         def _check_cruise_off_route(self, st: Dict[str, Any], gcfg: Dict[str, Any]) -> Optional[str]:
             lat = getattr(self, "_alpasim_lat", None)
             lat_thr = float(gcfg.get("off_route_lat_m", 0.0))

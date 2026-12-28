@@ -86,8 +86,11 @@ Write `Q1:n/y Q2:n/y Q3:n/y Q4:n/y Q5:n/y` at the start of `why=`:
 turn/junction speed · else flow speed (recover briskly to `v0` or surrounding arterial speed, e.g.
 12–15 m/s on wide clear roads — never crawl at 8–9 m/s when `REAR:` or rear cameras show closing
 traffic).
-**Burst (even ticks):** tight turn/roundabout (`R < 25 m`) or close conflict -> **`ticks = 14–16`**;
-turn exit / moderate curve -> **`ticks = 20–24`**; open road -> `24`–`40` (or resume `flexfuser_cruise(max_ticks=1800, percept=true)` once centered).
+**Burst (even ticks, STRICT):** tight turn/roundabout (`R < 25 m`) or any `CHECK_PLAN WARN` / close
+conflict -> **NEVER exceed `ticks = 14–16`** (0.7–0.8 s; daemon clamps tight curves to `<= 16` and
+moderate curves or `v >= 14 m/s` to `<= 20`); clear open straight -> `20`–`40` (or resume
+`flexfuser_cruise(max_ticks=1800, percept=true)` once centered). Never drive through a `CHECK_PLAN WARN`
+(`OFF-MASK` or `a_lat > 4 m/s²`) without slowing down or fixing the waypoints first.
 
 ## 5. AlpaSim linear MPC controller & planning
 

@@ -1054,6 +1054,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     start = self._timed_start(cmd)
                 except ValueError as err:
                     return {"ok": False, "error": f"start_in: {err}"}
+            if stop is None and start is None:
+                ticks = self._clamp_apply_plan_ticks(wps, plan_speed, ticks)
             pred = None
             if self._pred_log is not None and self._motion is not None:
                 pred = self._motion.predict(wps, e["speed"], plan_speed, self._plan_interval_s, ticks)
@@ -1245,6 +1247,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._server.send({"ok": True, "result": {"reason": "shutdown"}, "status": self._status()})
             raise _ShutdownRequested()
         return {"ok": False, "error": f"unknown command {name!r} (try 'help')"}
+
+    def _clamp_apply_plan_ticks(self, wps: np.ndarray, plan_speed: Optional[float], ticks: int) -> int:
+        """Hook for benchmark-specific open-loop burst clamping (no-op on CARLA)."""
+        return ticks
 
     def _stop_at_on(self) -> bool:
         return self._map_builder is not None and self._map_builder.zones is not None

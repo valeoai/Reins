@@ -261,7 +261,8 @@ def _probe_alive(addr: str) -> bool:
 def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, perception: str, model: str,
                     effort: str, prefix: str, continuation_prefix: str = "", max_context: int = 90_000,
                     direct_read: bool = False, max_spawns: int = 200,
-                    lazy_cruise_cmd: str = "") -> int:
+                    lazy_cruise_cmd: str = "", auto_plan: bool = False,
+                    code_mode: bool = False) -> int:
     """Drive a map-first route by respawning a fresh agent whenever context reaches max_context.
 
     When `lazy_cruise_cmd` is set (e.g. "flexfuser_cruise" or "tfv6_cruise" under --guarded-cruise
@@ -351,19 +352,22 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
         step_state_path = home / "step_state.json"
         context_file_path = home / "context_tokens.txt"
         allowlist = (home / "image_allowlist.txt") if (direct_read and agent.name == "gemini") else None
+        use_code_mode = bool(code_mode and "exec" in agent.tool_names)
         mcp_argv = mcp_server.command(
             session, addr, code, perception,
             mission_log=True, max_context=max_context, context_file=context_file_path,
             initial_percept=initial_percept_path, step_state=step_state_path,
-            image_allowlist=allowlist,
+            image_allowlist=allowlist, auto_plan=auto_plan, code_mode=use_code_mode,
         )
-        allowed = set(mcp_server.TOOLS_WITH_MISSION_LOG)
-        agent.prepare(home, work, mcp_argv, mcp_server.TOOLS_WITH_MISSION_LOG)
+        tools_tuple = (*mcp_server.TOOLS_WITH_MISSION_LOG, "exec") if use_code_mode else mcp_server.TOOLS_WITH_MISSION_LOG
+        allowed = set(tools_tuple)
+        agent.prepare(home, work, mcp_argv, tools_tuple)
 
         meta.update(
             agent=agent.name, agent_cli=agent.version(), model=model,
             reasoning_effort=effort or "model-default", isolation_check="passed",
             mode="map_chunked_context", max_context=max_context, direct_read=bool(allowlist),
+            auto_plan=bool(auto_plan), code_mode=use_code_mode,
             lazy_s2_spawn=bool(lazy_cruise_cmd), lazy_s2_skipped=False,
             prompt_sha256=hashlib.sha256(prefix.encode()).hexdigest(),
             continuation_prefix_sha256=hashlib.sha256(cont_prefix.encode()).hexdigest(),
@@ -371,7 +375,7 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
                                 for k, p in mcp_server.DOCS.items()},
         )
         meta_path.write_text(json.dumps(meta, indent=1))
-        print(f"    {agent.name} isolation check passed; driving (chunked max_context={max_context}, direct_read={bool(allowlist)})",
+        print(f"    {agent.name} isolation check passed; driving (chunked max_context={max_context}, direct_read={bool(allowlist)}, auto_plan={bool(auto_plan)}, code_mode={use_code_mode})",
               flush=True)
 
         no_advance_streak = 0
@@ -387,6 +391,8 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
             if percept_reply is None or not percept_reply.get("ok"):
                 last_rc = 0
                 break
+            if auto_plan:
+                percept_reply = mcp_server.augment_percept_with_auto_plan(percept_reply)
             initial_percept_path.write_text(json.dumps(percept_reply, separators=(",", ":")))
             if step_state_path.exists():
                 step_state_path.unlink()

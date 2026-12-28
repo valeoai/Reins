@@ -36,6 +36,8 @@ ALL_LEVERS = frozenset({
     "adaptive_bursts",
     "max_context",
     "direct_read",
+    "auto_plan",
+    "code_mode",
 })
 
 PRESETS = {
@@ -68,6 +70,8 @@ class TokOpt:
     adaptive_bursts: bool = False
     max_context_tokens: int = 0
     direct_read: bool = False
+    auto_plan: bool = False
+    code_mode: bool = False
 
     @property
     def active(self) -> bool:
@@ -137,4 +141,6 @@ def parse(environ: Optional[Mapping[str, str]] = None) -> TokOpt:
         adaptive_bursts="adaptive_bursts" in enabled,
         max_context_tokens=mc_limit,
         direct_read="direct_read" in enabled,
+        auto_plan="auto_plan" in enabled,
+        code_mode="code_mode" in enabled,
     )

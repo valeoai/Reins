@@ -565,3 +565,118 @@ def test_drive_stateless_lazy_s2_spawn_skips_routine_and_wakes_on_guard(tmp_path
     assert '"MediaResolution": "medium"' in p
     assert '"MediaResolution": "low"' in p
     assert "lib/eval_plan.py" in p
+
+
+def test_alpasim_burst_clamp_auto_plan_and_code_mode_exec(tmp_path, monkeypatch):
+    from reins import alpasim_session, mcp_server, prompt as prompt_mod, tokopt as tokopt_mod
+    from reins.adapters.gemini import Gemini
+
+    # 1. AlpaSim soft burst clamp on tight turns & high speed
+    alpasim_session.install_stubs()
+    AgentCls = alpasim_session.make_agent_class()
+    ag = AgentCls()
+    ag._ego = {"x": 0.0, "y": 0.0, "yaw": 0.0, "speed": 9.0}
+    ag._next_notices = []
+    # Tight right turn (R ~ 10 m): ticks=46 -> clamped to 16
+    tight_wps = np.array([[4.0, -0.4], [8.0, -2.0], [11.0, -5.0], [13.0, -9.0]], dtype=float)
+    assert ag._clamp_apply_plan_ticks(tight_wps, 9.0, 46) == 16
+    assert any("clamped 46 -> 16" in n for n in ag._next_notices)
+    # High-speed straight/gentle curve (v=21 m/s): ticks=36 -> clamped to 20
+    ag._next_notices = []
+    fast_wps = np.array([[5.0, 0.0], [12.0, -0.2], [20.0, -0.6], [30.0, -1.2]], dtype=float)
+    assert ag._clamp_apply_plan_ticks(fast_wps, 21.0, 36) == 20
+    assert any("clamped 36 -> 20" in n for n in ag._next_notices)
+    # Moderate-speed straight (v=8 m/s): ticks=30 -> untouched
+    ag._next_notices = []
+    straight_wps = np.array([[5.0, 0.0], [10.0, 0.0], [15.0, 0.0], [25.0, 0.0]], dtype=float)
+    assert ag._clamp_apply_plan_ticks(straight_wps, 8.0, 30) == 30
+    assert ag._next_notices == []
+
+    # 2. Option 1: augment_percept_with_auto_plan attaches PLAN_CANDIDATES + plan_auto_CAM_FRONT.jpg on tight turn
+    sess = tmp_path / "sess"
+    fdir = sess / "frames" / "frame_00012"
+    fdir.mkdir(parents=True)
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    mask = np.zeros((240, 128), dtype=np.uint8)
+    mask[:, 56:72] = 1  # narrow 4 m corridor -> tight turn will warn and trigger auto overlay
+    np.savez_compressed(fdir / "drivable.npz", mask=mask)
+    cv2.imwrite(str(fdir / "CAM_FRONT_full.jpg"), np.full((450, 800, 3), 120, dtype=np.uint8))
+    (sess / "frames" / "cameras.json").write_text(json.dumps({
+        "cameras": {
+            "CAM_FRONT": {
+                "mount": {"x": 1.5, "y": 0.0, "z": 1.5, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                "intrinsics": {"full_jpg": {"fx": 400.0, "fy": 400.0, "cx": 400.0, "cy": 225.0,
+                                            "width": 800, "height": 450}},
+            }
+        }
+    }))
+    (fdir / "map.json").write_text(json.dumps({
+        "step": 12, "speed_mps": 7.0, "alpasim": True, "compact": True, "save_delta": True,
+        "ego": {"front_m": 2.4, "rear_m": 2.4, "half_width_m": 0.95},
+        "lane": {"width": 3.2, "path": [[0.0, 0.0], [6.0, -0.5], [12.0, -3.5], [18.0, -9.0]],
+                 "left_lanes": [], "right_lanes": [], "end": "road"},
+        "route": [[6.0, -0.5], [12.0, -3.5], [18.0, -9.0]],
+        "objects": [], "lights": [], "cuts": [],
+        "drivable": {"file": "drivable.npz", "px_per_m": 4.0, "fwd_min": 0.0, "left_min": -16.0},
+    }))
+    rep = {"ok": True, "frames_dir": str(fdir), "files": ["CAM_FRONT.jpg"], "map": ["MAP step=12 DRAFT"]}
+    aug = mcp_server.augment_percept_with_auto_plan(rep)
+    assert any(ln.startswith("PLAN_CANDIDATES ") for ln in aug["map"])
+    assert "plan_auto_CAM_FRONT.jpg" in aug["files"]
+    assert (fdir / "plan_auto_CAM_FRONT.jpg").is_file()
+
+    # 3. Option 2B: confined mcp_carla_exec sandbox
+    dt_pre = mcp_server.DriverTools(sess, "127.0.0.1:1", code_dir, preflight=True, code_mode=True)
+    with pytest.raises(PermissionError, match="tool unavailable"):
+        dt_pre.call("exec", {"code": "print(1)"})
+
+    dt = mcp_server.DriverTools(sess, "127.0.0.1:1", code_dir, preflight=False, auto_plan=True, code_mode=True)
+    assert any(t["name"] == "exec" for t in dt.tools())
+
+    for bad in ("import os", "from pathlib import Path", "x = ().__class__.__mro__", "open('/etc/passwd')"):
+        with pytest.raises((PermissionError, NameError)):
+            dt.call("exec", {"code": bad})
+
+    # Batched script + single apply_plan succeeds; 2nd advancing probe inside same exec is refused
+    probe_calls = []
+
+    class FakeClient:
+        def __init__(self, addr): pass
+        def call(self, command, **kwargs):
+            probe_calls.append((command, kwargs))
+            return {"ok": True, "result": {"reason": "ticks", "ticks_advanced": 16},
+                    "frames_dir": str(fdir), "files": ["CAM_FRONT.jpg"], "map": ["MAP step=28 DRAFT"],
+                    "status": {"step": 28}}
+        def close(self): pass
+
+    monkeypatch.setattr(mcp_server, "ProbeClient", FakeClient)
+    (code_dir / "helper.py").write_text("print('CHECK_PLAN OK')\n")
+    out_blocks = dt.call("exec", {"code": (
+        "res = carla.run_script('helper.py')\n"
+        "print('got:', res.strip())\n"
+        "if 'CHECK_PLAN OK' in res:\n"
+        "    r = carla.probe('apply_plan', waypoints=[[5,0],[10,0]], target_speed=6.0, ticks=16, map='draft', why='ok')\n"
+        "    print('next_step:', r['status']['step'])\n"
+    )})
+    joined = "\n".join(b.get("text", "") for b in out_blocks)
+    assert "got: CHECK_PLAN OK" in joined
+    assert "next_step: 28" in joined
+    assert "PLAN_CANDIDATES" in joined
+    assert len(probe_calls) == 1
+
+    with pytest.raises(PermissionError, match="at most 1 advancing"):
+        dt.call("exec", {"code": (
+            "carla.probe('apply_plan', waypoints=[[5,0],[10,0]], target_speed=6.0, ticks=16, map='draft', why='1')\n"
+            "carla.probe('apply_plan', waypoints=[[5,0],[10,0]], target_speed=6.0, ticks=16, map='draft', why='2')\n"
+        )})
+
+    # 4. Prompt wires both auto_plan and code_mode notes for Gemini
+    tok = tokopt_mod.parse({"REINS_TOKOPT": "B,direct_read,auto_plan,code_mode,max_context=100000"})
+    assert tok.auto_plan and tok.code_mode
+    p = prompt_mod.build(
+        Gemini(), "AlpaSim", "sensors", alpasim_body={"front_m": 2.4, "rear_m": 2.4, "half_width_m": 0.95},
+        map_first={"stop_zones": False, "tfv6": False, "flexfuser": True, "tracks": False, "lidar": False},
+        tokopt=tok, guarded_cruise=True, guard_mode="decision",
+    )
+    assert "PLAN_CANDIDATES" in p and "plan_auto_CAM_FRONT.jpg" in p and "mcp_carla_exec" in p

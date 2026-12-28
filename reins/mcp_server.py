@@ -20,10 +20,14 @@ returned in this session, and `run_script` runs under reins.code_runner's confin
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import codecs
+import io
 import json
+import math
 import os
+import re
 import selectors
 import signal
 import stat
@@ -31,6 +35,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from reins.client import ProbeClient
 from reins.code_runner import MAX_OUTPUT_CHARS
@@ -49,12 +54,14 @@ TOOLS_WITH_MISSION_LOG = (*TOOLS, "write_mission_log")
 PREFLIGHT_TOOLS = ("probe", "read")
 MISSION_LOG_FILE = "mission_log.md"
 MAX_MISSION_LOG_BYTES = 4_000
+MAX_EXEC_CODE_BYTES = 64_000
+MAX_EXEC_TOOL_CALLS = 32
 ADVANCING_COMMANDS = frozenset({"apply_plan", "tfv6_cruise", "flexfuser_cruise", "set_control", "hold", "tick", "run_until_frame", "run_until_event"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 # probe arguments attach=true: default small views (CARLA TFv6 rig vs AlpaSim / 4-cam rig)
 ATTACH_DEFAULT = ("CAM_FRONT", "CAM_BACK", "TFV6_1", "TFV6_3")
 ATTACH_DEFAULT_STANDARD = ("CAM_FRONT", "CAM_FRONT_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT")
-ATTACH_MAX = 8
+ATTACH_MAX = 9
 TEXT = {"type": "string"}
 ARRAY = {"type": "array", "items": TEXT}
 _MAX_CAPTURE_CHARS = max(MAX_OUTPUT_CHARS * 4, 65536)
@@ -163,11 +170,79 @@ def _run_confined_script(argv, env, cwd, timeout_s: float = 125.0):
     return rc, output
 
 
+def augment_percept_with_auto_plan(reply: dict) -> dict:
+    """Attach pure-geometry PLAN_CANDIDATES + optional plan_auto_CAM_FRONT.jpg into a percept reply.
+
+    Runs in-process (< 15 ms CPU, zero GPU/perception models) using reins/map_lib/eval_plan.py so
+    Vision/LLM drivers can inspect cameras + the 3D corridor overlay in ONE parallel turn and call
+    apply_plan immediately on the next turn without spending extra run_script / read_overlay rounds.
+    """
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        return reply
+    fdir = reply.get("frames_dir")
+    rows = reply.get("map")
+    if not fdir or not isinstance(rows, list):
+        return reply
+    if any(isinstance(r, str) and r.startswith("PLAN_CANDIDATES ") for r in rows):
+        return reply
+    map_json = Path(fdir) / "map.json"
+    if not map_json.is_file():
+        return reply
+    try:
+        from reins.map_lib import eval_plan
+        ov_name = "plan_auto_CAM_FRONT.jpg"
+        ov_target = str(Path(fdir) / ov_name)
+        res = eval_plan.evaluate_frame(str(fdir), ticks=16, mode="auto", overlay_mode="auto", overlay_out=ov_target)
+    except Exception:
+        return reply
+    out = dict(reply)
+    out["map"] = list(rows) + list(res.get("lines") or [])
+    ov_path = res.get("overlay_path")
+    if ov_path and Path(ov_path).is_file():
+        files = list(out.get("files") or [])
+        if ov_name not in files:
+            files.append(ov_name)
+        out["files"] = files
+    return out
+
+
+_FORBIDDEN_AST = (
+    ast.Import,
+    ast.ImportFrom,
+    ast.Global,
+    ast.Nonlocal,
+    ast.AsyncFunctionDef,
+    ast.AsyncFor,
+    ast.AsyncWith,
+    ast.Await,
+)
+
+
+def _validate_code_mode_ast(code: str) -> ast.Module:
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError("exec: code must be a non-empty Python string")
+    if len(code.encode("utf-8")) > MAX_EXEC_CODE_BYTES:
+        raise ValueError(f"exec: code too large (max {MAX_EXEC_CODE_BYTES} bytes)")
+    try:
+        tree = ast.parse(code, filename="<carla_exec>", mode="exec")
+    except SyntaxError as exc:
+        raise ValueError(f"exec syntax error: {exc}") from exc
+    for node in ast.walk(tree):
+        if isinstance(node, _FORBIDDEN_AST):
+            raise PermissionError(f"exec: {type(node).__name__} is not allowed in confined code mode")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+            raise PermissionError(f"exec: private attribute access ({node.attr!r}) is not allowed")
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            raise PermissionError(f"exec: dunder name ({node.id!r}) is not allowed")
+    return tree
+
+
 class DriverTools:
     def __init__(self, session: Path, addr: str, code: Path, perception: str = "", preflight=False,
                  mission_log: bool = False, max_context: int = 0, context_file: Path | None = None,
                  initial_percept: Path | None = None, step_state: Path | None = None,
-                 image_allowlist: Path | None = None):
+                 image_allowlist: Path | None = None, auto_plan: bool = False,
+                 code_mode: bool = False):
         self.frames = (session / "frames").resolve()
         self.addr = addr
         self.code = code.resolve()
@@ -178,6 +253,8 @@ class DriverTools:
         self.context_file = context_file
         self.step_state = step_state
         self.image_allowlist = image_allowlist
+        self.auto_plan = auto_plan
+        self.code_mode = code_mode
         self.advances = 0
         self.tick_done = False
         self.advance_history = []
@@ -229,6 +306,15 @@ class DriverTools:
                          "tracked actors/speeds, signals/zones, notes, and next check.",
                          {"content": TEXT}, ["content"])
                 )
+            if self.code_mode:
+                tools.append(
+                    tool("exec", "Execute a short confined Python snippet that batches carla tool calls in ONE turn "
+                         "(e.g. carla.run_script('lib/eval_plan.py', [...]), parse output, and if CHECK_PLAN OK call "
+                         "carla.probe('apply_plan', ...)). Available globals: carla (.probe, .run_script, .write_script, "
+                         ".read, .write_mission_log), json, math, re, print. No imports/files/network; max 1 advancing "
+                         "probe command per exec call (so you always inspect the next frame's cameras before moving again).",
+                         {"code": TEXT}, ["code"])
+                )
         return tools
 
     def remember(self, reply):
@@ -264,6 +350,8 @@ class DriverTools:
                 names = [n for n in ATTACH_DEFAULT_STANDARD if n in files]
                 if "s1_plan_overlay" in files:
                     names.append("s1_plan_overlay")
+                if "plan_auto_CAM_FRONT" in files:
+                    names.append("plan_auto_CAM_FRONT")
                 if "lights_sheet" in files:
                     names.append("lights_sheet")
                 if not names:
@@ -322,6 +410,8 @@ class DriverTools:
                 reply = client.call(command, **arguments)
             finally:
                 client.close()
+            if self.auto_plan:
+                reply = augment_percept_with_auto_plan(reply)
             self.remember(reply)
             if self.mission_log and reply.get("ok") and "result" in reply:
                 self.advances += 1
@@ -419,7 +509,89 @@ class DriverTools:
                 raise ValueError(f"mission log too large ({size} bytes; max {MAX_MISSION_LOG_BYTES} bytes)")
             (self.code / MISSION_LOG_FILE).write_text(body)
             return content(f"Mission log saved ({size} bytes)")
+        if name == "exec" and self.code_mode and not self.preflight:
+            return self._run_code_mode_exec(args.get("code", ""))
         raise PermissionError("tool unavailable")
+
+    def _run_code_mode_exec(self, code: str):
+        tree = _validate_code_mode_ast(code)
+        compiled = compile(tree, "<carla_exec>", "exec")
+        buf = io.StringIO()
+        state = {"calls": 0, "advances": 0, "last_probe_blocks": []}
+
+        def _bump():
+            state["calls"] += 1
+            if state["calls"] > MAX_EXEC_TOOL_CALLS:
+                raise PermissionError(f"exec: exceeded max {MAX_EXEC_TOOL_CALLS} carla tool calls per turn")
+
+        def _probe(command: str, arguments: dict | None = None, **kwargs):
+            _bump()
+            merged = dict(arguments or {})
+            merged.update(kwargs)
+            if command in ADVANCING_COMMANDS:
+                if state["advances"] >= 1:
+                    raise PermissionError(
+                        "exec: at most 1 advancing probe command per exec turn (inspect new camera frames first)"
+                    )
+                state["advances"] += 1
+            blocks = self.call("probe", {"command": command, "arguments": merged})
+            state["last_probe_blocks"] = blocks
+            text0 = blocks[0].get("text", "") if blocks and isinstance(blocks[0], dict) else ""
+            try:
+                parsed = json.loads(text0)
+            except (ValueError, TypeError):
+                parsed = {"raw": text0}
+            if len(blocks) > 1 and isinstance(blocks[1], dict) and blocks[1].get("type") == "text":
+                parsed["map_text"] = blocks[1].get("text", "")
+            return parsed
+
+        def _run_script(path: str, args=None):
+            _bump()
+            arg_list = [str(x) for x in (args or [])]
+            blocks = self.call("run_script", {"path": path, "args": arg_list})
+            return "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+
+        def _write_script(path: str, source: str):
+            _bump()
+            blocks = self.call("write_script", {"path": path, "source": source})
+            return "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+
+        def _read(path: str):
+            _bump()
+            blocks = self.call("read", {"path": path})
+            if any(isinstance(b, dict) and b.get("type") == "image" for b in blocks):
+                raise ValueError("exec: carla.read() is for text docs/files only; open images with read_file")
+            return "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+
+        def _write_mission_log(body: str):
+            _bump()
+            blocks = self.call("write_mission_log", {"content": body})
+            return "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+
+        def _safe_print(*vals, sep=" ", end="\n"):
+            buf.write(sep.join(str(v) for v in vals) + end)
+
+        safe_builtins = {
+            "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict, "enumerate": enumerate,
+            "filter": filter, "float": float, "int": int, "isinstance": isinstance, "len": len,
+            "list": list, "map": map, "max": max, "min": min, "print": _safe_print, "range": range,
+            "reversed": reversed, "round": round, "set": set, "sorted": sorted, "str": str,
+            "sum": sum, "tuple": tuple, "zip": zip, "Exception": Exception, "ValueError": ValueError,
+            "KeyError": KeyError, "IndexError": IndexError, "RuntimeError": RuntimeError,
+        }
+        carla_ns = SimpleNamespace(
+            probe=_probe, run_script=_run_script, write_script=_write_script,
+            read=_read, write_mission_log=_write_mission_log,
+        )
+        ns = {"__builtins__": safe_builtins, "carla": carla_ns, "json": json, "math": math, "re": re}
+        exec(compiled, ns, ns)
+        printed = _truncate_output(buf.getvalue().strip()) if buf.getvalue().strip() else ""
+        out = []
+        if printed:
+            out.extend(content(printed))
+        if state["last_probe_blocks"]:
+            out.extend(state["last_probe_blocks"])
+        return out or content("exec completed (no output)")
 
 
 def code_env(frames, code, perception):
@@ -499,7 +671,8 @@ def serve(driver, stdin=sys.stdin, stdout=sys.stdout):
 
 def command(session, addr, code, perception="", preflight=False, mission_log: bool = False,
             max_context: int = 0, context_file: Path | None = None, initial_percept: Path | None = None,
-            step_state: Path | None = None, image_allowlist: Path | None = None):
+            step_state: Path | None = None, image_allowlist: Path | None = None,
+            auto_plan: bool = False, code_mode: bool = False):
     """argv (after the interpreter) that starts this server for a session."""
     argv = ["-m", "reins.mcp_server", str(session), addr, "--code", str(code)]
     if perception:
@@ -518,6 +691,10 @@ def command(session, addr, code, perception="", preflight=False, mission_log: bo
         argv.extend(["--step-state", str(step_state)])
     if image_allowlist is not None:
         argv.extend(["--image-allowlist", str(image_allowlist)])
+    if auto_plan:
+        argv.append("--auto-plan")
+    if code_mode:
+        argv.append("--code-mode")
     return argv
 
 
@@ -621,11 +798,14 @@ def main():
     parser.add_argument("--initial-percept", type=Path, default=None)
     parser.add_argument("--step-state", type=Path, default=None)
     parser.add_argument("--image-allowlist", type=Path, default=None)
+    parser.add_argument("--auto-plan", action="store_true")
+    parser.add_argument("--code-mode", action="store_true")
     args = parser.parse_args()
     serve(DriverTools(args.session, args.addr, args.code, args.perception, args.preflight,
                       mission_log=args.mission_log, max_context=args.max_context,
                       context_file=args.context_file, initial_percept=args.initial_percept,
-                      step_state=args.step_state, image_allowlist=args.image_allowlist))
+                      step_state=args.step_state, image_allowlist=args.image_allowlist,
+                      auto_plan=args.auto_plan, code_mode=args.code_mode))
 
 
 if __name__ == "__main__":

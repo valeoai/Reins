@@ -205,6 +205,57 @@ def _apply_edits(m: textmap.TextMap, args: argparse.Namespace) -> None:
         m.say(args.say)
 
 
+def evaluate_frame(
+    frame_dir: str,
+    speed: Optional[float] = None,
+    ticks: int = 16,
+    mode: str = "auto",
+    shifts: Sequence[float] = (0.0, -0.5, 0.5),
+    step_m: float = 3.0,
+    overlay_mode: str = "auto",
+    cam: str = "CAM_FRONT",
+    overlay_out: Optional[str] = None,
+) -> Dict[str, object]:
+    """Pure-geometry candidate generator + check_plan + optional auto-overlay (called in-process by mcp_server)."""
+    m = textmap.load(frame_dir)
+    cur_v = float(m.data.get("speed_mps") or 6.0)
+    eff_speed = float(speed) if speed is not None else max(3.5, min(14.0, cur_v))
+    eff_ticks = max(2, int(ticks))
+    horizon = max(22.0, eff_speed * eff_ticks * 0.05 + 16.0)
+    cands = _build_candidates(m, mode, None, list(shifts) or [0.0], horizon_m=horizon, step_m=step_m)
+    evaluated: List[Tuple[str, str, List[List[float]]]] = []
+    for name, wps in cands.items():
+        chk = m.check_plan(wps, target_speed=eff_speed, ticks=eff_ticks)
+        evaluated.append((name, chk, wps))
+    evaluated.sort(key=_rank_key)
+
+    lines = [f"PLAN_CANDIDATES (auto v={eff_speed:.1f}m/s ticks={eff_ticks}; pick or refine):"]
+    for idx, (name, chk, wps) in enumerate(evaluated[:3]):
+        tag = "*" if idx == 0 else " "
+        lines.append(f"  {tag} {name}: {chk}")
+        if idx < 2:
+            lines.append(f"      wps={json.dumps(wps, separators=(',', ':'))}")
+
+    best_name, best_chk, _ = evaluated[0]
+    is_ok, min_edge, obj_gap, corr, r_min = _parse_check_metrics(best_chk)
+    lane_missing = not bool((m.data.get("lane") or {}).get("path"))
+    needs_overlay = (
+        overlay_mode == "always"
+        or (overlay_mode == "auto" and (not is_ok or min_edge < 0.50 or obj_gap < 1.0 or corr > 2.4 or r_min < 25.0 or lane_missing))
+    )
+    ov_path: Optional[str] = None
+    if needs_overlay and overlay_mode != "never":
+        top_plans = {name: wps for name, _, wps in evaluated[:3]}
+        try:
+            ov_path = m.overlay(cam, out=overlay_out, plans=top_plans)
+            lines.append(f"  OVERLAY: {os.path.basename(ov_path)} (in frames_dir — open in parallel with CAM_FRONT at MediaResolution=medium)")
+        except Exception:
+            ov_path = None
+    else:
+        lines.append(f"  OVERLAY: skipped (best={best_name} OK, safe margin)")
+    return {"lines": lines, "overlay_path": ov_path, "best_ok": is_ok, "best_name": best_name}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Fast pure-geometry plan evaluator over lib/textmap.py")
     p.add_argument("frame_dir", help="frames_dir from percept (or earlier map_*.json)")
@@ -252,6 +303,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     best_name, best_chk, _ = evaluated[0]
     is_ok, min_edge, obj_gap, corr, r_min = _parse_check_metrics(best_chk)
+    if ticks > 16 and (not is_ok or r_min < 25.0):
+        print(f"WARN_TICKS: reduce ticks to 14-16 for tight turn / warning (got ticks={ticks}, R_min={r_min:.1f}m)")
+    if r_min < 30.0 and speed * speed / max(r_min, 0.5) > 3.8:
+        safe_v = math.sqrt(3.5 * max(r_min, 1.0))
+        print(f"WARN_SPEED: lat accel too high at v={speed:.1f}m/s for R={r_min:.1f}m; reduce target_speed <= {safe_v:.1f}m/s")
     lane_missing = not bool((m.data.get("lane") or {}).get("path"))
     needs_overlay = (
         a.overlay == "always"
