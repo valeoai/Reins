@@ -25,10 +25,52 @@ def _out(name: str) -> str:
     return os.path.join(d, name)
 
 
+_GAMMA_22_LUT = np.array([round(255.0 * (i / 255.0) ** (1.0 / 2.2)) for i in range(256)], dtype=np.uint8)
+
+
+def _auto_lift_shadow(c: np.ndarray) -> np.ndarray:
+    """Auto-lift dark or deep-shadowed crops via luminance-only YCrCb CLAHE without washing out highlights."""
+    if c is None or c.size == 0 or c.ndim != 3 or c.shape[2] != 3:
+        return c
+    h, w = c.shape[:2]
+    step = 4 if min(h, w) >= 240 else 1
+    v = c[::step, ::step].max(axis=2)
+    valid = v[v > 5]
+    if valid.size < 32:
+        return c
+    med = float(np.median(valid))
+    is_dark = med < 55.0
+    is_hdr_shadow = (
+        not is_dark
+        and float(np.percentile(valid, 90)) >= 130.0
+        and float((valid < 45).mean()) >= 0.12
+        and float(np.percentile(valid, 15)) < 40.0
+    )
+    if not (is_dark or is_hdr_shadow):
+        return c
+    ycrcb = cv2.cvtColor(c, cv2.COLOR_BGR2YCrCb)
+    y_ch = ycrcb[..., 0]
+    tile = (4, 4) if min(h, w) < 240 else (8, 8)
+    y_gamma = _GAMMA_22_LUT[y_ch]
+    y_clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=tile).apply(y_gamma)
+    y_lifted = cv2.addWeighted(y_gamma, 0.5, y_clahe, 0.5, 0)
+    if is_dark:
+        ycrcb[..., 0] = np.maximum(y_ch, y_lifted)
+    else:
+        small = cv2.resize(y_ch, (max(4, w // 4), max(4, h // 4)), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (7, 7), 0)
+        y_blur = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+        diff = np.maximum(0, y_lifted.astype(np.int16) - y_ch.astype(np.int16))
+        w_q = np.clip((115 - y_blur.astype(np.int16)) * 256 // 80, 0, 256)
+        ycrcb[..., 0] = np.clip(y_ch.astype(np.int16) + ((diff * w_q) >> 8), 0, 255).astype(np.uint8)
+    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+
+
 def crop(frame_dir: str, cam: str, box: Tuple[float, float, float, float], scale: float = 4.0, brighten: float = 1.0,
          out: Optional[str] = None) -> Optional[str]:
     """box = (x0, y0, x1, y1) in pixels of <cam>_full.jpg. brighten > 1 stretches contrast (CLAHE),
-    for fog. Returns the PNG path, or None if the clamped box is empty."""
+    for fog; brighten == 1.0 auto-lifts dark or underpass-shadowed crops; brighten < 1.0 disables
+    brightening. Returns the PNG path, or None if the clamped box is empty."""
     if cv2 is None:
         raise ImportError("opencv-python (cv2) is required for zoom.crop()")
     if scale <= 0:
@@ -46,6 +88,8 @@ def crop(frame_dir: str, cam: str, box: Tuple[float, float, float, float], scale
         lab = cv2.cvtColor(c, cv2.COLOR_BGR2LAB)
         lab[..., 0] = cv2.createCLAHE(clipLimit=1.5 * brighten, tileGridSize=(4, 4)).apply(lab[..., 0])
         c = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    elif brighten == 1.0:
+        c = _auto_lift_shadow(c)
     c = cv2.resize(c, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     path = out or _out(f"zoom_{cam}.png")
     cv2.imwrite(path, c)

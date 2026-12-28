@@ -861,6 +861,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "curvature_cap_ticks": st.get("curvature_cap_ticks", 0),
                     "bev_offroad_m": st.get("bev_offroad_m"),
                     "planned_turn_deg": st.get("planned_turn_deg"),
+                    "rear_closing": st.get("rear_closing"),
                     "cruise_stall_ticks": st.get("cruise_stall_ticks", 0),
                     "planned_waypoints_ego": (
                         [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in getattr(self, "_tfv6_ego_wps", None)]
@@ -1685,6 +1686,11 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         state["last_brake_prob"] = float(resp.get("brake_prob", 0.0))
         state["max_speed_std"] = max(state["max_speed_std"], float(resp.get("speed_std_mps", 0.0)))
         state["max_route_spread"] = max(state["max_route_spread"], float(resp.get("route_spread_m", 0.0)))
+        state["rear_closing"] = tfv6_guard.find_rear_closing(
+            resp.get("boxes") or [],
+            float(e["speed"]),
+            ego_rear_m=float((getattr(self, "_ego_body", None) or {}).get("rear_m", 2.45)),
+        )
         return resp
 
     def _tfv6_step_reason(self, a: Dict[str, Any]) -> Optional[str]:
@@ -1865,6 +1871,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         telem["bev_offroad_m"] = round(float(st["bev_offroad_m"]), 2)
                     if st.get("planned_turn_deg") is not None:
                         telem["planned_turn_deg"] = round(float(st["planned_turn_deg"]), 1)
+                    if st.get("rear_closing") is not None:
+                        telem["rear_closing"] = st["rear_closing"]
                     if need_ttc_vet and st.get("ttc_detail"):
                         telem["uncertain_trigger"] = f"ttc_conflict: {st['ttc_detail']}"
                     elif need_bev_vet and st.get("bev_offroad_detail"):

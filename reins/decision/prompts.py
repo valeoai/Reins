@@ -121,6 +121,15 @@ def format_telemetry(telemetry: Mapping[str, Any]) -> str:
         parts.append(f"bev_offroad_at={float(telemetry['bev_offroad_m']):.1f}m")
     if telemetry.get("planned_turn_deg") is not None and float(telemetry["planned_turn_deg"]) >= 15.0:
         parts.append(f"planned_turn={float(telemetry['planned_turn_deg']):.0f}deg")
+    rc = telemetry.get("rear_closing")
+    if isinstance(rc, dict) and rc.get("gap_m") is not None:
+        left_part = f",left:{float(rc['left_m']):+.1f}m" if rc.get("left_m") is not None and abs(float(rc["left_m"])) >= 1.2 else ""
+        if rc.get("closing_mps") is not None:
+            parts.append(
+                f"rear_closing=gap:{float(rc['gap_m']):.1f}m,closing:+{float(rc['closing_mps']):.1f}m/s{left_part}"
+            )
+        else:
+            parts.append(f"rear_vehicle=gap:{float(rc['gap_m']):.1f}m{left_part}")
     if telemetry.get("uncertain_trigger"):
         parts.append(f"ensemble_note={telemetry['uncertain_trigger']}")
     if telemetry.get("stall_s") is not None and float(telemetry["stall_s"]) > 0.5:

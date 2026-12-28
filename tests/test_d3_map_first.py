@@ -741,8 +741,191 @@ def test_alpasim_decision_prompt_separates_handback_from_carla():
     assert "s1_plan_overlay.jpg" in alpa_blk
     assert ">= 1.5 s" in alpa_blk
     assert "dark shadow or underpass" in alpa_blk
+    assert "REAR:" in alpa_blk
     assert "s1_plan_overlay.jpg" in alpa_short
     assert "NEVER chain multi-turn" not in alpa_short
+
+
+def test_local_shadow_lift_underpass_night_and_sunlit(tmp_path):
+    import time
+    from reins import tfv6_guard
+    from reins.driver_lib import zoom
+    from reins.map_lib import textmap
+
+    # 1. Daytime overpass shadow: bright sky (V=220) + pitch-black road underpass (V=16) with dark car (V=28)
+    underpass = np.full((360, 640, 3), 150, dtype=np.uint8)
+    underpass[:120, :] = (230, 210, 190)          # bright sunlit sky
+    underpass[125:300, 120:520] = (16, 16, 16)    # pitch-black underpass interior
+    underpass[180:250, 270:370] = (28, 26, 26)    # dark car body hidden in overpass shadow
+    underpass[215:230, 285:315] = (32, 32, 48)    # dim red taillight inside shadow
+
+    lifted, mode = tfv6_guard.enhance_dark_or_shadow(underpass, region="road")
+    assert mode == "shadow"
+    # Car inside shadow must brighten substantially while bright sunlit sky stays untouched
+    car_before = float(underpass[180:250, 270:370].mean())
+    car_after = float(lifted[180:250, 270:370].mean())
+    sky_delta = float(np.abs(lifted[:80, :].astype(float) - underpass[:80, :].astype(float)).mean())
+    assert car_after - car_before >= 35.0, f"expected >=35 lift in shadow, got {car_before:.1f}->{car_after:.1f}"
+    assert sky_delta < 2.0, f"expected sky untouched, got mean delta {sky_delta:.2f}"
+    # Red channel dominance on dim taillight preserved (chrominance intact)
+    assert float(lifted[215:230, 285:315, 2].mean()) > float(lifted[215:230, 285:315, 0].mean()) + 5.0
+
+    # 2. Normal sunlit daytime scene: untouched (mode == "none")
+    sunlit = np.full((360, 640, 3), 110, dtype=np.uint8)
+    sunlit[:120, :] = (220, 200, 180)
+    sunlit[220:240, 300:320] = 20                 # tiny shadow (< 1% of road ROI)
+    same, mode_sun = tfv6_guard.enhance_dark_or_shadow(sunlit, region="road")
+    assert mode_sun == "none"
+    assert np.array_equal(same, sunlit)
+
+    # 3. Night scene: still uses global night gamma (mode == "night")
+    night = np.full((360, 640, 3), 24, dtype=np.uint8)
+    lit_night, mode_night = tfv6_guard.enhance_dark_or_shadow(night, region="road")
+    assert mode_night == "night"
+    assert float(lit_night.mean()) > 70.0
+
+    # 4. TextMap.overlay() and zoom.crop() automatically lift daytime underpass shadows at brighten=1.0
+    frames = tmp_path / "frames"
+    f0 = frames / "frame_00010"
+    f0.mkdir(parents=True)
+    cam_spec = {
+        "CAM_FRONT": {
+            "mount": {"x": 0.5, "y": 0.0, "z": 1.35, "yaw": 0.0, "pitch": 0.0, "roll": 0.0},
+            "intrinsics": {
+                "full_jpg": {"fx": 360.0, "fy": 360.0, "cx": 320.0, "cy": 180.0, "width": 640, "height": 360},
+                "jpg": {"fx": 360.0, "fy": 360.0, "cx": 320.0, "cy": 180.0, "width": 640, "height": 360},
+            },
+        }
+    }
+    (frames / "cameras.json").write_text(json.dumps({"cameras": cam_spec}))
+    cv2.imwrite(str(f0 / "CAM_FRONT_full.jpg"), underpass)
+    tm = textmap.TextMap({"step": 10, "speed_mps": 8.0, "objects": [], "lane": {}, "cuts": [], "route": []}, frame_dir=str(f0))
+    ov_path = tm.overlay("CAM_FRONT", out=str(tmp_path / "ov.png"), brighten=1.0)
+    ov_img = cv2.imread(ov_path)
+    assert float(ov_img[180:250, 270:370].mean()) - car_before >= 35.0
+    assert float(np.abs(ov_img[:80, :].astype(float) - underpass[:80, :].astype(float)).mean()) < 4.0
+
+    z_path = zoom.crop(str(f0), "CAM_FRONT", (100, 60, 520, 300), scale=1.0, brighten=1.0, out=str(tmp_path / "z.png"))
+    z_img = cv2.imread(z_path)
+    assert float(z_img[120:190, 170:270].mean()) - car_before >= 30.0
+    # brighten=0.0 disables auto-lift cleanly
+    z_off = zoom.crop(str(f0), "CAM_FRONT", (100, 60, 520, 300), scale=1.0, brighten=0.0, out=str(tmp_path / "z0.png"))
+    z0_img = cv2.imread(z_off)
+    assert abs(float(z0_img[120:190, 170:270].mean()) - car_before) < 6.0
+
+    # 5. Zero-GPU CPU latency stays fast even at 1600x900
+    hd = cv2.resize(underpass, (1600, 900))
+    t0 = time.monotonic()
+    _, m_hd = tfv6_guard.enhance_dark_or_shadow(hd, region="road")
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    assert m_hd == "shadow" and dt_ms < 200.0
+
+
+def test_rear_closing_telemetry_pipeline(tmp_path):
+    from reins import decision, hpc_relay, map_builder, tfv6_guard
+    from reins.decision.agy_decision import _build_prompt
+    from reins.decision.prompts import format_telemetry
+    from reins.map_lib import textmap
+
+    # 1. find_rear_closing catches fast overtaking rear car, ignores oncoming & ahead & slow
+    boxes = [
+        {"class": "vehicle", "fwd": 12.0, "left": 0.0, "speed_mps": 20.0, "yaw_rel_deg": 0.0, "length_m": 4.5},
+        {"class": "vehicle", "fwd": -14.0, "left": 2.4, "speed_mps": 14.0, "yaw_rel_deg": 175.0, "length_m": 4.5},  # opposite dir
+        {"class": "vehicle", "fwd": -15.0, "left": 0.2, "speed_mps": 6.0, "yaw_rel_deg": 0.0, "length_m": 4.5},     # slower
+        {"class": "vehicle", "fwd": -16.0, "left": 2.5, "speed_mps": 14.5, "yaw_rel_deg": 10.0, "length_m": 4.4},   # overtaking VW Golf
+    ]
+    rc = tfv6_guard.find_rear_closing(boxes, ego_speed_mps=8.0, ego_rear_m=2.45)
+    assert rc is not None
+    assert rc["gap_m"] == pytest.approx(11.3, abs=0.2)
+    assert rc["closing_mps"] == pytest.approx(6.3, abs=0.2)
+    assert rc["left_m"] == 2.5
+
+    # 2. RearTracker catches wider overtaking flank (|left| <= 3.5m) + look-1 proximity & known-speed alerts
+    rt = map_builder.RearTracker(ego_rear_m=2.5)
+    # Look-1 close rear vehicle with unknown speed (gap = 12 - 2.5 - 2.2 = 7.3m <= 12m)
+    a1 = rt.update([{"id": "c4", "cls": "vehicle", "fwd": -12.0, "left": 2.6, "length_m": 4.4, "speed_mps": None}], t=1.0, ego_speed=7.5)
+    assert len(a1) == 1 and a1[0]["gap_m"] == 7.3 and a1[0]["left_m"] == 2.6 and a1[0]["closing_mps"] is None
+    assert rt.latest_closing(now_t=2.5) is not None
+    assert rt.latest_closing(now_t=6.0) is None   # stale after 4.0 s
+
+    # Look-1 known-speed fast-closing vehicle emits closing_mps + ttc_s immediately
+    rt2 = map_builder.RearTracker(ego_rear_m=2.5)
+    a_known = rt2.update([{"id": "c7", "cls": "vehicle", "fwd": -20.0, "left": 2.4, "length_m": 4.4, "speed_mps": 15.0, "yaw_rel_deg": 5.0}], t=2.0, ego_speed=8.0)
+    assert len(a_known) == 1 and a_known[0]["closing_mps"] >= 6.5 and a_known[0]["left_m"] == 2.4
+
+    # 3. TextMap renders both proximity-only and measured rear alerts cleanly (full + delta save)
+    m_prox = {"step": 10, "speed_mps": 7.5, "objects": [], "lane": {}, "cuts": [], "rear_alerts": a1}
+    txt_prox = "\n".join(textmap.render(m_prox))
+    assert "REAR: c4 gap 7.3m behind, left +2.6m (speed unmeasured)" in txt_prox
+    m_meas = {"step": 11, "speed_mps": 8.0, "objects": [], "lane": {}, "cuts": [], "rear_alerts": a_known}
+    txt_meas = "\n".join(textmap.render(m_meas))
+    assert "REAR: c7 gap 15.3m, left +2.4m, closing +" in txt_meas
+
+    # 4. format_telemetry & agy_decision prompt include rear_closing only when present
+    assert "rear_closing" not in format_telemetry({"speed_mps": 8.0})
+    ctx = format_telemetry({"speed_mps": 8.0, "rear_closing": rc})
+    assert "rear_closing=gap:11.4m,closing:+6.3m/s,left:+2.5m" in ctx
+    req_with = decision.DecisionRequest(images=[], context_text=ctx, questions=decision.prompts.DRIVING_WATCHDOG_QUESTIONS)
+    req_without = decision.DecisionRequest(images=[], context_text="ego_speed=8.0m/s", questions=decision.prompts.DRIVING_WATCHDOG_QUESTIONS)
+    assert "REAR TRAFFIC NOTE" in _build_prompt(req_with, [])
+    assert "REAR TRAFFIC NOTE" not in _build_prompt(req_without, [])
+
+    # 5. Relay forwards rear_closing from MapBuilder.rear_tracker into S1.5 request_decision telemetry
+    fdir = tmp_path / "frames" / "frame_00020"
+    fdir.mkdir(parents=True)
+    (fdir / "CAM_FRONT.jpg").write_bytes(b"\xff\xd8front")
+
+    class FakeRemoteRear:
+        name = "sess_rear"
+        retries = 0
+        session = tmp_path
+
+        def run(self, what, *args, stdin=""):
+            req = json.loads(stdin)
+            return {
+                "daemon_s": 0.5,
+                "reply": {
+                    "ok": True,
+                    "frames_dir": "/remote/sess_rear/frames/frame_00020",
+                    "files": ["CAM_FRONT.jpg"],
+                    "observe": {"step": 20, "sim_time": 2.5, "ego": {"speed_mps": 7.5}, "nav": {}},
+                    "status": {"step": 20, "sim_time": 2.5, "speed_mps": 7.5},
+                    "result": {
+                        "reason": "ticks",
+                        "ticks_advanced": req["max_ticks"],
+                        "tfv6_cruise": {
+                            "replan_calls": 10,
+                            "min_speed_mps": 7.0,
+                            "max_speed_mps": 7.5,
+                            "last_target_speed_mps": 7.5,
+                        },
+                    },
+                },
+            }
+
+    seen_telem = []
+    fake_map_layer = types.SimpleNamespace(
+        builder=types.SimpleNamespace(rear_tracker=rt),
+        before_ask=lambda req: None,
+        after_ask=lambda req, rep: (rep, 0.0),
+    )
+    log_io = (tmp_path / "relay_rear.jsonl").open("w")
+    relay = hpc_relay.Relay(
+        FakeRemoteRear(), "/remote/sess_rear", 0, log_io, map_layer=fake_map_layer,
+        decision_addr="127.0.0.1:8786", guard_mode="decision", benchmark="alpasim",
+    )
+    def fake_req_dec(addr, front, back, telem, **kw):
+        seen_telem.append(dict(telem))
+        return {"ok": True, "action": "keep", "trigger": "", "detail": "ok"}
+
+    with mock.patch("reins.tfv6_guard.request_decision", side_effect=fake_req_dec):
+        relay.ask({"cmd": "flexfuser_cruise", "max_ticks": 40, "why": "cruise"})
+    relay.server.close()
+    log_io.close()
+    assert len(seen_telem) == 1
+    assert seen_telem[0].get("rear_closing", {}).get("gap_m") == 7.3
+    assert seen_telem[0].get("rear_closing", {}).get("left_m") == 2.6
+
 
 
 

@@ -370,7 +370,9 @@ def _guarded_cruise_block(guard_mode: str, *, alpasim: bool = False, map_first: 
             "`flexfuser_cruise` after a single 0.5–1.0 s burst while a conflict is still unfolding (e.g., a cutting-in "
             "or braking vehicle still `< 1.5 s` / `< 10 m` ahead, a tight parked-car/oncoming corridor not yet passed, "
             "or a turn/ramp not yet straightened out). Keep driving smoothly with Map-First `apply_plan(..., map=...)` "
-            "until the hazard is completely resolved, then hand back to `flexfuser_cruise(max_ticks=1800, percept=true)`."
+            "until the hazard is completely resolved, then hand back to `flexfuser_cruise(max_ticks=1800, percept=true)`. "
+            "If `REAR:` flags a close or fast-closing vehicle behind/flanking you, maintain lane-appropriate speed and "
+            "keep slight right-of-center clearance rather than braking sharply or crawling into its overtaking path."
         )
     else:
         s2_verify_rule = (

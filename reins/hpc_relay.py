@@ -515,6 +515,16 @@ class Relay:
                 telem["bev_offroad_m"] = round(float(tc["bev_offroad_m"]), 2)
             if tc.get("planned_turn_deg") is not None:
                 telem["planned_turn_deg"] = round(float(tc["planned_turn_deg"]), 1)
+            rear_cl = tc.get("rear_closing")
+            if not isinstance(rear_cl, dict) and self.map_layer is not None:
+                rt = getattr(self.map_layer.builder, "rear_tracker", None)
+                if rt is not None and hasattr(rt, "latest_closing"):
+                    sim_t = float(obs.get("sim_time") if obs.get("sim_time") is not None else (st_d.get("sim_time") or 0.0))
+                    cand = rt.latest_closing(sim_t)
+                    if isinstance(cand, dict) and cand.get("gap_m") is not None:
+                        rear_cl = cand
+            if isinstance(rear_cl, dict) and rear_cl.get("gap_m") is not None:
+                telem["rear_closing"] = rear_cl
             if is_soft_vet and tc.get("trigger_detail"):
                 telem["uncertain_trigger"] = f"{tc.get('trigger', reason)}: {tc['trigger_detail']}"
 

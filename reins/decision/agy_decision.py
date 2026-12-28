@@ -75,6 +75,12 @@ def _build_prompt(req: DecisionRequest, image_paths: List[tuple[str, Path, str]]
     if req.context_text:
         lines.append("")
         lines.append(req.context_text)
+        if "rear_closing=" in req.context_text or "rear_vehicle=" in req.context_text:
+            lines.append(
+                "REAR TRAFFIC NOTE: A vehicle is close or closing fast behind ego (verify REAR cameras). "
+                "Do NOT choose `cautious_autopilot` merely to slow down in front of a fast-closing rear "
+                "vehicle on an open lane; only slow/wake if a forward hazard or off-road risk requires it."
+            )
     lines.append("")
     lines.append("Answer every question below with calibrated probabilities in [0.0, 1.0] (0.0 = definitely false, 1.0 = definitely true):")
     for qid, spec in req.questions.items():

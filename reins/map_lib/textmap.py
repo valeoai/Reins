@@ -749,6 +749,61 @@ def _class(cls: str) -> str:
     return c
 
 
+def _format_rear_alert(ra: Dict[str, Any], *, short: bool = False) -> str:
+    left_s = ""
+    if ra.get("left_m") is not None and abs(float(ra["left_m"])) >= 1.2:
+        left_s = f", left {float(ra['left_m']):+.1f}m"
+    if ra.get("closing_mps") is None:
+        tail = " — check REAR cams before slowing" if not short else ""
+        return f"REAR: {ra['id']} gap {float(ra['gap_m']):.1f}m behind{left_s} (speed unmeasured){tail}"
+    if short:
+        return (f"REAR: {ra['id']} gap {float(ra['gap_m']):.1f}m{left_s}, "
+                f"closing +{float(ra['closing_mps']):.1f}m/s (TTC {float(ra['ttc_s']):.1f}s)")
+    return (f"REAR: {ra['id']} gap {float(ra['gap_m']):.1f}m{left_s}, closing +{float(ra['closing_mps']):.1f}m/s "
+            f"(~{float(ra['speed_mps']):.1f}m/s, TTC {float(ra['ttc_s']):.1f}s) — do not brake needlessly or crawl")
+
+
+_GAMMA_22_LUT = np.array([round(255.0 * (i / 255.0) ** (1.0 / 2.2)) for i in range(256)], dtype=np.uint8)
+
+
+def _auto_enhance_image(img: np.ndarray) -> np.ndarray:
+    """Auto-brighten dark/night scenes and apply luminance-only local shadow-lift (YCrCb CLAHE)
+    for daytime underpasses/tunnels without overexposing bright sky or altering colors."""
+    import cv2
+
+    if img is None or img.size == 0:
+        return img
+    h, w = img.shape[:2]
+    step = 4 if min(h, w) >= 240 else 1
+    sub = img[::step, ::step]
+    v_sub = sub.max(axis=2) if sub.ndim == 3 else sub
+    valid = v_sub[v_sub > 5]
+    if not valid.size:
+        return img
+    if float(np.median(valid)) < 55.0:
+        return cv2.LUT(cv2.GaussianBlur(img, (3, 3), 0), _GAMMA_22_LUT)
+    if img.ndim != 3 or img.shape[2] != 3 or float(np.percentile(valid, 90)) < 130.0:
+        return img
+    sh, sw = v_sub.shape[:2]
+    roi = v_sub[int(0.30 * sh):int(0.85 * sh), int(0.10 * sw):int(0.90 * sw)]
+    roi_valid = roi[roi > 5]
+    if roi_valid.size < 32 or float((roi_valid < 45).mean()) < 0.12 or float(np.percentile(roi_valid, 15)) >= 40.0:
+        return img
+    ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+    y_ch = ycrcb[..., 0]
+    tile = (4, 4) if min(h, w) < 240 else (8, 8)
+    y_gamma = _GAMMA_22_LUT[y_ch]
+    y_clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=tile).apply(y_gamma)
+    y_lifted = cv2.addWeighted(y_gamma, 0.5, y_clahe, 0.5, 0)
+    small = cv2.resize(y_ch, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (11, 11), 0)
+    y_blur = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+    diff = np.maximum(0, y_lifted.astype(np.int16) - y_ch.astype(np.int16))
+    w_q = np.clip((115 - y_blur.astype(np.int16)) * 256 // 80, 0, 256)
+    ycrcb[..., 0] = np.clip(y_ch.astype(np.int16) + ((diff * w_q) >> 8), 0, 255).astype(np.uint8)
+    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+
+
 def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
     """The whole map as lines of text. fmt: lanes | cuts | ascii, or several joined with '+'."""
     fmt = fmt or m.get("format") or "lanes"
@@ -776,8 +831,7 @@ def render(m: Dict, fmt: Optional[str] = None) -> List[str]:
                     + (f"; next: {nc['command']} in {nc['distance_m']:.0f} m" if nc else ""))
     if m.get("rear_alerts"):
         for ra in m["rear_alerts"]:
-            rows.append(f"REAR: {ra['id']} gap {ra['gap_m']:.1f}m, closing +{ra['closing_mps']:.1f}m/s "
-                        f"(~{ra['speed_mps']:.1f}m/s, TTC {ra['ttc_s']:.1f}s) — do not brake needlessly or crawl")
+            rows.append(_format_rear_alert(ra))
     zones = zone_lines(m)
     rows += zones
     if zones:
@@ -1181,11 +1235,8 @@ class TextMap:
         if img is None:
             raise FileNotFoundError(f"no {cam}_full.jpg in {self.frame_dir}")
         if brighten == 1.0:
-            v_chan = img.max(axis=2) if img.ndim == 3 else img
-            valid = v_chan[v_chan > 5]
-            if valid.size and float(np.median(valid)) < 55.0:
-                brighten = 2.2
-        if brighten > 1.0:
+            img = _auto_enhance_image(img)
+        elif brighten > 1.0:
             img = (255.0 * (cv2.GaussianBlur(img, (3, 3), 0) / 255.0) ** (1.0 / brighten)).astype(np.uint8)
 
         def px(f, l, up=0.0):
@@ -1300,7 +1351,7 @@ class TextMap:
             out += [x for x in (off_route_line(self.data), light_doubt(self.data)) if x]
             if self.data.get("rear_alerts"):
                 for ra in self.data["rear_alerts"]:
-                    out.append(f"REAR: {ra['id']} gap {ra['gap_m']:.1f}m, closing +{ra['closing_mps']:.1f}m/s (TTC {ra['ttc_s']:.1f}s)")
+                    out.append(_format_rear_alert(ra, short=True))
             edits = self.data.get("edits") or []
             if any(e.startswith("lanes:") for e in edits):
                 out += road_lines(self.data) + lane_lines(self.data)

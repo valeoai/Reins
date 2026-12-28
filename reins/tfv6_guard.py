@@ -651,6 +651,132 @@ def request_flexfuser_plan(
     return out
 
 
+_REAR_CLOSING_CLASSES = frozenset({
+    "vehicle", "car", "truck", "bus", "van", "biker", "bicycle", "motorcycle",
+    "special", "emergency", "emergency_vehicle",
+})
+
+
+def find_rear_closing(
+    boxes: Sequence[Dict[str, Any]],
+    ego_speed_mps: float,
+    ego_rear_m: float = 2.45,
+    *,
+    max_gap_m: float = 35.0,
+    max_abs_left_m: float = 3.5,
+    min_closing_mps: float = 1.5,
+) -> Optional[Dict[str, Any]]:
+    """Return the most urgent fast-closing vehicle/biker behind ego from S1 perception boxes, or None.
+
+    Zero-GPU helper reusing boxes already returned by `/plan` (works immediately for 360° TFv6 and
+    any rear/flank boxes from FlexFuser). Filters out opposite-direction traffic (`|yaw_rel| > 65 deg`).
+    """
+    best: Optional[Dict[str, Any]] = None
+    best_ttc = float("inf")
+    ego_spd = float(ego_speed_mps)
+    for b in boxes or ():
+        cls = str(b.get("class") or b.get("cls") or "").lower()
+        if cls not in _REAR_CLOSING_CLASSES:
+            continue
+        try:
+            fwd = float(b["fwd"])
+            left = float(b["left"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if fwd >= -1.0 or abs(left) > float(max_abs_left_m):
+            continue
+        raw_spd = b.get("speed_mps")
+        if raw_spd is None:
+            continue
+        spd = float(raw_spd)
+        yaw_deg = b.get("yaw_rel_deg")
+        if yaw_deg is not None:
+            # Wrap into [-180, 180] and require roughly same travel direction as ego.
+            yd = ((float(yaw_deg) + 180.0) % 360.0) - 180.0
+            if abs(yd) > 65.0:
+                continue
+            along_spd = spd * math.cos(math.radians(yd))
+        else:
+            along_spd = spd
+        closing = along_spd - ego_spd
+        length_m = float(b.get("length_m") or 4.5)
+        gap = max(0.0, -fwd - float(ego_rear_m) - 0.5 * length_m)
+        if not ((closing >= float(min_closing_mps) and gap <= float(max_gap_m))
+                or (closing >= 0.5 and gap <= 12.0)):
+            continue
+        ttc = gap / max(closing, 0.1)
+        if ttc < best_ttc:
+            best_ttc = ttc
+            best = {
+                "gap_m": round(gap, 1),
+                "closing_mps": round(closing, 1),
+                "speed_mps": round(spd, 1),
+                "left_m": round(left, 1),
+                "ttc_s": round(ttc, 1),
+            }
+    return best
+
+
+_GAMMA_22_LUT = np.array([round(255.0 * (i / 255.0) ** (1.0 / 2.2)) for i in range(256)], dtype=np.uint8)
+
+
+def enhance_dark_or_shadow(img: np.ndarray, *, region: str = "road") -> Tuple[np.ndarray, str]:
+    """Zero-GPU auto-brightening for night frames AND daytime underpass/tunnel cast shadows.
+
+    - Night / uniformly dark frames (`median(valid) < 55`): global gamma 2.2 (unchanged).
+    - Daytime high-contrast shadow (`p90 >= 130` and deep shadow pocket in the road-ahead band):
+      luminance-only YCrCb gamma + local CLAHE blended smoothly onto dark pixels only
+      (`Y_blur < 115`), leaving bright sky/sunlit road and chrominance (lights/stripes) untouched.
+    - Well-lit uniform frames: returned unmodified (`mode="none"`) in ~5 ms on 1600x900 CPU.
+    """
+    import cv2
+
+    if img is None or img.size == 0:
+        return img, "none"
+    h, w = img.shape[:2]
+    step = 4 if min(h, w) >= 240 else 1
+    sub = img[::step, ::step]
+    v_sub = sub.max(axis=2) if sub.ndim == 3 else sub
+    valid = v_sub[v_sub > 5]
+    if not valid.size:
+        return img, "none"
+    med = float(np.median(valid))
+    if med < 55.0:
+        return cv2.LUT(cv2.GaussianBlur(img, (3, 3), 0), _GAMMA_22_LUT), "night"
+
+    if img.ndim != 3 or img.shape[2] != 3:
+        return img, "none"
+    if float(np.percentile(valid, 90)) < 130.0:
+        return img, "none"
+    sh, sw = v_sub.shape[:2]
+    if region == "road":
+        roi = v_sub[int(0.30 * sh):int(0.85 * sh), int(0.10 * sw):int(0.90 * sw)]
+    else:
+        roi = v_sub
+    roi_valid = roi[roi > 5]
+    if roi_valid.size < 32:
+        return img, "none"
+    shadow_frac = float((roi_valid < 45).mean())
+    if shadow_frac < 0.12 or float(np.percentile(roi_valid, 15)) >= 40.0:
+        return img, "none"
+
+    ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
+    y_ch = ycrcb[..., 0]
+    tile = (4, 4) if min(h, w) < 240 else (8, 8)
+    # Lift deep shadows with gamma 2.2 LUT first, then run local CLAHE on the lifted luminance
+    # so dark underpass details expand cleanly without fighting a crushed [0..30] histogram.
+    y_gamma = _GAMMA_22_LUT[y_ch]
+    y_clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=tile).apply(y_gamma)
+    y_lifted = cv2.addWeighted(y_gamma, 0.5, y_clahe, 0.5, 0)
+    small = cv2.resize(y_ch, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (11, 11), 0)
+    y_blur = cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+    diff = np.maximum(0, y_lifted.astype(np.int16) - y_ch.astype(np.int16))
+    w_q = np.clip((115 - y_blur.astype(np.int16)) * 256 // 80, 0, 256)
+    ycrcb[..., 0] = np.clip(y_ch.astype(np.int16) + ((diff * w_q) >> 8), 0, 255).astype(np.uint8)
+    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR), "shadow"
+
+
 def _resample_polyline(pts: np.ndarray, step_m: float = 0.5, max_arc_m: float = 28.0) -> Tuple[np.ndarray, np.ndarray]:
     """Uniformly resample a 2D ego-frame polyline `[fwd, left]` and return `(points, unit_tangents)`."""
     arr = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
@@ -721,11 +847,8 @@ def render_s1_plan_overlay(
     if img is None:
         return None
 
-    # Auto-brighten dark/night scenes (same threshold as TextMap.overlay()) so curbs stay crisp.
-    v_chan = img.max(axis=2) if img.ndim == 3 else img
-    valid = v_chan[v_chan > 5]
-    if valid.size and float(np.median(valid)) < 55.0:
-        img = (255.0 * (cv2.GaussianBlur(img, (3, 3), 0) / 255.0) ** (1.0 / 2.2)).astype(np.uint8)
+    # Auto-brighten dark/night scenes and lift deep daytime overpass/tunnel shadows so curbs & cars stay crisp.
+    img, _ = enhance_dark_or_shadow(img, region="road")
 
     h, w = img.shape[:2]
     sx = w / float(cam.width) if cam.width > 0 else 1.0

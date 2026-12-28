@@ -456,18 +456,42 @@ def flexfuser_edge_warn(s: Dict, ego: Dict[str, float]) -> Optional[str]:
 class RearTracker:
     """Lightweight multi-look rear-follower closing-speed tracker (for AlpaSim / non-TFv6 sessions)."""
 
+    MAX_ABS_LEFT_M = 3.5
+    PROXIMITY_GAP_M = 12.0
+
     def __init__(self, ego_rear_m: float) -> None:
         self.ego_rear_m = float(ego_rear_m)
         self._tracks: List[Dict[str, Any]] = []   # {"t", "gap", "left", "hits", "closing"}
+        self.last_alerts: List[Dict[str, Any]] = []
+        self.last_t: float = -1e9
+
+    def latest_closing(self, now_t: float, max_age_s: float = 4.0) -> Optional[Dict[str, Any]]:
+        """Return the most urgent recent rear alert for System-1.5 telemetry carryover, or None."""
+        if not self.last_alerts:
+            return None
+        age = float(now_t) - self.last_t
+        if age < -0.5 or age > float(max_age_s):
+            return None
+        top = self.last_alerts[0]
+        return {
+            "gap_m": top["gap_m"],
+            "closing_mps": top.get("closing_mps"),
+            "speed_mps": top.get("speed_mps"),
+            "left_m": top.get("left_m", 0.0),
+            "ttc_s": top.get("ttc_s"),
+        }
+
+    @staticmethod
+    def _same_direction_cos(o: Dict[str, Any]) -> Optional[float]:
+        yaw = o.get("yaw_rel_deg")
+        if yaw is None:
+            return 1.0
+        yd = ((float(yaw) + 180.0) % 360.0) - 180.0
+        if abs(yd) > 65.0:
+            return None
+        return math.cos(math.radians(yd))
 
     def update(self, objs: List[Dict[str, Any]], t: float, ego_speed: float) -> List[Dict[str, Any]]:
-        if t <= 0.0 and not self._tracks:
-            # Initialize on first look
-            for o in objs:
-                if o.get("cls") in ("vehicle", "biker", "special") and float(o["fwd"]) < -1.0 and abs(float(o["left"])) <= 2.2:
-                    gap = max(0.0, -float(o["fwd"]) - self.ego_rear_m - 0.5 * float(o.get("length_m", 4.5)))
-                    self._tracks.append({"t": t, "gap": gap, "left": float(o["left"]), "hits": 1, "closing": 0.0})
-            return []
         alive = [tr for tr in self._tracks if 0.0 < (t - tr["t"]) <= 3.5]
         new_tracks: List[Dict[str, Any]] = []
         used: set = set()
@@ -476,7 +500,10 @@ class RearTracker:
             if o.get("cls") not in ("vehicle", "biker", "special"):
                 continue
             fwd, left = float(o["fwd"]), float(o["left"])
-            if fwd >= -1.0 or abs(left) > 2.2:
+            if fwd >= -1.0 or abs(left) > self.MAX_ABS_LEFT_M:
+                continue
+            cos_yaw = self._same_direction_cos(o)
+            if cos_yaw is None:
                 continue
             gap = max(0.0, -fwd - self.ego_rear_m - 0.5 * float(o.get("length_m", 4.5)))
             best_i, best_cost = None, 1e9
@@ -488,7 +515,7 @@ class RearTracker:
                     continue
                 closing = (tr["gap"] - gap) / dt
                 dl = abs(left - tr["left"])
-                if dl <= 2.0 and -15.0 <= closing <= 35.0:
+                if dl <= 2.2 and -15.0 <= closing <= 35.0:
                     cost = dl + 0.15 * abs(closing - tr["closing"])
                     if cost < best_cost:
                         best_cost, best_i = cost, i
@@ -504,17 +531,32 @@ class RearTracker:
                     o["speed_mps"] = _r(est_v, 1)
                 if (closing >= 1.5 and gap < 40.0 and (hits >= 2 or gap < 14.0)) or (closing >= 0.5 and gap < 12.0):
                     ttc = gap / max(closing, 0.1)
-                    alerts.append({"id": o["id"], "gap_m": _r(gap, 1), "closing_mps": _r(closing, 1),
-                                   "speed_mps": _r(est_v, 1), "ttc_s": _r(ttc, 1)})
+                    alerts.append({"id": o["id"], "gap_m": _r(gap, 1), "left_m": _r(left, 1),
+                                   "closing_mps": _r(closing, 1), "speed_mps": _r(est_v, 1), "ttc_s": _r(ttc, 1)})
             else:
-                new_tracks.append({"t": t, "gap": gap, "left": left, "hits": 1, "closing": 0.0})
+                # First look for this rear actor: use known speed if present, else flag close proximity (<= 12 m).
+                known_spd = o.get("speed_mps")
+                closing0 = 0.0
+                if known_spd is not None:
+                    spd_f = float(known_spd)
+                    closing0 = spd_f * cos_yaw - float(ego_speed)
+                    if (closing0 >= 1.5 and gap < 40.0) or (closing0 >= 0.5 and gap < 12.0):
+                        ttc = gap / max(closing0, 0.1)
+                        alerts.append({"id": o["id"], "gap_m": _r(gap, 1), "left_m": _r(left, 1),
+                                       "closing_mps": _r(closing0, 1), "speed_mps": _r(spd_f, 1), "ttc_s": _r(ttc, 1)})
+                elif gap <= self.PROXIMITY_GAP_M:
+                    alerts.append({"id": o["id"], "gap_m": _r(gap, 1), "left_m": _r(left, 1),
+                                   "closing_mps": None, "speed_mps": None, "ttc_s": None})
+                new_tracks.append({"t": t, "gap": gap, "left": left, "hits": 1, "closing": closing0})
         # Coast unmatched tracks for 1 look (dt <= 2.2 s) to survive momentary occlusion/edge clip
         for i, tr in enumerate(alive):
             if i not in used and (t - tr["t"]) <= 2.2:
                 new_tracks.append(tr)
         self._tracks = new_tracks
-        alerts.sort(key=lambda a: a["ttc_s"])
-        return alerts[:2]
+        alerts.sort(key=lambda a: (0, a["ttc_s"]) if a.get("ttc_s") is not None else (1, a["gap_m"]))
+        self.last_alerts = alerts[:2]
+        self.last_t = float(t)
+        return self.last_alerts
 
 
 def flexfuser_grid(s: Dict) -> Dict:

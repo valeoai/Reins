@@ -697,6 +697,11 @@ def make_agent_class():
             state["last_brake_prob"] = float(resp.get("brake_prob", 0.0))
             state["max_speed_std"] = max(state["max_speed_std"], float(resp.get("speed_std_mps", 0.0)))
             state["max_route_spread"] = max(state["max_route_spread"], float(resp.get("route_spread_m", 0.0)))
+            state["rear_closing"] = tfv6_guard.find_rear_closing(
+                resp.get("boxes") or [],
+                float(e["speed"]),
+                ego_rear_m=float((getattr(self, "_ego_body", None) or {}).get("rear_m", 2.45)),
+            )
             return resp
 
         def _advance_reason(self):
