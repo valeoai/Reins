@@ -223,8 +223,8 @@ def poses_along(path: np.ndarray, s: np.ndarray, speed: float = 0.0, start_tan: 
     return np.column_stack([np.interp(s, along, xy[:, 0]), np.interp(s, along, xy[:, 1]), np.interp(s, along, yaw)])
 
 
-def raw_poses(v0: float, steer: float, throttle: float, brake: float) -> np.ndarray:
-    """A kinematic-bicycle roll-out of set_control (steer + = right, as CARLA)."""
+def raw_poses(v0: float, steer: float, throttle: float, brake: float, reverse: bool = False) -> np.ndarray:
+    """A kinematic-bicycle roll-out of set_control (steer + = right, as CARLA; reverse backs out cleanly)."""
     vals = (float(v0), float(steer), float(throttle), float(brake))
     if not all(math.isfinite(val) for val in vals):
         raise ValueError(f"raw_poses: inputs must be finite, got {vals}")
@@ -232,13 +232,14 @@ def raw_poses(v0: float, steer: float, throttle: float, brake: float) -> np.ndar
     steer = float(np.clip(steer, -1.0, 1.0))
     throttle = float(np.clip(throttle, 0.0, 1.0))
     brake = float(np.clip(brake, 0.0, 1.0))
+    sgn = -1.0 if reverse else 1.0
     x = y = yaw = 0.0
     v, out = max(v0, 0.0), []
     k = -math.tan(steer * MAX_STEER_RAD) / WHEELBASE_M
     for _ in range(HORIZON):
         v = max(v + (3.0 * throttle - 8.0 * brake) * STEP_S, 0.0)
-        yaw += v * k * STEP_S
-        x, y = x + v * math.cos(yaw) * STEP_S, y + v * math.sin(yaw) * STEP_S
+        yaw += sgn * v * k * STEP_S
+        x, y = x + sgn * v * math.cos(yaw) * STEP_S, y + sgn * v * math.sin(yaw) * STEP_S
         out.append((x, y, yaw))
     return np.asarray(out)
 
