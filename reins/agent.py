@@ -497,7 +497,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._lidar_buf.push(l1, l2, rads, self._ego["speed"], self._ego["yaw"], self._sim_time)
         if self._ego is not None:
             if self._tfv6_route_planner is not None:
-                self._tfv6_route_planner.update((self._ego["x"], self._ego["y"]))
+                self._tfv6_route_planner.update((self._ego["x"], self._ego["y"]), ego_yaw_deg=self._ego["yaw"])
             if self._tfv6_ctrl is not None:
                 self._tfv6_ctrl.update_ego_motion(self._ego["speed"], self._ego["yaw"], self._sim_time)
         self._last_t = self._sim_time
@@ -773,6 +773,17 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._track_pose = {"x": e["x"], "y": e["y"], "yaw": e["yaw"]} if self._dead_reckon_plan else None
             ts = cmd.get("target_speed")
             self._plan_speed = None if ts is None else float(ts)
+            if self._tfv6_guard_mode == "decision":
+                dcfg = tfv6_guard.DECISION_GUARD_CFG
+                fast_spd = float(dcfg.get("plan_fast_speed_mps", 8.0))
+                ref_spd = self._plan_speed if self._plan_speed is not None else float(e.get("speed", 0.0))
+                cap = int(dcfg.get("plan_max_ticks_fast", 25) if ref_spd >= fast_spd else dcfg.get("plan_max_ticks", 40))
+                if cap > 0 and ticks > cap:
+                    self._next_notices.append(
+                        f"apply_plan horizon capped from {ticks} to {cap} ticks ({cap / 20.0:.2f}s) in decision mode "
+                        "so perception refreshes frequently; hand back to tfv6_cruise once the obstacle is cleared"
+                    )
+                    ticks = cap
             if self._plan_speed is not None:
                 eff = float(self.pid.cruise_target(min(max(self._plan_speed, 0.0), self.pid.max_speed)))
                 if abs(eff - min(max(self._plan_speed, 0.0), self.pid.max_speed)) > 0.05:
@@ -1092,16 +1103,20 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 return "raw_guard:off_route_reverse"
             return None
 
-        # 2. 5 Hz moving-actor TTC abort during open-loop `apply_plan` (protects two-way overtakes against oncoming cars).
-        if (
-            self._mode == "plan"
-            and self._plan_world is not None
-            and self._tfv6_cruise_addr
-            and self._tfv6_cameras
-            and not self._plan_done
-        ):
-            every = int(dcfg.get("plan_ttc_every_ticks", 4))
-            min_ego = float(dcfg.get("plan_ttc_min_ego_speed_mps", 2.0))
+        # 2. 5 Hz closed-loop safety shield during System-2 `apply_plan` AND forward `set_control`:
+        # guards moving oncoming/crossing actors, pedestrians/cyclists at any speed, and stopped lead vehicles at >= 4 m/s.
+        is_plan = self._mode == "plan" and self._plan_world is not None and not self._plan_done
+        is_fwd_raw = (
+            self._mode == "raw"
+            and not bool(self._raw.get("reverse", False))
+            and float(self._raw.get("throttle", 0.0)) > 0.05
+        )
+        if (is_plan or is_fwd_raw) and self._tfv6_cruise_addr and self._tfv6_cameras:
+            every = int(dcfg.get("plan_ttc_every_ticks", 4) if is_plan else dcfg.get("raw_ttc_every_ticks", 2))
+            min_ego = min(
+                float(dcfg.get("plan_ttc_min_ego_speed_mps", 2.0)),
+                float(dcfg.get("plan_ped_min_ego_speed_mps", 1.5)),
+            )
             if every > 0 and a["ticks"] > 0 and a["ticks"] % every == 0 and spd >= min_ego:
                 try:
                     if self._tfv6_route_planner is not None:
@@ -1119,25 +1134,28 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         tp_prev, tp_curr, tp_next, cmd, next_cmd,
                         lidar_npy_b64=lidar_b64, radar_npy_b64=radar_b64,
                     )
-                    p = self._track_pose or e
-                    plan_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_world)
-                    i0 = min(int(np.argmin(np.linalg.norm(plan_ego, axis=1))), len(plan_ego) - 2)
-                    plan_cfg = {
-                        **dcfg,
-                        "ttc_brake_s": float(dcfg.get("plan_ttc_brake_s", 1.40)),
-                        "ttc_min_ego_speed_mps": min_ego,
-                    }
-                    hit = tfv6_guard.predict_ttc_hazard(
-                        plan_ego[i0:], spd, resp.get("boxes") or [], plan_cfg,
-                        min_actor_speed_mps=float(dcfg.get("plan_ttc_min_actor_speed_mps", 1.5)),
-                    )
+                    if is_plan:
+                        p = self._track_pose or e
+                        plan_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_world)
+                        i0 = min(int(np.argmin(np.linalg.norm(plan_ego, axis=1))), len(plan_ego) - 2)
+                        path_ego = plan_ego[i0:]
+                    else:
+                        # Project a short kinematic arc from raw steer (positive steer = right -> negative left).
+                        steer = float(np.clip(self._raw.get("steer", 0.0), -1.0, 1.0))
+                        kappa = -steer * 0.14
+                        dists = np.linspace(1.5, max(12.0, spd * 1.8), 10)
+                        path_ego = np.stack([dists, 0.5 * kappa * dists * dists], axis=-1)
+                    hit = tfv6_guard.predict_manual_safety_hazard(path_ego, spd, resp.get("boxes") or [], dcfg)
                     if hit is not None:
+                        kind, detail = hit
+                        prefix = "plan_guard" if is_plan else "raw_guard"
+                        reason = f"{prefix}:{kind}"
                         self._mode = "hold"
                         a.setdefault("notices", []).append(
-                            f"plan_guard:ttc_hazard ({hit[1]}); full brake applied before impact — "
-                            "merge smoothly back right or hold, NEVER reverse into oncoming traffic"
+                            f"{reason} ({detail}); full brake applied before impact — "
+                            "hold or replan at low speed, NEVER bypass with raw set_control(throttle>0) or reverse in traffic"
                         )
-                        return "plan_guard:ttc_hazard"
+                        return reason
                 except Exception:
                     pass
         return None

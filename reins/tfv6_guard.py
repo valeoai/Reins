@@ -82,11 +82,20 @@ DECISION_GUARD_CFG: Dict[str, Any] = {
     "ttc_score_min": 0.55,
     "ttc_min_ego_speed_mps": 2.0,
     "ttc_vet_ticks": 8,
-    # 5 Hz moving-actor TTC abort guard during System-2 open-loop `apply_plan` (ignores stationary obstacles so tight creeping never false-aborts).
+    # 5 Hz closed-loop safety shield during System-2 `apply_plan` & forward `set_control`:
+    # guards moving oncoming/crossing actors, pedestrians/cyclists at any speed, and stopped lead vehicles at >= 4 m/s.
     "plan_ttc_every_ticks": 4,
+    "raw_ttc_every_ticks": 2,
     "plan_ttc_brake_s": 1.40,
     "plan_ttc_min_ego_speed_mps": 2.0,
     "plan_ttc_min_actor_speed_mps": 1.5,
+    "plan_ped_ttc_brake_s": 1.65,
+    "plan_ped_min_ego_speed_mps": 1.5,
+    "plan_lead_ttc_brake_s": 1.30,
+    "plan_lead_min_ego_speed_mps": 4.0,
+    "plan_max_ticks": 40,
+    "plan_max_ticks_fast": 25,
+    "plan_fast_speed_mps": 8.0,
     # Safe reverse-gear guardrails for `set_control(reverse=True)` (low-speed dead-end recovery only).
     "reverse_max_speed_mps": 2.0,
     "reverse_max_throttle": 0.45,
@@ -190,6 +199,8 @@ def next_maneuver_ahead(
 
 
 _DYNAMIC_TTC_CLASSES = frozenset({"vehicle", "car", "truck", "van", "bus", "walker", "biker", "special"})
+_PEDESTRIAN_TTC_CLASSES = frozenset({"walker", "pedestrian", "biker", "cyclist"})
+_VEHICLE_TTC_CLASSES = frozenset({"vehicle", "car", "truck", "van", "bus", "special"})
 
 
 def _sample_path_pose(wps: np.ndarray, dist: float) -> Tuple[float, float, float]:
@@ -218,6 +229,9 @@ def predict_ttc_hazard(
     cfg: Dict[str, Any],
     *,
     min_actor_speed_mps: float = 0.0,
+    allowed_classes: Optional[Sequence[str]] = None,
+    lat_inset_m: float = 0.08,
+    min_fwd_m: float = -0.5,
 ) -> Optional[Tuple[float, str]]:
     """20 Hz sensors-only footprint-overlap TTC check on TFv6's own boxes & planned waypoints.
 
@@ -233,6 +247,7 @@ def predict_ttc_hazard(
     if ego_speed_mps < float(cfg.get("ttc_min_ego_speed_mps", 2.0)):
         return None
     score_min = float(cfg.get("ttc_score_min", 0.55))
+    cls_set = frozenset(allowed_classes) if allowed_classes is not None else _DYNAMIC_TTC_CLASSES
     wps = np.asarray(waypoints_fwd_left, dtype=np.float64).reshape(-1, 2)
 
     ego_half_l = 2.45
@@ -244,7 +259,7 @@ def predict_ttc_hazard(
     best: Optional[Tuple[float, str]] = None
     for b in boxes:
         cls = str(b.get("class", ""))
-        if cls not in _DYNAMIC_TTC_CLASSES:
+        if cls not in cls_set:
             continue
         score = float(b.get("score", 0.0))
         if score < score_min:
@@ -256,7 +271,7 @@ def predict_ttc_hazard(
         ax0 = float(b.get("fwd", 999.0))
         ay0 = float(b.get("left", 999.0))
         # Ignore actors behind ego's front half or far away beyond horizon reach.
-        if ax0 < -0.5 or math.hypot(ax0, ay0) > max(28.0, ego_speed_mps * horizon_s + 22.0):
+        if ax0 < min_fwd_m or math.hypot(ax0, ay0) > max(28.0, ego_speed_mps * horizon_s + 22.0):
             continue
         av = max(0.0, float(b.get("speed_mps", 0.0)))
         if min_actor_speed_mps > 0.0 and av < min_actor_speed_mps:
@@ -281,13 +296,64 @@ def predict_ttc_hazard(
             cd, sd = abs(math.cos(dpsi)), abs(math.sin(dpsi))
             a_lon = 0.5 * bl * cd + 0.5 * bw * sd
             a_lat = 0.5 * bl * sd + 0.5 * bw * cd
-            # Slight -0.08 m lateral inset avoids false triggers when passing close in parallel lanes.
-            if abs(rel_f) < (ego_half_l + a_lon + 0.25) and abs(rel_l) < (ego_half_w + a_lat - 0.08):
+            if abs(rel_f) < (ego_half_l + a_lon + 0.25) and abs(rel_l) < max(0.25, ego_half_w + a_lat - lat_inset_m):
                 det = f"{cls} ttc={t:.2f}s (fwd={ax0:.1f}m left={ay0:.1f}m v={av:.1f}m/s score={score:.2f})"
                 if best is None or t < best[0]:
                     best = (t, det)
                 break
     return best
+
+
+def predict_manual_safety_hazard(
+    waypoints_fwd_left: Optional[np.ndarray],
+    ego_speed_mps: float,
+    boxes: Sequence[Dict[str, Any]],
+    cfg: Dict[str, Any],
+) -> Optional[Tuple[str, str]]:
+    """5 Hz closed-loop safety shield for System-2 ``apply_plan`` and forward ``set_control``.
+
+    Returns ``(kind, detail)`` where ``kind`` is one of ``"pedestrian_hazard"``, ``"ttc_hazard"``,
+    or ``"lead_vehicle_hazard"``, or ``None`` if clear:
+    1. Pedestrians/cyclists at ANY speed (>= 0 m/s) when ego >= 1.5 m/s.
+    2. Moving oncoming/crossing actors (>= 1.5 m/s) when ego >= 2.0 m/s.
+    3. Stopped/slow lead vehicles directly in swept path when ego >= 4.0 m/s (preserves < 4 m/s tight creeping).
+    """
+    if waypoints_fwd_left is None or len(waypoints_fwd_left) < 2:
+        return None
+    ped_h = float(cfg.get("plan_ped_ttc_brake_s", 1.65))
+    ped_min_ego = float(cfg.get("plan_ped_min_ego_speed_mps", 1.5))
+    if ped_h > 0.0 and ego_speed_mps >= ped_min_ego:
+        ped_cfg = {**cfg, "ttc_brake_s": ped_h, "ttc_min_ego_speed_mps": ped_min_ego}
+        hit = predict_ttc_hazard(
+            waypoints_fwd_left, ego_speed_mps, boxes, ped_cfg,
+            min_actor_speed_mps=0.0, allowed_classes=_PEDESTRIAN_TTC_CLASSES, lat_inset_m=0.0,
+        )
+        if hit is not None:
+            return "pedestrian_hazard", hit[1]
+
+    mov_h = float(cfg.get("plan_ttc_brake_s", 1.40))
+    mov_min_ego = float(cfg.get("plan_ttc_min_ego_speed_mps", 2.0))
+    if mov_h > 0.0 and ego_speed_mps >= mov_min_ego:
+        mov_cfg = {**cfg, "ttc_brake_s": mov_h, "ttc_min_ego_speed_mps": mov_min_ego}
+        hit = predict_ttc_hazard(
+            waypoints_fwd_left, ego_speed_mps, boxes, mov_cfg,
+            min_actor_speed_mps=float(cfg.get("plan_ttc_min_actor_speed_mps", 1.5)),
+        )
+        if hit is not None:
+            return "ttc_hazard", hit[1]
+
+    lead_h = float(cfg.get("plan_lead_ttc_brake_s", 1.30))
+    lead_min_ego = float(cfg.get("plan_lead_min_ego_speed_mps", 4.0))
+    if lead_h > 0.0 and ego_speed_mps >= lead_min_ego:
+        lead_cfg = {**cfg, "ttc_brake_s": lead_h, "ttc_min_ego_speed_mps": lead_min_ego}
+        hit = predict_ttc_hazard(
+            waypoints_fwd_left, ego_speed_mps, boxes, lead_cfg,
+            min_actor_speed_mps=0.0, allowed_classes=_VEHICLE_TTC_CLASSES,
+            lat_inset_m=0.22, min_fwd_m=1.5,
+        )
+        if hit is not None:
+            return "lead_vehicle_hazard", hit[1]
+    return None
 
 
 def check_off_route(
@@ -376,7 +442,8 @@ def should_defer_lane_blocked_wake(
     speed_mps: float,
     cfg: Dict[str, Any],
 ) -> bool:
-    """Downgrade a ``lane_blocked``-only wake to cautious while System 1 is actively moving.
+    """Downgrade non-OOD / non-emergency wakes (``lane_blocked`` or generic ``routing=wake_system2``)
+    to cautious while System 1 is actively moving.
 
     Prevents interrupting System 1's 20 Hz closed-loop two-way overtake on roadworks/accidents
     while preserving immediate wakes on OOD obstacles, emergency vehicles, text signs, or once
@@ -391,7 +458,7 @@ def should_defer_lane_blocked_wake(
     if not detail:
         return False
     keys = {part.strip().split("=")[0].strip() for part in detail.split(",") if part.strip()}
-    return bool(keys) and keys.issubset({"lane_blocked"})
+    return bool(keys) and keys.issubset({"lane_blocked", "routing"})
 
 
 def evaluate_guards(
@@ -409,7 +476,9 @@ def evaluate_guards(
     boxes: List[Dict[str, Any]] = list(plan_resp.get("boxes") or [])
     bev: Dict[str, Any] = dict(plan_resp.get("bev_hazards") or {})
 
-    # 1a. Emergency (`special`) vehicles nearby — in decision mode, require moving/approaching and vet via System 1.5.
+    # 1a. Emergency (`special`) vehicles nearby — in decision mode, require moving/approaching:
+    # front/side specials are vetted by System 1.5; fast-closing REAR specials (fwd < -2 m) wake
+    # directly so highway rear-approaching emergency vehicles never slip past front-camera vetting.
     if cfg.get("wake_on_emergency", True):
         vet_emg = bool(cfg.get("vet_emergency", False))
         for b in boxes:
@@ -417,7 +486,7 @@ def evaluate_guards(
                 fwd = float(b.get("fwd", 999.0))
                 left = float(b.get("left", 999.0))
                 bspd = float(b.get("speed_mps", 0.0))
-                trig = "emergency_suspect" if vet_emg else "hazard_ahead"
+                trig = "emergency_suspect" if (vet_emg and fwd >= -2.0) else "hazard_ahead"
                 return trig, f"special vehicle at fwd={fwd:.1f}m left={left:.1f}m v={bspd:.1f}m/s"
 
     # 1b. Routine hazards ahead (pedestrians, cyclists, cones/debris, or stopped lane-blocker).

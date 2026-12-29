@@ -158,7 +158,9 @@ This session provides a 3-tier driving stack:
   approaching emergency vehicles, OOD obstacles/animals, physically blocked lanes once slowed/stalled, or
   unusual detour/road-closed message boards). Local 20 Hz guards also wake you on `stalled` (stopped >= 12 s
   without a red light, or 45 s at a red light) or `off_route` (missed turn or wrong fork). During manual
-  `apply_plan`, a 5 Hz moving-actor TTC guard (`plan_guard:ttc_hazard`) brakes before oncoming/crossing impact.
+  `apply_plan` and forward `set_control`, a 5 Hz safety shield (`plan_guard:ttc_hazard`,
+  `plan_guard:pedestrian_hazard`, `plan_guard:lead_vehicle_hazard`) brakes before impact, and single
+  `apply_plan` horizons are capped to `<= 40` ticks (`<= 25` ticks at `>= 8 m/s`) so perception refreshes.
 
 ### Hard Operating Rules (CRITICAL)
 1. **ALWAYS default to long, event-driven `tfv6_cruise(max_ticks=1800, percept=true)`:**
@@ -181,9 +183,15 @@ This session provides a 3-tier driving stack:
      - Ignore **parked** police/fire/ambulance vehicles at roadworks unless your lane is actually stalled/blocked.
      - Before crossing into an **opposing lane** to pass a blocked lane or roadwork zone, verify oncoming
        clearance (`>= 60 m` clear on rural/high-speed two-lane roads!), wait with `hold` if an oncoming car is
-       closing, execute ONE clean surgical `apply_plan` (if `plan_guard:ttc_hazard` aborts early, merge back
-       right or `hold` — **NEVER reverse in an opposing lane**!), and hand straight back to
+       closing, pass cones/roadworks at **`<= 6 m/s`** with short `apply_plan` segments (`20–40` ticks), wait
+       until the **last cone or obstacle is behind ego (`fwd < -3.0 m`)** before curving back right into your
+       lane (to prevent clipping cones with ego's rear-right body), and hand straight back to
        `tfv6_cruise(max_ticks=1800, percept=true)` the very first tick you clear the blockage!
+     - If `plan_guard:*` aborts an `apply_plan`, **NEVER bypass it with raw `set_control(throttle > 0)`**
+       (raw throttle is also shielded and causes collisions) and **NEVER reverse in an opposing lane** —
+       instead `hold` to let traffic clear or replan calmly at low speed.
+     - Before launching any manual `apply_plan` through a signalized intersection, confirm the traffic light
+       is green in `CAM_FRONT.jpg`.
    - **Moving dynamic traffic** (unprotected turns, busy 4-way stops, merging cars): **NEVER chain multi-turn
      manual `apply_plan` or raw `set_control` through moving vehicles!** Instead use a brief `hold(ticks=20..40)`
      to let a fast conflict pass, or a temporary speed-capped `tfv6_cruise(max_ticks=200, max_speed=5.0)`,
@@ -196,7 +204,7 @@ This session provides a 3-tier driving stack:
      ONLY at speed ≈ 0 when wedged nose-first against a static barrier/curb/dead-end for 15–30 ticks.
 """
 
-GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Always use `tfv6_cruise(max_ticks=1800, percept=true, why=...)` with NO `max_speed` cap — **NEVER shorten `max_ticks` to 100–250 to check in before turns/lights/stop signs**. On routine `reason="ticks"` wakeups, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)` unless there is an unmistakable OOD/static blocker, active approaching emergency vehicle, or off-route error. On guard wakes (`decision_wake`, `stalled`, `off_route`, `plan_guard:ttc_hazard`), verify `CAM_FRONT` + `CAM_BACK`: wait for clear oncoming lane (`>= 60 m`) before overtaking blocked lanes, **NEVER use `set_control(..., reverse=true)` in an opposing lane or to escape oncoming traffic** (use `reverse=true` ONLY at speed ≈ 0 when wedged against a static barrier, 15–30 ticks, capped at 2 m/s), never chain manual plans in moving traffic (use short `hold` or temporary `tfv6_cruise(max_speed=5.0)`), and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` immediately once clear.
+GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Always use `tfv6_cruise(max_ticks=1800, percept=true, why=...)` with NO `max_speed` cap — **NEVER shorten `max_ticks` to 100–250 to check in before turns/lights/stop signs**. On routine `reason="ticks"` wakeups, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)` unless there is an unmistakable OOD/static blocker, active approaching emergency vehicle, or off-route error. On guard wakes (`decision_wake`, `stalled`, `off_route`, `plan_guard:ttc_hazard`), verify `CAM_FRONT` + `CAM_BACK`: wait for clear oncoming lane (`>= 60 m`) before overtaking blocked lanes, pass cones/roadworks at `<= 6 m/s` and wait until the last obstacle is behind ego (`fwd < -3.0 m`) before merging back right, confirm green light in `CAM_FRONT` before manual turns, **NEVER bypass `plan_guard` with raw `set_control(throttle > 0)` and NEVER use `set_control(..., reverse=true)` in an opposing lane or to escape oncoming traffic** (use `reverse=true` ONLY at speed ≈ 0 when wedged against a static barrier, 15–30 ticks, capped at 2 m/s), never chain manual plans in moving traffic (use short `hold` or temporary `tfv6_cruise(max_speed=5.0)`), and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` immediately once clear.
 """
 
 PRIVILEGED = """

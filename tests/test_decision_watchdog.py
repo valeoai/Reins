@@ -76,8 +76,10 @@ def test_routing_policy_keep_cautious_and_wake():
     )
     assert act == "keep" and trig == ""
 
-    # High-confidence emergency vehicle -> immediate wake.
-    act, trig, det = evaluate_routing_policy(_clean_answers(emergency_vehicle=_ans_bool(0.65)))
+    # High-confidence emergency vehicle (>= 0.72) -> immediate wake; borderline 0.65 -> keep (no parked-police false wake).
+    act_lo, trig_lo, _ = evaluate_routing_policy(_clean_answers(emergency_vehicle=_ans_bool(0.65)))
+    assert act_lo == "keep" and trig_lo == ""
+    act, trig, det = evaluate_routing_policy(_clean_answers(emergency_vehicle=_ans_bool(0.75)))
     assert act == "wake" and trig == "decision_wake" and "emergency_vehicle" in det
 
     # OOD obstacle -> immediate wake.
@@ -215,14 +217,15 @@ def test_decision_stall_patience_and_emergency_box_filter():
     )
     assert trig4 is None
 
-    # Moving rear-approaching emergency vehicle (closing from -45m at 16m/s) -> routes through System 1.5 (`emergency_suspect`).
+    # Moving rear-approaching emergency vehicle (closing from -45m at 16m/s) -> direct `hazard_ahead` wake
+    # (front-camera S1.5 cannot reliably catch fast rear highway approaches).
     trig5, det5 = tfv6_guard.evaluate_guards(
         {"route_spread_m": 0.2, "speed_std_mps": 0.1, "member_speeds_mps": [8.0, 8.0, 8.0], "boxes": [
             {"class": "special", "fwd": -45.0, "left": 0.2, "score": 0.72, "speed_mps": 16.0, "yaw_rel_deg": 0.0, "length_m": 5.5, "width_m": 2.2},
         ], "bev_hazards": {}},
         speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
     )
-    assert trig5 == "emergency_suspect" and "special" in det5
+    assert trig5 == "hazard_ahead" and "special" in det5
 
     # Exception mode (no System 1.5) still hard-wakes on `special` boxes as `hazard_ahead`.
     trig6, det6 = tfv6_guard.evaluate_guards(
@@ -242,11 +245,12 @@ def test_v4_lane_blocked_deferral_plan_ttc_and_fast_off_route():
     assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82"}, 6.0, cfg) is True
     # Once ego slows/stops (< 2 m/s) before a real blockage -> wake immediately!
     assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82"}, 0.8, cfg) is False
-    # Never defer OOD obstacles, emergency vehicles, or combined triggers!
+    # Never defer OOD obstacles, emergency vehicles, or text signs! (Generic lane_blocked + routing=wake_system2 IS deferred while moving >= 2 m/s.)
     assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "ood_obstacle=0.75"}, 8.0, cfg) is False
     assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82, ood_obstacle=0.70"}, 8.0, cfg) is False
     assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "emergency_vehicle=0.72"}, 8.0, cfg) is False
-    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82, routing=wake_system2(0.80)"}, 8.0, cfg) is False
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82, readable_sign_or_text=0.90"}, 8.0, cfg) is False
+    assert tfv6_guard.should_defer_lane_blocked_wake({"action": "wake", "detail": "lane_blocked=0.82, routing=wake_system2(0.80)"}, 8.0, cfg) is True
 
     # 2. Moving-actor TTC guard for `apply_plan`: ignores stationary obstacles (creeping around walls/parked cars)
     #    but aborts on fast oncoming vehicle in our overtake path within 1.4 s.
@@ -356,3 +360,86 @@ def test_decision_guard_mode_config_and_prompts():
     )
     assert "System-1.5" in c_dec and "plan_guard:ttc_hazard" in c_dec
     assert "ego_speed=8.0m/s" in format_telemetry({"speed_mps": 8.0, "nav_command": "LEFT"})
+
+
+def test_lead_route_planner_multilane_resync_and_loop_safety():
+    """2-lane highway overtake (>5 m lat) must resync monotonically without snapping onto opposing loop legs."""
+    import numpy as np
+    from reins.tfv6_control import LeadRoutePlanner
+
+    # Straight 200 m highway with sparse 25 m GPS waypoints, then a U-turn return leg 8 m offset.
+    outbound = [[float(x), 0.0] for x in range(0, 201, 25)]
+    returning = [[float(x), 8.0] for x in range(200, -1, -25)]
+    pts = np.asarray(outbound + returning, dtype=np.float64)
+    opts = ["LANEFOLLOW"] * len(pts)
+    planner = LeadRoutePlanner(pts, opts)
+
+    # Ego drives in an adjacent lane 8.5 m laterally (> 5 m pop_distance) heading East (yaw=0 deg).
+    for x in (10.0, 30.0, 60.0, 100.0, 130.0):
+        planner.update((x, -8.5), ego_yaw_deg=0.0)
+    # Planner must have monotonically advanced near x=100..125 (head_idx >= 4), NOT frozen at 0!
+    assert planner.head_idx >= 4, f"planner froze at head_idx={planner.head_idx}"
+    assert planner.head_idx < len(outbound), f"planner snapped onto opposing return leg: head_idx={planner.head_idx}"
+
+
+def test_rear_approaching_special_wakes_directly_while_front_vets():
+    """Moving rear-approaching special wakes directly; front moving special routes to System-1.5 vetting."""
+    from reins import tfv6_guard
+
+    cfg = dict(tfv6_guard.DECISION_GUARD_CFG)
+    rear_fast = {
+        "class": "special", "score": 0.85, "fwd": -18.0, "left": 0.5,
+        "length_m": 4.8, "width_m": 2.0, "speed_mps": 24.0, "yaw_rel_deg": 0.0,
+    }
+    trig, _ = tfv6_guard.evaluate_guards(
+        {"boxes": [rear_fast], "bev_hazards": {}},
+        speed_mps=18.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig == "hazard_ahead"
+
+    front_moving = {
+        "class": "special", "score": 0.85, "fwd": 18.0, "left": 0.5,
+        "length_m": 4.8, "width_m": 2.0, "speed_mps": 8.0, "yaw_rel_deg": 180.0,
+    }
+    trig_f, _ = tfv6_guard.evaluate_guards(
+        {"boxes": [front_moving], "bev_hazards": {}},
+        speed_mps=8.0, cruise_stall_ticks=0, nav_maneuver=None, cfg=cfg,
+    )
+    assert trig_f == "emergency_suspect"
+
+
+def test_defer_moving_routing_and_manual_safety_shield():
+    """Verify moving routing/lane_blocked deferral and 5 Hz S2 pedestrian + lead-car safety shield."""
+    import numpy as np
+    from reins import tfv6_guard
+
+    cfg = dict(tfv6_guard.DECISION_GUARD_CFG)
+    assert tfv6_guard.should_defer_lane_blocked_wake(
+        {"action": "wake", "detail": "lane_blocked=0.80, routing=wake_system2(0.81)"}, 5.0, cfg
+    )
+    assert not tfv6_guard.should_defer_lane_blocked_wake(
+        {"action": "wake", "detail": "ood_obstacle=0.80, routing=wake_system2(0.81)"}, 5.0, cfg
+    )
+
+    straight = np.asarray([[3.0, 0.0], [8.0, 0.0], [15.0, 0.0], [25.0, 0.0]], dtype=np.float64)
+    # 1. Slow/walking pedestrian ahead triggers pedestrian_hazard even at low ego speed (2.5 m/s).
+    ped = {
+        "class": "walker", "score": 0.80, "fwd": 4.5, "left": 0.2,
+        "length_m": 0.8, "width_m": 0.8, "speed_mps": 0.4, "yaw_rel_deg": 90.0,
+    }
+    hit_ped = tfv6_guard.predict_manual_safety_hazard(straight, 2.5, [ped], cfg)
+    assert hit_ped is not None and hit_ped[0] == "pedestrian_hazard"
+
+    # 2. Stopped lead car ahead triggers lead_vehicle_hazard at 10 m/s, but allows low-speed 3.0 m/s creeping!
+    stopped_car = {
+        "class": "vehicle", "score": 0.90, "fwd": 10.0, "left": 0.0,
+        "length_m": 4.5, "width_m": 2.0, "speed_mps": 0.0, "yaw_rel_deg": 0.0,
+    }
+    hit_lead = tfv6_guard.predict_manual_safety_hazard(straight, 10.0, [stopped_car], cfg)
+    assert hit_lead is not None and hit_lead[0] == "lead_vehicle_hazard"
+    assert tfv6_guard.predict_manual_safety_hazard(straight, 3.0, [stopped_car], cfg) is None
+
+    # 3. Adjacent-lane stopped car does NOT false-abort at 10 m/s.
+    adj_car = {**stopped_car, "left": 3.4}
+    assert tfv6_guard.predict_manual_safety_hazard(straight, 10.0, [adj_car], cfg) is None
+

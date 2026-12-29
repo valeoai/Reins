@@ -154,7 +154,14 @@ class _SinglePopPlanner:
     def head_idx(self) -> int:
         return self.route[0][2] if self.route else 0
 
-    def run_step(self, ego_xy: Tuple[float, float]) -> None:
+    def run_step(
+        self,
+        ego_xy: Tuple[float, float],
+        ego_yaw_deg: Optional[float] = None,
+        resync_max_distance: float = 160.0,
+        resync_max_lat_m: float = 14.0,
+        resync_max_heading_deg: float = 65.0,
+    ) -> None:
         if len(self.route) <= 2:
             return
         ex, ey = float(ego_xy[0]), float(ego_xy[1])
@@ -170,6 +177,45 @@ class _SinglePopPlanner:
             if farthest_in_range < dist <= self.min_distance:
                 farthest_in_range = dist
                 to_pop = i
+        if to_pop == 0 and resync_max_distance > 0.0 and len(self.route) > 2:
+            # Monotonic multi-lane pass-through resync: if ego cleanly bypasses a sparse GPS
+            # waypoint laterally (e.g. 2-lane highway overtake at > 5 m offset), never let the
+            # sequential 5 m pop queue freeze permanently behind ego.
+            best_i = 0
+            best_lat = math.inf
+            best_t = 0.0
+            scan_dist = 0.0
+            for i in range(1, len(self.route)):
+                seg_len = self.distances[i]
+                if scan_dist > resync_max_distance:
+                    break
+                scan_dist += seg_len
+                if seg_len < 0.5:
+                    continue
+                pa = self.route[i - 1][0]
+                pb = self.route[i][0]
+                dx = float(pb[0] - pa[0])
+                dy = float(pb[1] - pa[1])
+                if ego_yaw_deg is not None:
+                    seg_yaw = math.degrees(math.atan2(dy, dx))
+                    if abs(geo.wrap_deg(float(ego_yaw_deg) - seg_yaw)) > resync_max_heading_deg:
+                        continue
+                t = ((ex - float(pa[0])) * dx + (ey - float(pa[1])) * dy) / (seg_len * seg_len)
+                tc = min(1.0, max(0.0, t))
+                px = float(pa[0]) + tc * dx
+                py = float(pa[1]) + tc * dy
+                lat = math.hypot(ex - px, ey - py)
+                if lat <= resync_max_lat_m and lat < best_lat:
+                    best_lat = lat
+                    best_i = i
+                    best_t = t
+            if best_i >= 2:
+                to_pop = best_i - 1 if best_t < 0.95 else best_i
+            elif best_i == 1 and best_t >= 0.95:
+                da = math.hypot(ex - float(self.route[0][0][0]), ey - float(self.route[0][0][1]))
+                db = math.hypot(ex - float(self.route[1][0][0]), ey - float(self.route[1][0][1]))
+                if da > max(8.0, self.min_distance) and db < da:
+                    to_pop = 1
         for _ in range(to_pop):
             if len(self.route) > 2:
                 self.route.popleft()
@@ -230,10 +276,10 @@ class LeadRoutePlanner:
     def head_idx(self) -> int:
         return self._main.head_idx
 
-    def update(self, ego_xy: Tuple[float, float]) -> None:
+    def update(self, ego_xy: Tuple[float, float], ego_yaw_deg: Optional[float] = None) -> None:
         """Advance both sequential planners by one tick. Call every tick even outside tfv6_cruise."""
-        self._main.run_step(ego_xy)
-        self._dense.run_step(ego_xy)
+        self._main.run_step(ego_xy, ego_yaw_deg=ego_yaw_deg)
+        self._dense.run_step(ego_xy, ego_yaw_deg=ego_yaw_deg)
 
     def select_target_points(
         self,

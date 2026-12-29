@@ -19,10 +19,13 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
     "emergency_vehicle": QuestionSpec(
         kind="bool",
         instructions=(
-            "Is an active emergency vehicle (ambulance, police car, or fire truck with visible "
-            "flashing lights or emergency markings) actively approaching on the roadway in either "
-            "the FRONT or REAR camera image such that we must yield? (Answer FALSE for ordinary "
-            "vans, buses, trucks, or distant parked vehicles not obstructing or approaching our lane.)"
+            "Is an active, MOVING emergency vehicle (ambulance, police car, or fire truck with "
+            "visible flashing lights or emergency markings) actively approaching on the roadway in "
+            "either the FRONT or REAR camera image such that we must pull over and yield? "
+            "(Answer FALSE for stationary/parked police cars, fire trucks, or ambulances stopped at "
+            "a roadside accident, construction zone, or parked along the curb even with flashing "
+            "lights — those are static road obstacles, NOT approaching emergency vehicles; also "
+            "answer FALSE for ordinary vans, buses, trucks, or distant vehicles not approaching us.)"
         ),
     ),
     "ood_obstacle": QuestionSpec(
@@ -31,9 +34,11 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
             "Is there an unusual or out-of-distribution obstacle directly ON or encroaching into "
             "the roadway/driving lane ahead (or an animal or living hazard immediately beside our "
             "lane that could enter the road — such as an animal, fallen tree, hay bales, wall, open "
-            "car door, unfamiliar prop, or road debris) that a standard car-trained autopilot could "
-            "misclassify? (Answer FALSE for inanimate roadside furniture, vending machines, cardboard "
-            "boxes, trash bins, storefronts, streetlights, or signs completely off the roadway on the sidewalk.)"
+            "car door, unfamiliar prop, or unusual road debris) that a standard car-trained autopilot "
+            "could misclassify? (Answer FALSE for standard roadwork traffic cones, orange construction "
+            "barrels/barriers, arrow-board trailers, ordinary parked or stopped cars, and inanimate "
+            "roadside furniture, vending machines, cardboard boxes, trash bins, storefronts, "
+            "streetlights, or signs completely off the roadway on the sidewalk.)"
         ),
     ),
     "lane_blocked": QuestionSpec(
@@ -47,10 +52,11 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
     "readable_sign_or_text": QuestionSpec(
         kind="bool",
         instructions=(
-            "Is there an unusual, actionable text sign, electronic message board, construction/detour "
-            "notice, or road-closed/lane-control sign ahead whose wording requires semantic reading "
-            "to override normal driving? (Answer FALSE for routine speed limit, street name, stop, "
-            "yield, or standard directional signs.)"
+            "Is there an unusual, actionable text sign, electronic message board, or road-closed/"
+            "lane-control notice ahead whose specific wording instructs an abnormal maneuver or "
+            "detour override? (Answer FALSE for generic warning signs like 'ACCIDENT AHEAD', "
+            "'ROAD WORK AHEAD', or 'CONSTRUCTION AHEAD', as well as routine speed limit, street "
+            "name, stop, yield, or standard directional signs.)"
         ),
     ),
     "high_conflict_merge": QuestionSpec(
@@ -72,21 +78,21 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
             ),
             "cautious_autopilot": (
                 "Tight corridor with close pedestrians, parked cars with open doors or occluded edges, "
-                "or construction cones immediately beside our lane where mildly moderating autopilot "
-                "speed improves safety."
+                "or standard roadwork cones/accidents where mildly moderating autopilot speed improves safety."
             ),
             "wake_system2": (
                 "ONLY a true semantic exception the closed-loop autopilot cannot resolve on its own: "
-                "yielding to an emergency vehicle, navigating an unusual/OOD obstacle or animal, "
-                "overtaking a physically blocked lane into opposing traffic, or reading a road-closed/"
-                "detour message board. Do NOT wake for routine turns, merges, or normal traffic."
+                "yielding to an actively moving/approaching emergency vehicle, navigating an unusual/"
+                "OOD obstacle or animal, overtaking a physically blocked lane once slowed/stopped, or "
+                "reading a specific road-closed/detour instruction board. Do NOT wake for routine turns, "
+                "merges, normal traffic, parked roadside police cars, or generic warning signs."
             ),
         },
     ),
 }
 
 DEFAULT_ROUTING_THRESHOLDS: Dict[str, float] = {
-    "emergency_vehicle": 0.60,
+    "emergency_vehicle": 0.72,
     "ood_obstacle": 0.65,
     "lane_blocked": 0.75,
     "readable_sign_or_text": 0.85,
