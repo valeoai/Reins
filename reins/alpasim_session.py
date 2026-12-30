@@ -663,11 +663,14 @@ def make_agent_class():
 
         def _check_cruise_off_route(self, st: Dict[str, Any], gcfg: Dict[str, Any]) -> Optional[str]:
             lat = getattr(self, "_alpasim_lat", None)
-            lat_thr = float(gcfg.get("off_route_lat_m", 0.0))
-            if lat is not None and lat_thr > 0.0 and abs(float(lat)) >= lat_thr:
-                return f"alpasim corridor lateral_offset={float(lat):+.2f}m (limit {lat_thr:.1f}m)"
             e = getattr(self, "_ego", None)
             spd = float((e or {}).get("speed", 0.0))
+            lat_thr = float(gcfg.get("off_route_lat_m", 0.0))
+            fast_lat = float(gcfg.get("off_route_lat_fast_m", 0.0))
+            if spd >= 18.0 and fast_lat > lat_thr:
+                lat_thr = fast_lat
+            if lat is not None and lat_thr > 0.0 and abs(float(lat)) >= lat_thr:
+                return f"alpasim corridor lateral_offset={float(lat):+.2f}m (limit {lat_thr:.1f}m)"
             off_turn = tfv6_guard.check_offset_turn(st.get("planned_turn_deg"), lat, spd, gcfg)
             if off_turn is not None:
                 return off_turn

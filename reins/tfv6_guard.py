@@ -109,6 +109,7 @@ ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "stall_ticks_red": 60,        # red lights are not penalized in AlpaSim
     "stall_ticks_queue": 240,     # 12.0 s when waiting behind a real stopped lead vehicle in lane (avoid queue FP wakes)
     "off_route_lat_m": 2.2,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
+    "off_route_lat_fast_m": 2.9,  # at highway speed (>= 18 m/s), allow normal 3.5 m lane-change transitions without FP wakes
     "plan_route_div_m": 2.4,      # FlexFuser planned path diverging >= 2.4 m from accumulated route ahead -> wake S2
     "plan_route_div_fast_m": 4.2, # at highway speed (>= 18 m/s), only wake on genuine exit-fork miss (not 3.5 m lane changes)
     "offset_turn_lat_m": 1.2,     # combined off-center + curve guard: |lat| >= 1.2 m AND turn >= 22 deg -> wake S2
