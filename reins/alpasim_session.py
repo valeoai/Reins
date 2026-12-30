@@ -671,11 +671,21 @@ def make_agent_class():
             off_turn = tfv6_guard.check_offset_turn(st.get("planned_turn_deg"), lat, spd, gcfg)
             if off_turn is not None:
                 return off_turn
+            # At high highway speeds (>= 18 m/s) before any passed corridor goal exists, skip the first
+            # ~0.7 s of sparse-goal lane offsets so smooth Autobahn lane changes do not false-wake S2.
+            fast_min = int(gcfg.get("off_route_min_ticks_fast", 0))
+            cur_ticks = int((self._advance or {}).get("ticks", 0))
+            if lat is None and spd >= 18.0 and fast_min > 0 and cur_ticks < fast_min:
+                return None
             wps = getattr(self, "_tfv6_ego_wps", None)
             ahead = getattr(self, "alpasim_ahead", None)
             if wps is not None and ahead is not None and len(ahead) >= 2 and e is not None:
                 rt_ego = geo.world_to_ego((e["x"], e["y"]), e["yaw"], ahead)
-                div = tfv6_guard.check_plan_route_divergence(wps, rt_ego, gcfg)
+                div_cfg = gcfg
+                fast_div = float(gcfg.get("plan_route_div_fast_m", 0.0))
+                if spd >= 16.0 and fast_div > float(gcfg.get("plan_route_div_m", 0.0)):
+                    div_cfg = {**gcfg, "plan_route_div_m": fast_div}
+                div = tfv6_guard.check_plan_route_divergence(wps, rt_ego, div_cfg)
                 if div is not None:
                     return div
             return None

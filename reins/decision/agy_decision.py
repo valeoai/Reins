@@ -64,13 +64,15 @@ def _build_prompt(req: DecisionRequest, image_paths: List[tuple[str, Path, str]]
         lines.append(
             "IMPORTANT OVERLAY GUIDE: The FRONT image has a CYAN RIBBON projected in exact 3D onto the road "
             "showing the System-1 autopilot's planned path WITH the car's actual left and right body edges "
-            "(±half_width_m, cross-bars every 3 m). Yellow X markers show the route. Carefully inspect whether "
-            "either cyan body-edge rail clearly crosses onto a physical curb, raised median island, sidewalk, "
-            "grass, oncoming lane, or clips a vehicle/obstacle — if it does (or diverges sharply from the "
-            "yellow route), set `routing_action=\"wake_system2\"` with `wake_system2 >= 0.70`. Note: flat-road "
-            "projection has ~0.2 m parallax on road crowns/slopes, so do NOT wake on a straight open road "
-            "(`planned_turn < 10 deg`, `|corridor_lat| < 1.2 m`) merely because a cyan rail lightly grazes "
-            "a painted lane stripe while the car stays centered in its lane."
+            "(±half_width_m, cross-bars every 3 m). Yellow X markers show the route (often 20-80 m ahead). "
+            "Carefully inspect whether either cyan body-edge rail clearly crosses onto a physical curb, "
+            "raised median island, sidewalk, grass, oncoming lane, or clips a vehicle/pedestrian/obstacle — "
+            "if it does (or misses an imminent turn < 15 m away), set `routing_action=\"wake_system2\"` with "
+            "`wake_system2 >= 0.70`. Note: flat-road projection has ~0.2 m parallax on road crowns/slopes, "
+            "and the cyan ribbon only spans the next ~2.5 s while distant yellow X markers curve further "
+            "ahead — so do NOT wake merely because a cyan rail lightly grazes a painted lane stripe on a "
+            "straight open road (`planned_turn < 10 deg`, `|corridor_lat| < 1.2 m`) OR because distant "
+            "yellow markers bend beyond the ribbon while ego stays centered inside its lane."
         )
     if req.context_text:
         lines.append("")

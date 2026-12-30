@@ -680,3 +680,48 @@ def test_alpasim_burst_clamp_auto_plan_and_code_mode_exec(tmp_path, monkeypatch)
         tokopt=tok, guarded_cruise=True, guard_mode="decision",
     )
     assert "PLAN_CANDIDATES" in p and "plan_auto_CAM_FRONT.jpg" in p and "mcp_carla_exec" in p
+    assert "--overlay\", \"auto\"" in p and "OVERLAY: skipped" in p
+
+
+def test_v10a_highway_speed_and_queue_stall_guards(tmp_path):
+    """v10a: evaluate_frame preserves highway speed > 14 m/s & renders curve overlay; stall_ticks_queue distinguishes traffic queues from empty-road phantom stalls."""
+    from reins import tfv6_guard
+    from reins.map_lib import eval_plan
+
+    # 1. Highway speed (> 14 m/s) is NOT capped down to 14.0 m/s in evaluate_frame
+    fdir = tmp_path / "frame_00020"
+    fdir.mkdir()
+    mask = np.zeros((240, 128), dtype=np.uint8)
+    mask[:, 48:80] = 1
+    np.savez_compressed(fdir / "drivable.npz", mask=mask)
+    cv2.imwrite(str(fdir / "CAM_FRONT_full.jpg"), np.full((450, 800, 3), 120, dtype=np.uint8))
+    (tmp_path / "cameras.json").write_text(json.dumps({
+        "cameras": {
+            "CAM_FRONT": {
+                "mount": {"x": 1.5, "y": 0.0, "z": 1.5, "roll": 0.0, "pitch": 0.0, "yaw": 0.0},
+                "intrinsics": {"full_jpg": {"fx": 400.0, "fy": 400.0, "cx": 400.0, "cy": 225.0,
+                                            "width": 800, "height": 450}},
+            }
+        }
+    }))
+    (fdir / "map.json").write_text(json.dumps({
+        "step": 20, "speed_mps": 24.0, "alpasim": True, "compact": True, "save_delta": True,
+        "ego": {"front_m": 2.4, "rear_m": 2.4, "half_width_m": 0.95},
+        "lane": {"width": 3.5, "path": [[float(x), 0.0] for x in range(0, 60, 5)],
+                 "left_lanes": [], "right_lanes": [], "end": "range"},
+        "route": [[10.0, 0.0], [30.0, 0.0], [55.0, 0.0]],
+        "objects": [], "lights": [], "cuts": [],
+        "drivable": {"file": "drivable.npz", "px_per_m": 4.0, "fwd_min": 0.0, "left_min": -16.0},
+    }))
+    res = eval_plan.evaluate_frame(str(fdir), ticks=16, overlay_mode="auto")
+    assert "auto v=24.0m/s" in res["lines"][0]
+    assert res["overlay_path"] is None
+
+    # 2. stall_ticks_queue: stopped behind a real lead car does NOT wake at 30 ticks; empty-road stall DOES wake at 25 ticks
+    cfg = {**tfv6_guard.DECISION_GUARD_CFG, **tfv6_guard.ALPASIM_GUARD_OVERRIDES}
+    lead_car = {"class": "vehicle", "fwd": 8.0, "left": 0.2, "length_m": 4.5, "width_m": 1.9, "speed_mps": 0.0, "score": 0.85}
+    trig_q, _ = tfv6_guard.evaluate_guards({"boxes": [lead_car], "bev_hazards": {}}, speed_mps=0.05, cruise_stall_ticks=35, nav_maneuver=None, cfg=cfg)
+    assert trig_q is None
+    trig_empty, _ = tfv6_guard.evaluate_guards({"boxes": [], "bev_hazards": {}}, speed_mps=0.05, cruise_stall_ticks=25, nav_maneuver=None, cfg=cfg)
+    assert trig_empty == "stalled"
+

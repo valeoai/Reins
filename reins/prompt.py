@@ -186,16 +186,17 @@ or map edits (`--drop`/`--note`/`--light`), batch `eval_plan.py` + `apply_plan` 
 `carla.read`, `carla.write_mission_log`, `json`, `math`, `re`, `print`; no imports/files; max 1
 advancing `probe` per `exec` call):
 ```python
-out = carla.run_script("lib/eval_plan.py", [fdir, "--wps", json.dumps(wps), "--speed", "7.0", "--ticks", "20", "--shifts", "0,-0.5,0.5", "--overlay", "never"])
+out = carla.run_script("lib/eval_plan.py", [fdir, "--wps", json.dumps(wps), "--speed", "7.0", "--ticks", "20", "--shifts", "0,-0.5,0.5", "--overlay", "auto"])
 print(out)
 first = out.splitlines()[0]
-if not any(k in first for k in ("OFF-MASK", "high lat accel", "close to", "drifts")):
+if "OVERLAY: skipped" in out and not any(k in first for k in ("OFF-MASK", "high lat accel", "close to", "drifts")):
     carla.probe("apply_plan", waypoints=wps, target_speed=7.0, ticks=20, percept=True, map="draft", checked="...", why="...")
 ```
-Only skip `apply_plan` and re-run with `--overlay always` to inspect the PNG when a real hazard
-(`OFF-MASK`, `high lat accel`, `close to`, or `drifts`) fires — do NOT abort on advisory `tight turn`
-notes once you have already checked `CAM_FRONT` / `plan_auto_CAM_FRONT.jpg`! And hand back to
-`flexfuser_cruise(max_ticks=1800, percept=true)` promptly once centered in a clear lane.
+Whenever `eval_plan.py` prints `OVERLAY: <path>` (any curve `R < 35 m`, tight curb/edge margin, or
+warning), do **NOT** blind-commit `apply_plan` inside `{exec_tool}` — return so you can inspect the
+rendered 3D corridor overlay PNG with `read_file` BEFORE committing `apply_plan` (FlexFuser's BEV mask
+can miss real curbs on ramps and turns). And hand back to `flexfuser_cruise(max_ticks=1800, percept=true)`
+promptly once centered in a clear lane (especially on fast open highways `v >= 14 m/s`).
 """
 
 GEMINI_DIRECT_READ_NOTE = (

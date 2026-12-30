@@ -219,7 +219,7 @@ def evaluate_frame(
     """Pure-geometry candidate generator + check_plan + optional auto-overlay (called in-process by mcp_server)."""
     m = textmap.load(frame_dir)
     cur_v = float(m.data.get("speed_mps") or 6.0)
-    eff_speed = float(speed) if speed is not None else max(3.5, min(14.0, cur_v))
+    eff_speed = float(speed) if speed is not None else max(3.5, min(30.0, cur_v))
     eff_ticks = max(2, int(ticks))
     horizon = max(22.0, eff_speed * eff_ticks * 0.05 + 16.0)
     cands = _build_candidates(m, mode, None, list(shifts) or [0.0], horizon_m=horizon, step_m=step_m)
@@ -239,7 +239,15 @@ def evaluate_frame(
     best_name, best_chk, _ = evaluated[0]
     is_ok, min_edge, obj_gap, corr, r_min = _parse_check_metrics(best_chk)
     lane_missing = not bool((m.data.get("lane") or {}).get("path"))
-    hard_warn = ("OFF-MASK" in best_chk) or (min_edge < 0.40) or (obj_gap < 0.8) or (corr > 2.6) or (r_min < 15.0) or lane_missing
+    hard_warn = (
+        (not is_ok)
+        or ("OFF-MASK" in best_chk)
+        or (min_edge < 0.55)
+        or (obj_gap < 1.2)
+        or (corr > 2.2)
+        or (r_min < 35.0)
+        or lane_missing
+    )
     needs_overlay = (
         overlay_mode == "always"
         or (overlay_mode == "auto" and hard_warn)
@@ -253,7 +261,7 @@ def evaluate_frame(
         except Exception:
             ov_path = None
     else:
-        lines.append(f"  OVERLAY: skipped (best={best_name} OK, safe margin)")
+        lines.append(f"  OVERLAY: skipped (best={best_name} straight open road, safe margin)")
     return {"lines": lines, "overlay_path": ov_path, "best_ok": is_ok, "best_name": best_name}
 
 

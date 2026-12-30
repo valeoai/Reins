@@ -105,14 +105,17 @@ GUARD_MODES: Dict[str, Dict[str, Any]] = {
 
 # AlpaSim-calibrated overrides for FlexFuser-D1 System-1 cruising (10 Hz steps, 18 s clips, 4.0 m corridor limit).
 ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
-    "stall_ticks": 30,            # 3.0 s at 10 Hz (AlpaSim clips are 18 s total)
-    "stall_ticks_red": 30,        # red lights are not penalized in AlpaSim
-    "off_route_lat_m": 2.0,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
+    "stall_ticks": 25,            # 2.5 s empty-road phantom stall at 10 Hz (AlpaSim clips are 18 s total)
+    "stall_ticks_red": 25,        # red lights are not penalized in AlpaSim
+    "stall_ticks_queue": 100,     # 10 s when waiting behind a real stopped lead vehicle in lane (avoid queue FP wakes)
+    "off_route_lat_m": 2.2,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
     "plan_route_div_m": 2.4,      # FlexFuser planned path diverging >= 2.4 m from accumulated route ahead -> wake S2
+    "plan_route_div_fast_m": 3.2, # at highway speed (>= 16 m/s), allow normal 3.5 m lane-change transitions without FP wakes
     "offset_turn_lat_m": 1.2,     # combined off-center + curve guard: |lat| >= 1.2 m AND turn >= 22 deg -> wake S2
     "offset_turn_deg": 22.0,
-    "off_route_ticks": 2,         # 0.2 s sustained corridor drift or planned-path divergence
+    "off_route_ticks": 3,         # 0.3 s sustained corridor drift or planned-path divergence
     "off_route_min_ticks": 6,     # after first 0.3 s of cruise
+    "off_route_min_ticks_fast": 14, # at highway speed (>= 18 m/s), skip first 0.7 s initial sparse-goal lane jumps
     "bev_offroad_m": 12.0,        # FlexFuser planned path leaving own BEV road within 12 m -> S1.5 vet
     "bev_offroad_hard_m": 6.5,    # imminent curb/off-road <= 6.5 m while moving -> direct S2 wake
     "bev_offroad_hard_min_speed_mps": 1.5,
@@ -534,15 +537,31 @@ def evaluate_guards(
     if cfg.get("wake_on_maneuver", True) and nav_maneuver is not None:
         return "maneuver_ahead", f"{nav_maneuver['command']} in {nav_maneuver['distance_m']}m"
 
-    # 5. Stalled / stuck during cruise (respects longer patience while waiting at a red light or red-light queue).
+    # 5. Stalled / stuck during cruise (respects longer patience while waiting at a red light or stopped traffic queue).
     stall_lim = int(cfg.get("stall_ticks", 40))
     if stall_lim > 0 and speed_mps < 0.3:
         red_fwd = bev.get("red_light_fwd_m")
         red_dist = max(float(cfg.get("signal_dist_m", 24.0)), float(cfg.get("stall_red_dist_m", 0.0)))
         at_red = red_fwd is not None and float(red_fwd) <= red_dist
+        queue_lim = int(cfg.get("stall_ticks_queue", 0))
+        behind_queue = False
+        if queue_lim > 0:
+            for b in boxes:
+                if float(b.get("length_m", 1.0)) < 0.2 or float(b.get("width_m", 1.0)) < 0.2:
+                    continue
+                if str(b.get("class", "")) in ("vehicle", "car", "truck", "van", "bus", "parking"):
+                    fwd = float(b.get("fwd", 999.0))
+                    left = float(b.get("left", 999.0))
+                    bspd = float(b.get("speed_mps", 0.0))
+                    score = float(b.get("score", 1.0))
+                    if 0.0 < fwd <= 16.0 and abs(left) <= 2.2 and bspd < 1.5 and score >= 0.40:
+                        behind_queue = True
+                        break
         eff_lim = int(cfg.get("stall_ticks_red", stall_lim)) if at_red else stall_lim
+        if behind_queue:
+            eff_lim = max(eff_lim, queue_lim)
         if eff_lim > 0 and cruise_stall_ticks >= eff_lim:
-            suffix = " (at red light)" if at_red else ""
+            suffix = " (behind queue)" if behind_queue else (" (at red light)" if at_red else "")
             return "stalled", f"speed={speed_mps:.2f}m/s for {cruise_stall_ticks} cruise ticks{suffix}"
 
     return None, ""

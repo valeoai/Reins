@@ -408,6 +408,7 @@ class Relay:
             first_chunk_ticks = 0
         user_max_speed = None if request.get("max_speed") is None else max(0.0, float(request["max_speed"]))
         cautious_left = 0
+        cautious_cap: Optional[float] = None
         consec_cautious = 0
         cautious_esc = int(gcfg.get("cautious_escalate_streak", 0) or 0)
         stall_carry = 0
@@ -430,7 +431,10 @@ class Relay:
         while acc_ticks < total_budget:
             rem = total_budget - acc_ticks
             this_chunk = first_chunk_ticks if (acc_ticks == 0 and first_chunk_ticks > 0) else chunk_ticks
-            step_ticks = min(this_chunk, rem)
+            if cautious_left > 0:
+                step_ticks = min(this_chunk, cautious_left, rem)
+            else:
+                step_ticks = min(this_chunk, rem)
             sub_req = dict(request)
             sub_req["max_ticks"] = step_ticks
             sub_req["percept"] = True
@@ -440,9 +444,11 @@ class Relay:
                 sub_req["vet_cooldown_ticks"] = vet_cd_ticks
                 sub_req["vet_cooldown_kind"] = vet_cd_kind
             if cautious_left > 0:
-                cap = float(gcfg.get("cautious_speed_mps", 8.5))
-                sub_req["max_speed"] = cap if user_max_speed is None else min(user_max_speed, cap)
+                if cautious_cap is not None:
+                    sub_req["max_speed"] = cautious_cap if user_max_speed is None else min(user_max_speed, cautious_cap)
                 cautious_left = max(0, cautious_left - step_ticks)
+                if cautious_left == 0:
+                    cautious_cap = None
             reply, head = self._remote_call(sub_req)
             daemon_s_total += float(head.get("daemon_s") or 0.0)
             last_reply = reply
@@ -601,10 +607,17 @@ class Relay:
                         tc["trigger_detail"] += " [inspect s1_plan_overlay.jpg]"
                     break
                 cautious_left = max(cautious_left, int(gcfg.get("cautious_hold_ticks", 20)))
+                # Apply relative speed moderation (never slam a 20 m/s highway to 8.5 m/s or brake into rear traffic).
+                if isinstance(rear_cl, dict) and rear_cl.get("gap_m") is not None:
+                    cautious_cap = None
+                else:
+                    ref_spd = max(spd_now, float(tc.get("last_target_speed_mps") or 0.0))
+                    cautious_cap = tfv6_guard.apply_cautious_cap(ref_spd, gcfg) if ref_spd > 0.5 else None
                 if is_soft_vet:
                     acc_suppressed += 1
             else:
                 consec_cautious = 0
+                cautious_cap = None
                 if is_soft_vet:
                     acc_suppressed += 1
             if is_soft_vet:
