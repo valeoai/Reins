@@ -683,7 +683,7 @@ def make_agent_class():
                 rt_ego = geo.world_to_ego((e["x"], e["y"]), e["yaw"], ahead)
                 div_cfg = gcfg
                 fast_div = float(gcfg.get("plan_route_div_fast_m", 0.0))
-                if spd >= 16.0 and fast_div > float(gcfg.get("plan_route_div_m", 0.0)):
+                if spd >= 18.0 and fast_div > float(gcfg.get("plan_route_div_m", 0.0)):
                     div_cfg = {**gcfg, "plan_route_div_m": fast_div}
                 div = tfv6_guard.check_plan_route_divergence(wps, rt_ego, div_cfg)
                 if div is not None:
@@ -726,7 +726,15 @@ def make_agent_class():
             cur_tick = int((self._advance or {}).get("ticks", 0))
             if cur_tick < int(state.get("cautious_until_tick", 0)):
                 ts = tfv6_guard.apply_cautious_cap(ts, gcfg)
-            ttc_hit = tfv6_guard.predict_ttc_hazard(self._tfv6_ego_wps, float(e["speed"]), resp.get("boxes") or [], gcfg)
+            body = getattr(self, "_ego_body", None) or {}
+            ttc_hit = tfv6_guard.predict_ttc_hazard(
+                self._tfv6_ego_wps,
+                float(e["speed"]),
+                resp.get("boxes") or [],
+                gcfg,
+                ego_half_l=float(body.get("front_m", 2.45)),
+                ego_half_w=float(body.get("half_width_m", 0.96)),
+            )
             if ttc_hit is not None:
                 ts = 0.0
                 state["ttc_consec_ticks"] = int(state.get("ttc_consec_ticks", 0)) + 1

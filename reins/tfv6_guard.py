@@ -105,12 +105,12 @@ GUARD_MODES: Dict[str, Dict[str, Any]] = {
 
 # AlpaSim-calibrated overrides for FlexFuser-D1 System-1 cruising (10 Hz steps, 18 s clips, 4.0 m corridor limit).
 ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
-    "stall_ticks": 25,            # 2.5 s empty-road phantom stall at 10 Hz (AlpaSim clips are 18 s total)
-    "stall_ticks_red": 25,        # red lights are not penalized in AlpaSim
-    "stall_ticks_queue": 100,     # 10 s when waiting behind a real stopped lead vehicle in lane (avoid queue FP wakes)
+    "stall_ticks": 60,            # 3.0 s empty-road phantom stall at 20 Hz daemon ticks (AlpaSim runs 2 ticks / 0.1 s step)
+    "stall_ticks_red": 60,        # red lights are not penalized in AlpaSim
+    "stall_ticks_queue": 240,     # 12.0 s when waiting behind a real stopped lead vehicle in lane (avoid queue FP wakes)
     "off_route_lat_m": 2.2,       # AlpaSim corridor penalty fires at 4.0 m; wake well before 4.0 m
     "plan_route_div_m": 2.4,      # FlexFuser planned path diverging >= 2.4 m from accumulated route ahead -> wake S2
-    "plan_route_div_fast_m": 3.2, # at highway speed (>= 16 m/s), allow normal 3.5 m lane-change transitions without FP wakes
+    "plan_route_div_fast_m": 4.2, # at highway speed (>= 18 m/s), only wake on genuine exit-fork miss (not 3.5 m lane changes)
     "offset_turn_lat_m": 1.2,     # combined off-center + curve guard: |lat| >= 1.2 m AND turn >= 22 deg -> wake S2
     "offset_turn_deg": 22.0,
     "off_route_ticks": 3,         # 0.3 s sustained corridor drift or planned-path divergence
@@ -121,7 +121,7 @@ ALPASIM_GUARD_OVERRIDES: Dict[str, Any] = {
     "bev_offroad_hard_min_speed_mps": 1.5,
     "bev_offroad_frac": 0.25,
     "bev_offroad_ticks": 2,       # 0.2 s sustained BEV curb/offroad encroachment
-    "sharp_turn_deg": 28.0,       # >= 28 deg heading change in next 2.5 s -> wake S2 directly
+    "sharp_turn_deg": 36.0,       # >= 36 deg heading change in next 2.5 s -> wake S2 directly (avoids routine 28-35 deg FPs)
     "sharp_turn_min_speed_mps": 2.5,
     "sharp_turn_ticks": 2,
     "sharp_turn_hard_wake": True, # FlexFuser-D1 fails 50-67% of tight turns; hand tight turns straight to Map-First S2
@@ -317,7 +317,7 @@ def next_maneuver_ahead(
     return None
 
 
-_DYNAMIC_TTC_CLASSES = frozenset({"vehicle", "car", "truck", "van", "bus", "walker", "biker", "special"})
+_DYNAMIC_TTC_CLASSES = frozenset({"vehicle", "car", "truck", "van", "bus", "parking", "walker", "biker", "special"})
 
 
 def _sample_path_pose(wps: np.ndarray, dist: float) -> Tuple[float, float, float]:
@@ -344,6 +344,9 @@ def predict_ttc_hazard(
     ego_speed_mps: float,
     boxes: Sequence[Dict[str, Any]],
     cfg: Dict[str, Any],
+    *,
+    ego_half_l: float = 2.45,
+    ego_half_w: float = 0.96,
 ) -> Optional[Tuple[float, str]]:
     """20 Hz sensors-only footprint-overlap TTC check on TFv6's own boxes & planned waypoints.
 
@@ -359,8 +362,9 @@ def predict_ttc_hazard(
     score_min = float(cfg.get("ttc_score_min", 0.55))
     wps = np.asarray(waypoints_fwd_left, dtype=np.float64).reshape(-1, 2)
 
-    ego_half_l = 2.45
-    ego_half_w = 0.96
+    ego_half_l = float(ego_half_l)
+    ego_half_w = float(ego_half_w)
+    lat_inset = 0.02 if ego_speed_mps < 10.0 else 0.08
     times = [0.15, 0.30, 0.45, 0.60, 0.75, 0.90, 1.05, horizon_s]
     ego_poses = [_sample_path_pose(wps, ego_speed_mps * t) for t in times]
 
@@ -403,7 +407,7 @@ def predict_ttc_hazard(
             a_lon = 0.5 * bl * cd + 0.5 * bw * sd
             a_lat = 0.5 * bl * sd + 0.5 * bw * cd
             # Slight -0.08 m lateral inset avoids false triggers when passing close in parallel lanes.
-            if abs(rel_f) < (ego_half_l + a_lon + 0.25) and abs(rel_l) < (ego_half_w + a_lat - 0.08):
+            if abs(rel_f) < (ego_half_l + a_lon + 0.25) and abs(rel_l) < (ego_half_w + a_lat - lat_inset):
                 det = f"{cls} ttc={t:.2f}s (fwd={ax0:.1f}m left={ay0:.1f}m v={av:.1f}m/s score={score:.2f})"
                 if best is None or t < best[0]:
                     best = (t, det)
@@ -554,7 +558,7 @@ def evaluate_guards(
                     left = float(b.get("left", 999.0))
                     bspd = float(b.get("speed_mps", 0.0))
                     score = float(b.get("score", 1.0))
-                    if 0.0 < fwd <= 16.0 and abs(left) <= 2.2 and bspd < 1.5 and score >= 0.40:
+                    if 0.0 < fwd <= 20.0 and abs(left) <= 2.6 and bspd < 2.0 and score >= 0.30:
                         behind_queue = True
                         break
         eff_lim = int(cfg.get("stall_ticks_red", stall_lim)) if at_red else stall_lim

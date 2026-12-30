@@ -205,6 +205,35 @@ def _apply_edits(m: textmap.TextMap, args: argparse.Namespace) -> None:
         m.say(args.say)
 
 
+def _pick_diverse_top(
+    evaluated: List[Tuple[str, str, List[List[float]]]],
+    k: int = 3,
+) -> List[Tuple[str, str, List[List[float]]]]:
+    """Return top-k candidates while ensuring the best `route*` candidate is never hidden by straight `lane*`."""
+    top = list(evaluated[:k])
+    if any(name.startswith("route") for name, _, _ in top):
+        return top
+    best_route = next((item for item in evaluated if item[0].startswith("route")), None)
+    if best_route is None:
+        return top
+    if len(top) < k:
+        top.append(best_route)
+    else:
+        top[-1] = best_route
+    return top
+
+
+def _route_needs_wide_shifts(m: textmap.TextMap) -> bool:
+    """True when the route turns sharply within 25 m (90-deg urban corner needing ±1.0 m wide-swing arcs)."""
+    route_pts = m.data.get("route") or []
+    for p in route_pts:
+        if len(p) >= 2:
+            fx, fy = float(p[0]), float(p[1])
+            if 2.0 <= math.hypot(fx, fy) <= 26.0 and abs(fy) >= 3.5:
+                return True
+    return False
+
+
 def evaluate_frame(
     frame_dir: str,
     speed: Optional[float] = None,
@@ -222,22 +251,32 @@ def evaluate_frame(
     eff_speed = float(speed) if speed is not None else max(3.5, min(30.0, cur_v))
     eff_ticks = max(2, int(ticks))
     horizon = max(22.0, eff_speed * eff_ticks * 0.05 + 16.0)
-    cands = _build_candidates(m, mode, None, list(shifts) or [0.0], horizon_m=horizon, step_m=step_m)
+    eff_shifts = list(shifts) or [0.0]
+    if _route_needs_wide_shifts(m):
+        for sh in (-1.0, 1.0):
+            if all(abs(sh - s) > 1e-3 for s in eff_shifts):
+                eff_shifts.append(sh)
+    cands = _build_candidates(m, mode, None, eff_shifts, horizon_m=horizon, step_m=step_m)
     evaluated: List[Tuple[str, str, List[List[float]]]] = []
     for name, wps in cands.items():
         chk = m.check_plan(wps, target_speed=eff_speed, ticks=eff_ticks)
         evaluated.append((name, chk, wps))
     evaluated.sort(key=_rank_key)
+    shown = _pick_diverse_top(evaluated, k=3)
 
     lines = [f"PLAN_CANDIDATES (auto v={eff_speed:.1f}m/s ticks={eff_ticks}; pick or refine):"]
-    for idx, (name, chk, wps) in enumerate(evaluated[:3]):
+    for idx, (name, chk, wps) in enumerate(shown):
         tag = "*" if idx == 0 else " "
         lines.append(f"  {tag} {name}: {chk}")
-        if idx < 2:
+        if idx < 2 or name.startswith("route"):
             lines.append(f"      wps={json.dumps(wps, separators=(',', ':'))}")
 
     best_name, best_chk, _ = evaluated[0]
     is_ok, min_edge, obj_gap, corr, r_min = _parse_check_metrics(best_chk)
+    route_r_min = min(
+        (_parse_check_metrics(chk)[4] for name, chk, _ in shown if name.startswith("route")),
+        default=999.0,
+    )
     lane_missing = not bool((m.data.get("lane") or {}).get("path"))
     hard_warn = (
         (not is_ok)
@@ -245,7 +284,7 @@ def evaluate_frame(
         or (min_edge < 0.55)
         or (obj_gap < 1.2)
         or (corr > 2.2)
-        or (r_min < 35.0)
+        or (min(r_min, route_r_min) < 35.0)
         or lane_missing
     )
     needs_overlay = (
@@ -254,7 +293,7 @@ def evaluate_frame(
     )
     ov_path: Optional[str] = None
     if needs_overlay and overlay_mode != "never":
-        top_plans = {name: wps for name, _, wps in evaluated[:3]}
+        top_plans = {name: wps for name, _, wps in shown}
         try:
             ov_path = m.overlay(cam, out=overlay_out, plans=top_plans)
             lines.append(f"  OVERLAY: {os.path.basename(ov_path)} (in frames_dir — open in parallel with CAM_FRONT at MediaResolution=medium)")

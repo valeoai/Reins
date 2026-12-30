@@ -717,11 +717,37 @@ def test_v10a_highway_speed_and_queue_stall_guards(tmp_path):
     assert "auto v=24.0m/s" in res["lines"][0]
     assert res["overlay_path"] is None
 
-    # 2. stall_ticks_queue: stopped behind a real lead car does NOT wake at 30 ticks; empty-road stall DOES wake at 25 ticks
+    # 2. stall_ticks_queue: stopped behind a real lead car does NOT wake at 60 ticks; empty-road stall DOES wake at 60 ticks
     cfg = {**tfv6_guard.DECISION_GUARD_CFG, **tfv6_guard.ALPASIM_GUARD_OVERRIDES}
     lead_car = {"class": "vehicle", "fwd": 8.0, "left": 0.2, "length_m": 4.5, "width_m": 1.9, "speed_mps": 0.0, "score": 0.85}
-    trig_q, _ = tfv6_guard.evaluate_guards({"boxes": [lead_car], "bev_hazards": {}}, speed_mps=0.05, cruise_stall_ticks=35, nav_maneuver=None, cfg=cfg)
+    trig_q, _ = tfv6_guard.evaluate_guards({"boxes": [lead_car], "bev_hazards": {}}, speed_mps=0.05, cruise_stall_ticks=120, nav_maneuver=None, cfg=cfg)
     assert trig_q is None
-    trig_empty, _ = tfv6_guard.evaluate_guards({"boxes": [], "bev_hazards": {}}, speed_mps=0.05, cruise_stall_ticks=25, nav_maneuver=None, cfg=cfg)
+    trig_empty, _ = tfv6_guard.evaluate_guards({"boxes": [], "bev_hazards": {}}, speed_mps=0.05, cruise_stall_ticks=60, nav_maneuver=None, cfg=cfg)
     assert trig_empty == "stalled"
+
+    # 3. v10b: 90-deg turn keeps best route* candidate even when straight lane* sorts first, and adds ±1.0 m wide shifts
+    fdir2 = tmp_path / "frame_00030"
+    fdir2.mkdir()
+    np.savez_compressed(fdir2 / "drivable.npz", mask=mask)
+    cv2.imwrite(str(fdir2 / "CAM_FRONT_full.jpg"), np.full((450, 800, 3), 120, dtype=np.uint8))
+    (fdir2 / "map.json").write_text(json.dumps({
+        "step": 30, "speed_mps": 5.0, "alpasim": True, "compact": True, "save_delta": True,
+        "ego": {"front_m": 2.4, "rear_m": 2.4, "half_width_m": 1.05},
+        "lane": {"width": 3.5, "path": [[float(x), 0.0] for x in range(0, 40, 5)],
+                 "left_lanes": [], "right_lanes": [], "end": "range"},
+        "route": [[8.0, -0.5], [14.0, -4.5], [16.0, -12.0], [16.0, -22.0]],
+        "objects": [], "lights": [], "cuts": [],
+        "drivable": {"file": "drivable.npz", "px_per_m": 4.0, "fwd_min": 0.0, "left_min": -16.0},
+    }))
+    res2 = eval_plan.evaluate_frame(str(fdir2), ticks=16, overlay_mode="auto")
+    joined2 = "\n".join(res2["lines"])
+    assert any("route" in ln for ln in res2["lines"][1:]), f"route hidden: {joined2}"
+    assert res2["overlay_path"] is not None
+
+    # 4. v10b: predict_ttc_hazard uses actual ego_half_w=1.08 on AlpaSim and catches parked car sideswipes
+    parked = {"class": "parking", "fwd": 5.0, "left": 1.98, "length_m": 4.4, "width_m": 1.90, "speed_mps": 0.0, "yaw_rel_deg": 0.0, "score": 0.85}
+    wps = np.array([[2.0, 0.0], [6.0, 0.0], [12.0, 0.0]])
+    hit_wide = tfv6_guard.predict_ttc_hazard(wps, 6.0, [parked], cfg, ego_half_l=2.69, ego_half_w=1.08)
+    assert hit_wide is not None
+
 
