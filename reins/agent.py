@@ -497,7 +497,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._lidar_buf.push(l1, l2, rads, self._ego["speed"], self._ego["yaw"], self._sim_time)
         if self._ego is not None:
             if self._tfv6_route_planner is not None:
-                self._tfv6_route_planner.update((self._ego["x"], self._ego["y"]))
+                self._tfv6_route_planner.update((self._ego["x"], self._ego["y"]), ego_yaw_deg=self._ego["yaw"])
             if self._tfv6_ctrl is not None:
                 self._tfv6_ctrl.update_ego_motion(self._ego["speed"], self._ego["yaw"], self._sim_time)
         self._last_t = self._sim_time

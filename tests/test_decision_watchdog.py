@@ -356,3 +356,21 @@ def test_decision_guard_mode_config_and_prompts():
     )
     assert "System-1.5" in c_dec and "plan_guard:ttc_hazard" in c_dec
     assert "ego_speed=8.0m/s" in format_telemetry({"speed_mps": 8.0, "nav_command": "LEFT"})
+
+
+def test_lead_route_planner_multilane_resync_and_loop_safety():
+    """2-lane highway overtake (>5 m lat) must resync monotonically without snapping onto opposing loop legs."""
+    import numpy as np
+    from reins.tfv6_control import LeadRoutePlanner
+
+    outbound = [[float(x), 0.0] for x in range(0, 201, 25)]
+    returning = [[float(x), 8.0] for x in range(200, -1, -25)]
+    pts = np.asarray(outbound + returning, dtype=np.float64)
+    opts = ["LANEFOLLOW"] * len(pts)
+    planner = LeadRoutePlanner(pts, opts)
+
+    for x in (10.0, 30.0, 60.0, 100.0, 130.0):
+        planner.update((x, -8.5), ego_yaw_deg=0.0)
+    assert planner.head_idx >= 4, f"planner froze at head_idx={planner.head_idx}"
+    assert planner.head_idx < len(outbound), f"planner snapped onto opposing return leg: head_idx={planner.head_idx}"
+
