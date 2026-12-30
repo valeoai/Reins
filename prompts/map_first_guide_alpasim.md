@@ -101,11 +101,11 @@ sharp turns `<= 16`, moderate `<= 20`, curves/`v >= 14` `<= 24`. Never drive thr
   [frames_dir, "--speed", "...", "--ticks", "...", "--mode", "auto"])` (supports `--wps`, `--shifts`, `--drop`,
   `--note`, `--checked`) in ONE turn instead of writing throwaway `plan_*.py` scripts. Open its overlay PNG
   (`MediaResolution="medium"`) ONLY when `OVERLAY: <path>` is printed.
-- **Divided roads, 90° turns & parked-car streets:** On a left turn onto a divided road, keep any
-  centre median on your LEFT. On a tight 90° corner, pick a wide-swing arc (`+0.5/+1.0 m` left on
-  right turns; `-0.5/-1.0 m` right on left turns) on `plan_auto_CAM_FRONT.jpg` so the inside rear
-  wheel clears the curb. Center between parked cars on narrow streets (don't hug side stripes);
-  never mount a curb for a sidewalk pedestrian — slow down in-lane.
+- **Divided roads, 90° turns & shoulders:** Keep medians on your LEFT on left turns. On tight 90°
+  corners, pick a wide-swing arc (`+0.5/+1.0 m` left on right turns; `-0.5/-1.0 m` right on left
+  turns) on `plan_auto_CAM_FRONT.jpg` so the inner rear wheel clears the curb. Never cross a solid
+  white edge line onto a highway shoulder to chase an offset `ROUTE`. Center between parked cars;
+  never mount a curb for a sidewalk pedestrian — slow in-lane.
 - **Traffic lights:** `lights_sheet.png` crops every detected light from `CAM_TELE`/`CAM_LIGHTS`.
   Distinguish your lane's overhead/far-side vehicle head from pedestrian, tram, or cross-street
   heads. At night or when no draft light appears near a junction, check `CAM_FRONT` or crop

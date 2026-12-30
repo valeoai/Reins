@@ -1170,7 +1170,8 @@ class TextMap:
                 warns.append(f"ego corner off FlexFuser drivable mask at f={bad_f:.1f}m -> inspect with m.overlay()")
             else:
                 edge_txt = f"L={min_l:.2f}m R={min_r:.2f}m"
-                if min(min_l, min_r) < 0.4:
+                edge_thr = 0.75 if (r_min < 15.0 and turn_deg > 20.0) else 0.4
+                if min(min_l, min_r) < edge_thr:
                     warns.append(f"tight road edge margin ({edge_txt}) -> inspect with m.overlay()")
         elif self.data.get("cuts"):
             min_l, min_r = 99.0, 99.0
@@ -1185,7 +1186,8 @@ class TextMap:
                 min_r = min(min_r, (pl - hw) - rd[0])
             if min_l < 90:
                 edge_txt = f"L={min_l:.2f}m R={min_r:.2f}m"
-                if min(min_l, min_r) < 0.4:
+                edge_thr = 0.75 if (r_min < 15.0 and turn_deg > 20.0) else 0.4
+                if min(min_l, min_r) < edge_thr:
                     warns.append(f"tight road edge margin ({edge_txt}) -> inspect with m.overlay()")
         # 5. Accumulated goal-corridor lateral drift check (when remembered route points cover near horizon)
         corr_txt = ""
@@ -1298,9 +1300,20 @@ class TextMap:
                     continue
                 nrm = np.column_stack([-dt[:, 1], dt[:, 0]])   # unit left normal
                 col = palette[idx % len(palette)]
+                # On tight turns (|kappa| > 0.04, R < 25 m), widen the inner-turn rail by rear-axle/MPC
+                # off-tracking so the drawn ribbon reflects true inner-curb clearance on 90-deg corners.
+                ds_o = np.maximum(np.linalg.norm(np.diff(pts, axis=0), axis=1), 1e-6)
+                yaws_o = np.unwrap(np.arctan2(dt[:, 1], dt[:, 0]))
+                sk = np.zeros(len(pts), dtype=float)
+                if len(ds_o):
+                    seg_k = np.diff(yaws_o) / ds_o  # + left turn, - right turn
+                    sk[:-1] = seg_k
+                    sk[-1] = seg_k[-1]
+                hw_l = half_w + np.where(sk > 0.04, np.minimum(0.35, 1.8 * sk), 0.0)
+                hw_r = half_w + np.where(sk < -0.04, np.minimum(0.35, -1.8 * sk), 0.0)
                 c_px = [px(p[0], p[1]) for p in pts]
-                l_px = [px(p[0], p[1]) for p in pts + half_w * nrm]
-                r_px = [px(p[0], p[1]) for p in pts - half_w * nrm]
+                l_px = [px(p[0], p[1]) for p in pts + hw_l[:, None] * nrm]
+                r_px = [px(p[0], p[1]) for p in pts - hw_r[:, None] * nrm]
                 for series, thick in ((c_px, 1), (l_px, 2), (r_px, 2)):
                     for a, b in zip(series[:-1], series[1:]):
                         if a and b:

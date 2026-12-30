@@ -71,8 +71,10 @@ def _build_prompt(req: DecisionRequest, image_paths: List[tuple[str, Path, str]]
             "`wake_system2 >= 0.70`. Note: flat-road projection has ~0.2 m parallax on road crowns/slopes, "
             "and the cyan ribbon only spans the next ~2.5 s while distant yellow X markers curve further "
             "ahead — so do NOT wake merely because a cyan rail lightly grazes a painted lane stripe on a "
-            "straight open road (`planned_turn < 10 deg`, `|corridor_lat| < 1.2 m`) OR because distant "
-            "yellow markers bend beyond the ribbon while ego stays centered inside its lane."
+            "straight open road (`planned_turn < 10 deg`, `|corridor_lat| < 1.2 m`), because distant "
+            "yellow markers (> 20 m ahead) bend beyond the ribbon while ego safely follows its lane/lead car, "
+            "or on a highway when yellow X markers sit off-road on a hard shoulder/grass outside a solid "
+            "white edge line while the cyan ribbon stays centered inside the real travel lane."
         )
     if req.context_text:
         lines.append("")

@@ -1745,10 +1745,23 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             st["off_route_ticks"] = 0
         off_lim = int(gcfg.get("off_route_ticks", 0))
         off_min = int(gcfg.get("off_route_min_ticks", 40))
+        need_off_route_vet = False
         if off_lim > 0 and a["ticks"] >= off_min and st["off_route_ticks"] >= off_lim:
-            st["trigger"] = "off_route"
-            st["trigger_detail"] = off_det or f"lateral_offset={self._route_lat:+.1f}m"
-            return "tfv6_guard:off_route"
+            off_vet_mps = float(gcfg.get("off_route_vet_fast_mps", 0.0))
+            off_vet_max_lat = float(gcfg.get("off_route_vet_fast_max_lat_m", 4.5))
+            lat_abs = abs(float(getattr(self, "_alpasim_lat", 0.0) or 0.0))
+            if (
+                off_vet_mps > 0.0
+                and spd >= off_vet_mps
+                and lat_abs < off_vet_max_lat
+                and self._tfv6_guard_mode == "decision"
+            ):
+                need_off_route_vet = True
+                st["off_route_detail"] = off_det or f"lateral_offset={self._route_lat:+.1f}m"
+            else:
+                st["trigger"] = "off_route"
+                st["trigger_detail"] = off_det or f"lateral_offset={self._route_lat:+.1f}m"
+                return "tfv6_guard:off_route"
 
         bev_det = tfv6_guard.check_bev_offroad(resp, gcfg)
         if bev_det is not None:
@@ -1814,6 +1827,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         skip_until = int(st.get("vet_skip_until_tick", 0))
         skip_kind = str(st.get("vet_skip_kind", ""))
         if a["ticks"] < skip_until:
+            if skip_kind in ("vet_off_route", "all"):
+                need_off_route_vet = False
             if skip_kind in ("vet_bev_offroad", "all"):
                 need_bev_vet = False
             if skip_kind in ("vet_sharp_turn", "all"):
@@ -1829,6 +1844,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     st["trigger"] = "vet_ttc"
                     st["trigger_detail"] = st.get("ttc_detail") or "ttc_conflict"
                     return "tfv6_guard:vet_ttc"
+                if need_off_route_vet:
+                    st["trigger"] = "vet_off_route"
+                    st["trigger_detail"] = st.get("off_route_detail") or "off_route"
+                    return "tfv6_guard:vet_off_route"
                 if need_bev_vet:
                     st["trigger"] = "vet_bev_offroad"
                     st["trigger_detail"] = st.get("bev_offroad_detail") or "bev_offroad"
@@ -1851,6 +1870,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             need_vet = (
                 (trigger == "ensemble_uncertain" and bool(gcfg.get("vet_uncertainty", True)))
                 or need_ttc_vet
+                or need_off_route_vet
                 or need_bev_vet
                 or need_turn_vet
             )
@@ -1881,6 +1901,8 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                         telem["rear_closing"] = st["rear_closing"]
                     if need_ttc_vet and st.get("ttc_detail"):
                         telem["uncertain_trigger"] = f"ttc_conflict: {st['ttc_detail']}"
+                    elif need_off_route_vet and st.get("off_route_detail"):
+                        telem["uncertain_trigger"] = f"off_route: {st['off_route_detail']}"
                     elif need_bev_vet and st.get("bev_offroad_detail"):
                         telem["uncertain_trigger"] = f"bev_offroad: {st['bev_offroad_detail']}"
                     elif need_turn_vet and st.get("sharp_turn_detail"):

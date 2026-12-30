@@ -337,6 +337,7 @@ class RelayMapLayer:
 
 _SOFT_VET_REASONS = frozenset({
     "tfv6_guard:vet_ttc",
+    "tfv6_guard:vet_off_route",
     "tfv6_guard:vet_bev_offroad",
     "tfv6_guard:vet_sharp_turn",
     "tfv6_guard:vet_uncertain",
@@ -622,7 +623,11 @@ class Relay:
                     acc_suppressed += 1
             if is_soft_vet:
                 vet_cd_kind = reason.split(":", 1)[-1]
-                vet_cd_ticks = int(gcfg.get("sharp_turn_cooldown_ticks", 40)) if vet_cd_kind == "vet_sharp_turn" else 20
+                vet_cd_ticks = (
+                    int(gcfg.get("sharp_turn_cooldown_ticks", 40))
+                    if vet_cd_kind in ("vet_sharp_turn", "vet_off_route")
+                    else 20
+                )
 
         if last_reply is not None and last_reply.get("ok") and isinstance(last_reply.get("result"), dict):
             res = last_reply["result"]

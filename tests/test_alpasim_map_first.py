@@ -750,4 +750,21 @@ def test_v10a_highway_speed_and_queue_stall_guards(tmp_path):
     hit_wide = tfv6_guard.predict_ttc_hazard(wps, 6.0, [parked], cfg, ego_half_l=2.69, ego_half_w=1.08)
     assert hit_wide is not None
 
+    # 5. v10d: bev_offroad routes through S1.5 vet (no hard-wake on night scaffolding noise), and highway off_route vets via S1.5
+    from reins import hpc_relay
+    assert cfg["bev_offroad_hard_m"] == 0.0
+    assert not tfv6_guard.is_bev_offroad_hard({"bev_hazards": {"first_offroad_m": 4.0}}, 11.4, cfg)
+    assert cfg["off_route_vet_fast_mps"] == 18.0
+    assert "tfv6_guard:vet_off_route" in hpc_relay._SOFT_VET_REASONS
+    # Tight 90-deg turn flags < 0.75 m road edge margin so wider arcs rank first
+    from reins.map_lib import textmap
+    m2 = textmap.load(str(fdir2))
+    # Place tight curb at right edge 0.55 m away from a tight turn
+    tight_cuts = [{"fwd": float(x), "road": [-1.55, 6.0]} for x in range(2, 24, 2)]
+    m2.data["drivable"] = None
+    m2.data["cuts"] = tight_cuts
+    chk_tight = m2.check_plan([[3.0, -0.3], [6.0, -1.5], [8.5, -4.0], [10.0, -7.5], [10.5, -12.0]], target_speed=4.5, ticks=16)
+    assert "tight road edge margin" in chk_tight
+
+
 

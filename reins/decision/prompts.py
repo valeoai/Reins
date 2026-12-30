@@ -86,7 +86,11 @@ DRIVING_WATCHDOG_QUESTIONS: Dict[str, QuestionSpec] = {
                 "(including whenever the FRONT image's CYAN RIBBON showing the autopilot's planned "
                 "vehicle edges crosses a curb, raised median, sidewalk, grass, oncoming lane divider, "
                 "or clips a vehicle/obstacle). Do NOT wake for routine turns, merges, or normal traffic "
-                "where the cyan ribbon stays cleanly inside the drivable lane."
+                "where the cyan ribbon stays cleanly inside the drivable lane; on multi-lane highways, "
+                "never wake to chase yellow route X markers sitting off-road on a shoulder/grass outside "
+                "a solid white edge line while the cyan ribbon stays centered in the travel lane; and do "
+                "NOT wake for a future intersection turn whose yellow X markers are still >20 m ahead "
+                "while the cyan ribbon cleanly follows the lane or lead car."
             ),
         },
     ),
