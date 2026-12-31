@@ -104,7 +104,8 @@ def _default_cams(frame_dir: str) -> List[str]:
     if not avail:
         return []
     chosen: List[str] = []
-    for slot in (("CAM_FRONT",), ("CAM_FRONT_LEFT", "TFV6_1"), ("CAM_FRONT_RIGHT", "TFV6_3"), ("CAM_BACK",)):
+    for slot in (("CAM_FRONT",), ("CAM_FRONT_LEFT", "TFV6_1"), ("CAM_FRONT_RIGHT", "TFV6_3"),
+                 ("CAM_BACK",), ("CAM_BACK_LEFT",), ("CAM_BACK_RIGHT",)):
         for name in slot:
             if name in avail and name not in chosen:
                 chosen.append(name)

@@ -7,7 +7,8 @@
 # What the driver may see, enforced by the daemon (docs/OPERATOR_GUIDE.md §3):
 #   privileged  ground-truth scene: actors, lanes, traffic lights, stop signs, speed limit, live score
 #   sensors     Bench2Drive SENSORS-track inputs only: cameras, speedometer, IMU, GNSS and the
-#               leaderboard's route plan; ego pose is estimated from GNSS + compass
+#               leaderboard's route plan; ego pose is estimated from GNSS + compass. A LiDAR session
+#               (reins.run --config map-lidar) adds LEAD's 2 LiDARs and 4 radars, for the daemon's TransFuser only
 #   dense       the sensors view, plus ground-truth depth + instance segmentation arrays per camera
 #               (gt_dense below). Not Bench2Drive-eligible: the perfect-pixels upper bound
 # run_session.sh ACCESS=sensors|privileged|dense rewrites this key in the session's config snapshot.
@@ -221,6 +222,135 @@ privileged_extras:
 info_extras:
   enabled: false
 
+# text_map: map-first sessions (reins.run --config map; prompts/map_first.md). Sensors access
+# only. At every percept the daemon runs the perception models itself (reins/map_builder.py) and
+# hands the driver a DRAFT text map; the driver, which then has no perception service of its own, refines
+# it with code (map_lib/textmap.py) and decides from the refined one.
+text_map:
+  enabled: false
+  # host:port of reins/perception_server.py. Never shown to the driver.
+  perception_addr: ""
+  # tfv6 = TransFuser v6 boxes + road map (needs TFV6_CAMERAS=1); sam3 = SAM 3 + Depth Pro 2 footprints.
+  # With both, objects are matched and what only one of them reports is listed as a doubt.
+  sources: [tfv6, sam3]
+  sam3_prompts: [car, truck, bus, pedestrian, bicycle, motorcycle, traffic cone]
+  # Cameras SAM 3 looks at. Empty = front, front-left, front-right and back of the rig in use.
+  sam3_cams: []
+  # The spatial part of the map: lanes | cuts | ascii, or several joined with '+' (map_lib/textmap.py).
+  format: lanes
+  # Objects farther than this from the ego are left out (m).
+  keep_m: 60.0
+  # Refuse a command that moves the car unless it names (map=<path>) a refined map of THIS look.
+  gate: true
+  # Stop zones (reins/stopping.py): TransFuser's stop_sign boxes, remembered from look to look in their
+  # own section of the map that the driver cannot move, with whether the stop has been made; and
+  # `apply_plan ... stop_at=`, which brakes to a point. false = the 2026-12-09 arm: they are plain objects.
+  stop_zones: true
+  # The scorer counts a stop below 0.1 m/s within 4 m of the zone's centre. The box is +-1 m, so the map
+  # calls a stop done only within stop_done_m (m, ego origin to centre), and stop_at=<zone> aims for
+  # stop_aim_m before the centre.
+  stop_done_m: 2.5
+  stop_aim_m: 1.5
+  # How long the car must have stood there for the stop to be called done (s).
+  stop_stand_s: 0.5
+  # stop_at: the burst ends by itself once the car has stood at the point this long (s).
+  stop_at_wait_s: 1.5
+  # Tracking (reins/tracks.py): also ask TransFuser every this many ticks DURING a command, in the
+  # background (0.6 s per call; a tick takes about 0.26 s), and follow road users from result to result: lasting
+  # ids, speeds from movement instead of one image, and since when something stands. 0 = off. Needs source tfv6.
+  track_every_ticks: 10
+  # LiDAR sessions (reins.run --config map-lidar: LEAD's two LiDARs and four radars, reins/lidar.py, sent to TransFuser's
+  # LiDAR checkpoint with every call). The daemon keeps each look's cloud with the car's own returns taken out: those
+  # inside its body box (ego: above) grown by this much on every side (m).
+  lidar_ego_margin_m: 0.3
+  # Check the draft map against that cloud (reins.run --config map-lidar; needs TFV6_LIDAR=1; map_builder.py lidar_*): a
+  # TransFuser box with returns in it says so, a road user's box that is empty in clear view with nothing near it is
+  # taken off, what stands on the road with no box gets one, and a remembered car the LiDAR still sees says so (an
+  # empty place never takes one off). false = the map as without LiDAR. The keys below are read only when it is true.
+  lidar_refine: false
+  # Returns this high above the local road count as something standing on it (m): above kerbs (0.15) and the road
+  # estimate's error on a slope, where a car's body starts; below tree crowns, signs and bridges (a bus's lower part counts).
+  lidar_min_height_m: 0.3
+  lidar_max_height_m: 2.5
+  # Cells of the occupancy grid (m). At 40 m one beam's returns are 0.27 m apart (0.38 deg), so a body fills whole cells;
+  # finer cells break a far car into pieces.
+  lidar_cell_m: 0.5
+  # Cells of the road estimate (m): enough road returns in each out to about 30 m (the rest are filled from their
+  # neighbours), and a car never covers one; a slope changes little over one.
+  lidar_ground_cell_m: 4.0
+  # A cell with this many standing returns is occupied (it blocks the view, it joins an obstacle): one alone is often
+  # a stray hit on a thin pole or a leaf.
+  lidar_cell_returns: 2
+  # A cloud with fewer returns is a fault (the two LiDARs give over 10 000 a tick), and the map is not checked.
+  lidar_min_points: 1000
+  # A box with this many standing returns is confirmed: a pedestrian 35 m away gives about 4, a stray hit 1 or 2.
+  lidar_min_returns: 3
+  # TransFuser's boxes are grown by this much on every side before counting (m): their centres move 0.26-0.5 m from one
+  # look to the next (tracks.py).
+  lidar_box_grow_m: 0.3
+  # An empty box is taken off only if nothing stands this far around it either (m): lidar_near_m + lidar_near_per_m per
+  # metre of range, twice TransFuser's error along the range (tracks.py: 0.2 m + 1.5 %). Only a box drawn behind the
+  # real body is kept by the blocked view; one drawn short of it or beside it is in clear view (at 30 m a walker's box
+  # 1 m short, a crossing car's 2.5 m short at 38 m, were taken off with lidar_box_grow_m alone).
+  lidar_near_m: 0.6
+  lidar_near_per_m: 0.03
+  # An empty box says something only if the beams got there: returns of any height (the road too) this far around it
+  # (m). Near 40 m the road rings are 6-7 m apart; behind a crest there are none.
+  lidar_reach_m: 3.0
+  # Nearer than this (m, box centre), the lower part of a body is under the beams (the lowest, -30 deg, meets the road
+  # 4.3 m out): an empty box there is kept.
+  lidar_blind_m: 4.0
+  # Farther than this (m) a pedestrian gets fewer than lidar_min_returns: an empty box there is kept, and nothing only
+  # the LiDAR shows is added.
+  lidar_trust_m: 40.0
+  # ... and for a walker's or a biker's box, farther than this (m): a child (0.4 x 0.4 x 1.1 m) falls between the
+  # 64 beams with no return at all in 1-4 % of ray-cast ticks at 22-30 m, 12 % at 34 m, and in none within 20 m.
+  lidar_trust_small_m: 20.0
+  # Where a remembered car should be is a prediction up to 1.2 s old (map_builder.py MEMORY_S): its box is grown by
+  # this much (m), for 1 m/s of speed error, and returns in it are noted. An empty one never takes the car off: a car
+  # that braked or turned is short of or beside its prediction.
+  lidar_memory_grow_m: 1.5
+  # Something only the LiDAR shows needs this many standing returns: a traffic cone has as many within about 12 m, the
+  # side of a car 15 or more at 40 m.
+  lidar_cluster_returns: 5
+  # ... and is at most this long (m): longer is a wall, a hedge or a row of parked cars (a bus is 12 m).
+  lidar_cluster_max_m: 12.0
+  # ... and at least this far from every object of the map (m): nearer, it is that object (its box is off).
+  lidar_clear_m: 1.5
+  # ... and its centre, and the points this far to its left and right (m), are road on TransFuser's map: a pole or a
+  # sign at the kerb is not on the road.
+  lidar_road_margin_m: 0.75
+  # ... and is not a pole or a sign: at most this wide and long (m) with a return higher than this above the road (m).
+  # Lamp posts and sign posts on a junction corner were taken for obstacles (scripted test, 2026-12-15); a person is
+  # under 2 m.
+  lidar_pole_m: 1.0
+  lidar_pole_top_m: 2.2
+  # ... and is not a sign lower than that (a stop sign and a speed sign were taken for obstacles in dev10, 2026-12-15),
+  # told by where its returns are: at most this wide and long (m; those two came out 1.5 m), within this range (m), with at
+  # least this share of its standing returns from this high up (m), at most this share below this height (m), those low
+  # ones within this distance (m) of the middle of the plate, as on its post (a person beside a sign is one group with
+  # it, legs apart from the post), at least this many returns (fewer, one row of beams swings the shares), and the view
+  # to it clear. A post is thin and its plate is up high; a person has returns from the knees to the head.
+  # Ray-cast with box-shaped people and signs (tests: test_lidar_tells_a_sign_from_a_person, ..._slim_walker_on_a_slope,
+  # ..._person_beside_a_sign), 6 to 25 m, 2026-12-16: no person of those shapes taken for a sign, alone on a flat road,
+  # a slim tall walker on an 8 % grade, or an adult 0.5-1.3 m beside a sign; 88 % of stop sign ticks and 73 % of speed
+  # sign ticks are. Untested: other shapes, people carrying things, real CARLA meshes. Without the floor on returns a
+  # slim walker on a slope was taken for a sign in 4 of 436 ticks (n 7-9). Farther than 25 m, a person gives 5-10
+  # returns and they can fall like a sign's (6 of 9 at 28 m).
+  lidar_sign_m: 2.0
+  lidar_sign_range_m: 25.0
+  lidar_sign_plate_m: 1.5
+  lidar_sign_share: 0.55
+  lidar_sign_low_m: 1.0
+  lidar_sign_low_share: 0.4
+  lidar_sign_post_m: 0.3
+  lidar_sign_returns: 10
+  # ... and is not a fence, a rail or a wall: at most this thin (m) and at least this long (m). A car is under 5.2 m.
+  lidar_line_thin_m: 1.5
+  lidar_line_m: 5.0
+  # At most this many of those, nearest first: each is a DOUBTS line for the driver.
+  lidar_max_added: 6
+
 record:
   trajectory: true            # per-tick pose + control to trajectory.jsonl (cheap)
   camera_id: CAM_FRONT        # camera logged to camera_log/ when frame recording is on
@@ -243,6 +373,7 @@ ego:
 
 # RGB cameras. CARLA vehicle frame: x forward, y RIGHT, z up (m); yaw in degrees, + = to the right.
 # The leaderboard rejects mounts more than 3 m from the vehicle origin and more than 8 cameras.
+# (LiDAR sessions add LEAD's LiDAR and radar mounts, fixed in reins/lidar.py: its model was trained on them.)
 # Every camera renders every tick, so fewer / smaller cameras = a faster simulation.
 cameras:
   - {id: CAM_FRONT,       x: -1.5, y: 0.0,  z: 2.0, roll: 0.0, pitch: 0.0, yaw: 0.0,   width: 1024, height: 512, fov: 110}

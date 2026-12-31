@@ -28,6 +28,24 @@ if [ -n "${RECORD_CAMERA_EVERY:-}" ]; then
     [[ "$RECORD_CAMERA_EVERY" =~ ^[0-9]+$ ]] || { echo "ERROR: RECORD_CAMERA_EVERY must be a tick count" >&2; exit 1; }
     sed -i -E "s/^([[:space:]]*camera_every_n_ticks:)[[:space:]]*[0-9]+/\1 $RECORD_CAMERA_EVERY/" "$SESSION_DIR/config.yaml"
 fi
+# MAP_FIRST=1: local map-first sessions on AlpaSim (in HPC mode, the relay runs MapBuilder locally instead).
+if [ "${MAP_FIRST:-0}" = 1 ]; then
+    : "${MAP_PERCEPTION_ADDR:?MAP_FIRST=1 needs MAP_PERCEPTION_ADDR=host:port (a running perception service)}"
+    map_set() {
+        local val="${2//\\/\\\\}"
+        val="${val//&/\\&}"
+        val="${val//|/\\|}"
+        sed -i -E "/^text_map:/,/^[a-z]/ s|^  $1:.*|  $1: $val|" "$SESSION_DIR/config.yaml"
+    }
+    map_set enabled true
+    map_set perception_addr "\"$MAP_PERCEPTION_ADDR\""
+    map_set sources "[${MAP_SOURCES:-flexfuser,sam3}]"
+    [ -z "${MAP_FORMAT:-}" ] || map_set format "$MAP_FORMAT"
+    [ -z "${MAP_GATE:-}" ] || map_set gate "$([ "$MAP_GATE" = 1 ] && echo true || echo false)"
+    map_set track_every_ticks 0
+    map_set stop_zones false
+    map_set lidar_refine false
+fi
 # 20 s clip = 200 steps of 0.1 s, the first 1.7 s replayed: about 180 driven steps of 2 ticks
 TICK_BUDGET="${AGENT_MAX_TICKS:-${PROBE_TICK_BUDGET:-360}}"
 [[ "$TICK_BUDGET" =~ ^[0-9]+$ ]] || { echo "ERROR: PROBE_TICK_BUDGET / AGENT_MAX_TICKS must be an integer" >&2; exit 1; }

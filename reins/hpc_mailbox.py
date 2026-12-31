@@ -51,7 +51,7 @@ SESSION_SCRIPTS = {"bench2drive": REPO / "scripts" / "run_session.sh", "fail2dri
                    "alpasim": REPO / "scripts" / "run_session_alpasim.sh"}
 # What the driver's side may set for a session: the session scripts' own switches. Their values reach sed
 # and the shell there, hence the short alphabet.
-PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "FLEXFUSER", "TM_SEED", "CORNER_BLOCKED_S", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
+PASSED_ON = ("ACCESS", "CODE_FULL_RES", "TFV6_CAMERAS", "TFV6_LIDAR", "TFV6_RADAR", "TFV6_NUM_CAMERAS", "TFV6_GUARD_MODE", "HPC_DECISION_RELAY", "FLEXFUSER", "TM_SEED", "CORNER_BLOCKED_S", "PID_PRESET", "PID_LONG", "PID_LAUNCH_THROTTLE", "PID_MAX_THROTTLE", "INFO_EXTRAS", "PRIV_EXTRAS", "GT_DENSE",
              "RECORD_CAMERA_EVERY", "SIM_RECORD", "AGENT_MAX_TICKS", "EGO_STATE", "TRUTH_LOG", "TRUTH_DENSE")
 VALUE = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
 
@@ -521,17 +521,23 @@ def finish(pool: Path, name: str) -> int:
         return NOT_YET
     skip = ("frames/", "relay/", "alpasim/rollouts/", "alpasim/scene_root/", "carla_home/")   # sent already, ours, bulky logs / hoods / UE cache
     small: List[str] = []
-    for f in sorted(session.rglob("*")):
-        try:
-            if f.is_symlink() or not f.is_file():
-                continue
-            rel = str(f.relative_to(session))
+    # Prune skipped subtrees during walk so concurrent NRE/Lustre teardown under scene_root cannot raise FileNotFoundError
+    for root, dirnames, filenames in os.walk(session, onerror=lambda _e: None):
+        rel_root = os.path.relpath(root, session)
+        prefix = "" if rel_root == "." else rel_root.rstrip("/") + "/"
+        dirnames[:] = sorted(d for d in dirnames if not (prefix + d + "/").startswith(skip))
+        for fname in sorted(filenames):
+            rel = prefix + fname
             if rel.startswith(skip):
                 continue
-            if f.stat().st_size < 50e6:
-                small.append(rel)
-        except OSError:
-            continue
+            fpath = Path(root) / fname
+            try:
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                if fpath.stat().st_size < 50e6:
+                    small.append(rel)
+            except OSError:
+                continue
     return send(session, {"rc": ended["rc"]}, small)
 
 

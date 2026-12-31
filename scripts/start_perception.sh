@@ -53,7 +53,18 @@ except Exception:
 ' "$PORT" "${BEV:-0}" "${SCENE_ADDR:-}"
 }
 
-if is_ready; then echo "perception already running on :$PORT"; exit 0; fi
+if is_ready; then
+    if [ -n "${BEV_CHECKPOINT:-}" ]; then
+        PROBE="$(curl -sf --noproxy '*' -X POST -H 'Content-Type: application/json' -d '{"lidar_probe":true}' "http://127.0.0.1:$PORT/scene" 2>/dev/null || true)"
+        WANT_LIDAR=$([[ "$BEV_CHECKPOINT" == *noradar* ]] && echo true || echo false)
+        if [ -n "$PROBE" ] && ! echo "$PROBE" | grep -q "\"lidar_used\"[[:space:]]*:[[:space:]]*$WANT_LIDAR"; then
+            echo "ERROR: perception already running on :$PORT with a different BEV checkpoint (lidar_used != $WANT_LIDAR); stop it first to switch BEV_CHECKPOINT" >&2
+            exit 1
+        fi
+    fi
+    echo "perception already running on :$PORT"
+    exit 0
+fi
 mkdir -p "$REPO_ROOT/sessions"
 nohup bash "$REPO_ROOT/scripts/run_perception_server.sh" > "$REPO_ROOT/sessions/perception.log" 2>&1 &
 PID=$!

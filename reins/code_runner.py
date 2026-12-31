@@ -51,7 +51,7 @@ _SPAWN_EVENTS = frozenset({
 # Modules that spawn processes, reach C/libc/RPC directly, or open arbitrary DB files.
 _FORBIDDEN_TOP_LEVEL = frozenset({
     "_posixsubprocess", "subprocess", "multiprocessing", "pty",
-    "ctypes", "_ctypes", "carla", "sqlite3", "_sqlite3",
+    "ctypes", "_ctypes", "carla", "libcarla", "sqlite3", "_sqlite3",
 })
 _FORBIDDEN_IMPORTS = frozenset({
     *_FORBIDDEN_TOP_LEVEL, "ctypes.util",
@@ -721,10 +721,10 @@ def _guard_native_readers(
         targets.append(sub)
 
     for mod in targets:
-        for name in ("imread", "imreadmulti", "imcount", "haveImageReader"):
+        for name in ("imread", "imreadmulti", "imcount", "haveImageReader", "imreadanimation"):
             if hasattr(mod, name):
                 setattr(mod, name, _guarded_read(getattr(mod, name)))
-        for name in ("imwrite", "imwritemulti"):
+        for name in ("imwrite", "imwritemulti", "imwriteanimation"):
             if hasattr(mod, name):
                 setattr(mod, name, _guarded_write(getattr(mod, name)))
         if hasattr(mod, "VideoCapture"):
@@ -733,8 +733,9 @@ def _guard_native_readers(
             setattr(mod, "VideoWriter", _guarded_videowriter(getattr(mod, "VideoWriter")))
         if hasattr(mod, "FileStorage"):
             setattr(mod, "FileStorage", _guarded_filestorage(getattr(mod, "FileStorage")))
-        if hasattr(mod, "CascadeClassifier"):
-            setattr(mod, "CascadeClassifier", _guarded_cascade(getattr(mod, "CascadeClassifier")))
+        for name in ("CascadeClassifier", "HOGDescriptor"):
+            if hasattr(mod, name):
+                setattr(mod, name, _guarded_cascade(getattr(mod, name)))
         dnn = getattr(mod, "dnn", None)
         if dnn is not None:
             for name in (

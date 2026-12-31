@@ -77,6 +77,7 @@ if HAS_NUMPY:
     ALLOWED.append("import numpy as np; np.save('a.npy', np.ones(2)); print(np.load('a.npy').sum())")
 if HAS_CV2 and HAS_NUMPY:
     ALLOWED.append("import cv2; print(cv2.imread(F + '/frame_00001/CAM_FRONT.jpg').shape)")
+    ALLOWED.append("import cv2; print(cv2.imread(filename=F + '/frame_00001/CAM_FRONT.jpg').shape)")
 
 DENIED = [
     "print(open(S + '/session.json').read())",
@@ -85,6 +86,7 @@ DENIED = [
     "import os; print(os.open(S + '/session.json', os.O_RDONLY))",
     "import pathlib; print(pathlib.Path(S + '/session.json').read_text())",
     "import io; print(io.FileIO(S + '/session.json').read())",
+    "import libcarla",
     "print(open(F + '/../session.json').read())",          # traversal out of frames/
     "open('/tmp/leak_' + str(id(0)), 'w').write('x')",     # writing outside the code dir
     "open(F + '/frame_00001/planted.txt', 'w').write('x')",  # frames are read-only

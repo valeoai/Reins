@@ -28,7 +28,7 @@ def ok(flag, what, fix=""):
 
 def doctor(args):
     from reins import adapters as agents
-    from reins.run import healthy, has_scene
+    from reins.run import healthy, has_scene, lidar_used
     print("Reins doctor")
     good = True
     venv_dir = Path(os.environ.get("VENV_DIR", REPO / ".venv"))
@@ -64,6 +64,8 @@ def doctor(args):
     ok(lb2.is_dir() and n_l6 == 36 and n_t13 == 20,
        f"CARLA Leaderboard 2.0: Longest6 v2 ({n_l6}/36) + Town13 Val ({n_t13}/20) (optional)",
        "bash scripts/setup_leaderboard2.sh")
+    ok((REPO / "tools/controller_model.json").is_file(), "controller model tools/controller_model.json (configs map, map-lidar)",
+       "restore tools/controller_model.json from the repository")
     gpu = shutil.which("nvidia-smi") and subprocess.run(["nvidia-smi", "-L"], capture_output=True).returncode == 0
     good &= ok(bool(gpu), "NVIDIA GPU visible", "CARLA renders on the GPU")
     carla_port = int(os.environ.get("CARLA_PORT", 20000))
@@ -77,12 +79,18 @@ def doctor(args):
         good &= ok(free, f"port {port} free", hint)
     addr = os.environ.get("REINS_PERCEPTION_ADDR", "127.0.0.1:8795")
     up = healthy(addr)
-    ok(up, f"perception service at {addr} (configs depseg, bev)", "bash scripts/start_perception.sh")
+    ok(up, f"perception service at {addr} (configs depseg, bev, map, map-lidar)", "bash scripts/start_perception.sh")
     if up:
-        ok(has_scene(addr), "  with the BEV segmentation service (config bev)",
-           "BEV=1 bash scripts/run_perception_server.sh (or bash scripts/start_perception.sh)")
+        scene_up = ok(has_scene(addr), "  with the BEV segmentation service (configs bev, map, map-lidar)",
+                      "BEV=1 bash scripts/run_perception_server.sh (or bash scripts/start_perception.sh)")
+        if scene_up:
+            used = lidar_used(addr)
+            if used is True:
+                ok(True, "  BEV checkpoint mode: LiDAR (config map-lidar; use visiononly_resnet34 for bev, map)")
+            elif used is False:
+                ok(True, "  BEV checkpoint mode: camera-only (configs bev, map; use noradar_resnet34 for map-lidar)")
     token = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "token"
-    ok(bool(os.environ.get("HF_TOKEN")) or token.is_file(), "Hugging Face token (SAM 3 is gated; configs depseg, bev)",
+    ok(bool(os.environ.get("HF_TOKEN")) or token.is_file(), "Hugging Face token (SAM 3 is gated; configs depseg, bev, map, map-lidar)",
        "a person must request access to facebook/sam3 on huggingface.co, then `hf auth login`")
     usable = []
     for name, cls in agents.AGENTS.items():

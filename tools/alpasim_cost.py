@@ -39,22 +39,33 @@ def _rows(path: Path) -> List[Dict[str, Any]]:
 
 def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Extract cost, turns, duration and token counts from Claude, Codex or Gemini JSONL transcripts."""
-    # Claude Code: final row with type == "result"
-    claude = next((r for r in reversed(transcript) if r.get("type") == "result"), None)
-    if claude is not None:
-        u = claude.get("usage") if isinstance(claude.get("usage"), dict) else {}
-        dur_ms = claude.get("duration_ms")
-        api_ms = claude.get("duration_api_ms")
+    # Claude Code: one or more rows with type == "result" (multiple in chunked-context mode)
+    claude_rows = [r for r in transcript if r.get("type") == "result"]
+    if claude_rows:
+        cost_vals = [float(r["total_cost_usd"]) for r in claude_rows if _is_finite_number(r.get("total_cost_usd"))]
+        turn_vals = [int(r["num_turns"]) for r in claude_rows if _is_finite_number(r.get("num_turns"))]
+        dur_vals = [float(r["duration_ms"]) for r in claude_rows if _is_finite_number(r.get("duration_ms"))]
+        api_vals = [float(r["duration_api_ms"]) for r in claude_rows if _is_finite_number(r.get("duration_api_ms"))]
+        inp = cache_read = cache_write = out_tok = 0
+        has_usage = False
+        for r in claude_rows:
+            u = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+            if u:
+                has_usage = True
+                inp += int(u.get("input_tokens") or 0)
+                cache_read += int(u.get("cache_read_input_tokens") or 0)
+                cache_write += int(u.get("cache_creation_input_tokens") or 0)
+                out_tok += int(u.get("output_tokens") or 0)
         return {
-            "cost_usd": claude.get("total_cost_usd"),
-            "turns": claude.get("num_turns"),
-            "driver_s": round(dur_ms / 1000) if _is_finite_number(dur_ms) else None,
-            "api_s": round(api_ms / 1000) if _is_finite_number(api_ms) else None,
+            "cost_usd": sum(cost_vals) if cost_vals else None,
+            "turns": sum(turn_vals) if turn_vals else None,
+            "driver_s": round(sum(dur_vals) / 1000) if dur_vals else None,
+            "api_s": round(sum(api_vals) / 1000) if api_vals else None,
             "tokens": {
-                "input": u.get("input_tokens"),
-                "cache_read": u.get("cache_read_input_tokens"),
-                "cache_write": u.get("cache_creation_input_tokens"),
-                "output": u.get("output_tokens"),
+                "input": inp if has_usage else None,
+                "cache_read": cache_read if has_usage else None,
+                "cache_write": cache_write if has_usage else None,
+                "output": out_tok if has_usage else None,
             },
         }
 
@@ -84,26 +95,57 @@ def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
             },
         }
 
-    # Gemini / Antigravity CLI (`agy --output-format stream-json`): final row with event == "result"
-    gemini = next((r for r in reversed(transcript) if r.get("event") == "result"), None)
-    if gemini is not None:
-        res_obj = gemini.get("result") if isinstance(gemini.get("result"), dict) else {}
-        u = (res_obj.get("usage") if isinstance(res_obj.get("usage"), dict) else None) or (
-            gemini.get("usage") if isinstance(gemini.get("usage"), dict) else {}
-        )
-        stats = (res_obj.get("stats") if isinstance(res_obj.get("stats"), dict) else None) or (
-            gemini.get("stats") if isinstance(gemini.get("stats"), dict) else {}
-        )
-
+    # Gemini / Antigravity CLI (`agy --output-format stream-json`): one or more rows with event == "result"
+    gemini_rows = [r for r in transcript if r.get("event") == "result"]
+    if gemini_rows:
         def _first(*vals):
             for v in vals:
                 if v is not None:
                     return v
             return None
 
-        dur_ms = _first(res_obj.get("duration_ms"), gemini.get("duration_ms"), stats.get("duration_ms"))
-        api_ms = _first(res_obj.get("duration_api_ms"), gemini.get("duration_api_ms"), stats.get("duration_api_ms"))
-        turns = _first(res_obj.get("num_turns"), gemini.get("num_turns"), stats.get("num_turns"))
+        cost_vals, dur_vals, api_vals, turn_vals = [], [], [], []
+        inp = cache_read = cache_write = out_tok = 0
+        has_inp = has_cr = has_cw = has_out = False
+        for gemini in gemini_rows:
+            res_obj = gemini.get("result") if isinstance(gemini.get("result"), dict) else {}
+            u = (res_obj.get("usage") if isinstance(res_obj.get("usage"), dict) else None) or (
+                gemini.get("usage") if isinstance(gemini.get("usage"), dict) else {}
+            )
+            stats = (res_obj.get("stats") if isinstance(res_obj.get("stats"), dict) else None) or (
+                gemini.get("stats") if isinstance(gemini.get("stats"), dict) else {}
+            )
+            c = _first(res_obj.get("total_cost_usd"), gemini.get("total_cost_usd"), stats.get("total_cost_usd"))
+            if _is_finite_number(c):
+                cost_vals.append(float(c))
+            dm = _first(res_obj.get("duration_ms"), gemini.get("duration_ms"), stats.get("duration_ms"))
+            if _is_finite_number(dm):
+                dur_vals.append(float(dm))
+            am = _first(res_obj.get("duration_api_ms"), gemini.get("duration_api_ms"), stats.get("duration_api_ms"))
+            if _is_finite_number(am):
+                api_vals.append(float(am))
+            nt = _first(res_obj.get("num_turns"), gemini.get("num_turns"), stats.get("num_turns"))
+            if _is_finite_number(nt):
+                turn_vals.append(int(nt))
+            vi = _first(u.get("input_tokens"), u.get("prompt_tokens"), u.get("promptTokenCount"), stats.get("input_tokens"))
+            if _is_finite_number(vi):
+                inp += int(vi)
+                has_inp = True
+            vcr = _first(u.get("cache_read_tokens"), u.get("cache_read_input_tokens"), u.get("cached_tokens"),
+                         u.get("cached_input_tokens"), u.get("cachedContentTokenCount"), stats.get("cached"))
+            if _is_finite_number(vcr):
+                cache_read += int(vcr)
+                has_cr = True
+            vcw = _first(u.get("cache_write_tokens"), u.get("cache_creation_input_tokens"), 0 if (u or stats) else None)
+            if _is_finite_number(vcw):
+                cache_write += int(vcw)
+                has_cw = True
+            vo = _first(u.get("output_tokens"), u.get("candidates_tokens"), u.get("candidatesTokenCount"), stats.get("output_tokens"))
+            if _is_finite_number(vo):
+                out_tok += int(vo)
+                has_out = True
+
+        turns = sum(turn_vals) if turn_vals else None
         if turns is None:
             tool_done = sum(
                 1 for r in transcript
@@ -114,16 +156,15 @@ def _parse_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:
             )
             turns = tool_done or None
         return {
-            "cost_usd": _first(res_obj.get("total_cost_usd"), gemini.get("total_cost_usd"), stats.get("total_cost_usd")),
+            "cost_usd": sum(cost_vals) if cost_vals else None,
             "turns": turns,
-            "driver_s": round((dur_ms or 0) / 1000) if dur_ms is not None else None,
-            "api_s": round((api_ms or 0) / 1000) if api_ms is not None else None,
+            "driver_s": round(sum(dur_vals) / 1000) if dur_vals else None,
+            "api_s": round(sum(api_vals) / 1000) if api_vals else None,
             "tokens": {
-                "input": _first(u.get("input_tokens"), u.get("prompt_tokens"), u.get("promptTokenCount"), stats.get("input_tokens")),
-                "cache_read": _first(u.get("cache_read_input_tokens"), u.get("cached_tokens"), u.get("cached_input_tokens"),
-                                     u.get("cachedContentTokenCount"), stats.get("cached")),
-                "cache_write": _first(u.get("cache_creation_input_tokens"), 0 if u or stats else None),
-                "output": _first(u.get("output_tokens"), u.get("candidates_tokens"), u.get("candidatesTokenCount"), stats.get("output_tokens")),
+                "input": inp if has_inp else None,
+                "cache_read": cache_read if has_cr else None,
+                "cache_write": cache_write if has_cw else None,
+                "output": out_tok if has_out else None,
             },
         }
 

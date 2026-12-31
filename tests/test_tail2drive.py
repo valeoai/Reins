@@ -50,12 +50,13 @@ def test_run_launches_tail2drive_script(monkeypatch=None):
             raise RuntimeError("stop here")
 
         orig_popen = run.subprocess.Popen
-        orig_healthy, orig_scene, orig_flex = run.healthy, run.has_scene, run.is_flexfuser
+        orig_healthy, orig_scene, orig_flex, orig_lidar = run.healthy, run.has_scene, run.is_flexfuser, run.lidar_used
         try:
             run.subprocess.Popen = popen
             run.healthy = lambda addr: True
             run.has_scene = lambda addr: True
             run.is_flexfuser = lambda addr: False
+            run.lidar_used = lambda addr: False
             try:
                 run.main(["busstop-0006", "--agent", "none", "--config", "bev",
                           "--benchmark", "tail2drive", "--session", str(tmp / "s")])
@@ -64,7 +65,7 @@ def test_run_launches_tail2drive_script(monkeypatch=None):
                 assert str(exc) == "stop here"
         finally:
             run.subprocess.Popen = orig_popen
-            run.healthy, run.has_scene, run.is_flexfuser = orig_healthy, orig_scene, orig_flex
+            run.healthy, run.has_scene, run.is_flexfuser, run.lidar_used = orig_healthy, orig_scene, orig_flex, orig_lidar
 
         cmd, env = started[0]
         assert Path(cmd[1]).name == "run_session_tail2drive.sh"

@@ -73,14 +73,46 @@ fi
 (sp=""; trap 'kill "${sp:-}" 2>/dev/null || true; exit 0' TERM; while true; do nvidia-smi --query-gpu=timestamp,index,utilization.gpu,memory.used --format=csv,noheader,nounits; sleep 10 & sp=$!; wait "$sp" 2>/dev/null || true; done) > "$POOL/gpu_$SLURM_JOB_ID.csv" 2>/dev/null &
 WATCH=$!
 pids=()
+ff_pids=()
 cleanup() {
     kill "${WATCH:-}" 2>/dev/null || true
     for p in ${pids[@]+"${pids[@]}"}; do
         kill "$p" 2>/dev/null || true
     done
+    for p in ${ff_pids[@]+"${ff_pids[@]}"}; do
+        kill "$p" 2>/dev/null || true
+    done
 }
 trap cleanup EXIT INT TERM
 cd "$CODE"
+# Optional local FlexFuser-D1 System-1 /plan server per GPU (for --guarded-cruise on AlpaSim HPC pools).
+FF_BASE_PORT="${FLEXFUSER_BASE_PORT:-8785}"
+if [ -n "${ALPASIM_GARAGE:-}" ] && [ -n "${FLEXFUSER_CKPT:-}" ] && [ -n "${FLEXFUSER_PY:-}" ]; then
+    for g in "${!GPUS[@]}"; do
+        ff_port=$((FF_BASE_PORT + g))
+        CUDA_VISIBLE_DEVICES="${GPUS[g]}" "$FLEXFUSER_PY" -u "$CODE/reins/flexfuser_server.py" \
+            --checkpoint "$FLEXFUSER_CKPT" --host 127.0.0.1 --port "$ff_port" --device cuda:0 \
+            > "$POOL/flexfuser_gpu${g}.log" 2>&1 &
+        ff_pids+=($!)
+    done
+    for g in "${!GPUS[@]}"; do
+        ff_port=$((FF_BASE_PORT + g))
+        ok=0
+        for _ in $(seq 90); do
+            if "$PY" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${ff_port}/health', timeout=2).read()" >/dev/null 2>&1; then
+                ok=1
+                break
+            fi
+            sleep 2
+        done
+        if [ "$ok" != 1 ]; then
+            echo "ERROR: local flexfuser_server on GPU $g (:$ff_port) failed to start" >&2
+            tail -n 30 "$POOL/flexfuser_gpu${g}.log" >&2 || true
+            exit 1
+        fi
+        echo "FLEXFUSER_UP gpu=${GPUS[g]} port=$ff_port"
+    done
+fi
 # Lane k is on GPU k modulo the number of GPUs: the first lanes of a small batch are on different GPUs.
 for ((j = 0; j < PER_GPU; j++)); do
     for g in "${!GPUS[@]}"; do
@@ -89,10 +121,16 @@ for ((j = 0; j < PER_GPU; j++)); do
         # CARLA's -graphicsadapter
         lane_env=(CUDA_VISIBLE_DEVICES="${GPUS[g]}" GPU_RANK=0 LANE_GPU_INDEX="$g")
         if [ -n "${ALPASIM_GARAGE:-}" ]; then
+            # AlpaSim's run_alpasim_local.py overrides CUDA_VISIBLE_DEVICES with services.*.gpus=[GPU_RANK],
+            # so pass the job-local GPU index (GPUS[g]) rather than 0, and keep all job GPUs visible.
+            lane_env=(GPU_RANK="${GPUS[g]}" LANE_GPU_INDEX="$g")
             # AlpaSim's services on this GPU, on ports of this lane's own (Alpasim_garage keeps 25 ranges per GPU)
             node_gpu="$(LOCAL_RANK=$g "$ALPASIM_PY" -m alpasim_garage.ports)"
             ports="$(ALPASIM_GARAGE_NODE_GPU="$node_gpu" "$ALPASIM_PY" -m alpasim_garage.ports "$j" "$node_gpu")"
             lane_env+=(ALPASIM_GARAGE_NODE_GPU="$node_gpu" ALPASIM_GARAGE_PORTS="$ports")
+            if [ -n "${FLEXFUSER_CKPT:-}" ] && [ -n "${FLEXFUSER_PY:-}" ]; then
+                lane_env+=(TFV6_CRUISE_ADDR="127.0.0.1:$((FF_BASE_PORT + g))")
+            fi
         fi
         env "${lane_env[@]}" "$PY" -u reins/hpc_mailbox.py lane "$POOL" "$k" &
         pids+=($!)

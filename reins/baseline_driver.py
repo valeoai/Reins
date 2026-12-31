@@ -25,6 +25,8 @@ from reins.client import ProbeClient  # noqa: E402
 
 WHY = {
     "route": "baseline: follow the sparse nav points at a constant speed, blind to the scene",
+    "tfv6": "baseline: pure closed-loop TransFuser v6 autopilot with no LLM in the loop",
+    "flexfuser": "baseline: pure closed-loop FlexFuser-D1 autopilot with no LLM in the loop",
 }
 
 
@@ -40,27 +42,39 @@ def _waypoints_for_nav(nav: Optional[Sequence[Sequence[float]]]) -> List[List[fl
     return [[2.0, 0.0], [5.0, 0.0]]
 
 
-def run_driver(probe: ProbeClient, *, ticks: int = 40, speed: float = 5.0) -> int:
+def run_driver(probe: ProbeClient, *, policy: str = "route", ticks: int = 40, speed: float = 5.0,
+               replan_every: int = 1) -> int:
     status = probe.call("status")
     if not status.get("ok"):
         print(f"status refused: {status.get('error')}")
         return 1
     n = 0
     while True:
-        percept = probe.call("percept")
-        if not percept.get("ok"):
-            print(f"percept refused: {percept.get('error')}")
-            return 1
-        nav = ((percept.get("observe") or {}).get("nav") or {}).get("route_points_ego")
-        wps = _waypoints_for_nav(nav)
-        reply = probe.call("apply_plan", waypoints=wps, ticks=ticks, target_speed=speed, why=WHY["route"])
+        if policy in ("tfv6", "flexfuser"):
+            cmd_name = "flexfuser_cruise" if policy == "flexfuser" else "tfv6_cruise"
+            reply = probe.call(
+                cmd_name, max_ticks=1200, replan_every=replan_every,
+                pure=(policy == "flexfuser"),
+                creeping=True, wake_on_signal=False, wake_on_maneuver=False,
+                wake_on_hazard=False, wake_on_emergency=False,
+                max_speed_std=999.0, max_route_spread=999.0, stall_ticks=0,
+                percept=False, why=WHY[policy],
+            )
+        else:
+            percept = probe.call("percept")
+            if not percept.get("ok"):
+                print(f"percept refused: {percept.get('error')}")
+                return 1
+            nav = ((percept.get("observe") or {}).get("nav") or {}).get("route_points_ego")
+            wps = _waypoints_for_nav(nav)
+            reply = probe.call("apply_plan", waypoints=wps, ticks=ticks, target_speed=speed, why=WHY["route"])
         n += 1
         if not reply.get("ok"):
             print(f"command refused: {reply.get('error')}")
             return 1
         res = reply.get("result") or {}
         st = reply.get("status") or {}
-        if n % 10 == 0:
+        if policy in ("tfv6", "flexfuser") or n % 10 == 0:
             step_val = st.get("step")
             step_str = "-" if step_val is None else f"{step_val:>5}"
             print(f"cmd {n:>4}  step {step_str}  v={st.get('speed_mps')}  "
@@ -77,11 +91,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--policy", choices=sorted(WHY), required=True)
     ap.add_argument("--ticks", type=int, default=40, help="ticks per command (default %(default)s)")
     ap.add_argument("--speed", type=float, default=5.0, help="route policy: target speed, m/s")
+    ap.add_argument("--replan-every", type=int, default=1, help="tfv6/flexfuser policy: ticks between replans (1=native rate)")
     ap.add_argument("--wait", type=float, default=900.0)
     args = ap.parse_args(argv)
 
     probe = ProbeClient(args.addr, wait_s=args.wait)
-    return run_driver(probe, ticks=args.ticks, speed=args.speed)
+    return run_driver(probe, policy=args.policy, ticks=args.ticks, speed=args.speed, replan_every=args.replan_every)
 
 
 if __name__ == "__main__":
