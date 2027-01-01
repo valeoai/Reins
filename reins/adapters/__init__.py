@@ -3,8 +3,9 @@
 from reins.adapters.claude import Claude
 from reins.adapters.codex import Codex
 from reins.adapters.gemini import Gemini
+from reins.adapters.qwen import Qwen
 
-AGENTS = {cls.name: cls for cls in (Claude, Codex, Gemini)}
+AGENTS = {cls.name: cls for cls in (Claude, Codex, Gemini, Qwen)}
 
 
 def get(name):
