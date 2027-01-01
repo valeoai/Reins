@@ -306,3 +306,37 @@ def test_context_tokens_and_usage_parity_across_adapters():
         "step_update": {"step_type": "agent_response", "state": "DONE",
                         "usage": {"input_tokens": 3500, "cache_read_tokens": 92000}},
     }) == 95500
+
+
+def test_served_model_skips_bad_json_lines(tmp_path):
+    t = tmp_path / "transcript.jsonl"
+    t.write_text('not json with "model" inside\n{"message": {"model": "claude-sonnet-4"}}\n')
+    assert served_model(t) == "claude-sonnet-4"
+
+
+def test_qwen_events_env_and_command(tmp_path, monkeypatch):
+    a = agents.get("qwen")
+    use = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "mcp__carla__probe", "input": {"command": "status"}},
+        {"type": "tool_use", "id": "t2", "name": "run_shell_command", "input": {"command": "ls"}}]}}
+    assert [c.tool for c in a.events(use)] == ["probe", "external:run_shell_command"]
+    res = {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": '{"ok":true}'}]}]}}
+    [r] = list(a.events(res))
+    assert r.tool == "probe" and r.text == '{"ok":true}' and r.ok
+    assert a.final_text({"type": "result", "result": "## Outcome"}) == "## Outcome"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-leak")
+    monkeypatch.setenv("HF_TOKEN", "hf-leak")
+    monkeypatch.setenv("REINS_OPENAI_BASE_URL", "http://127.0.0.1:8001/v1")
+    env = a.environment(tmp_path)
+    assert env["OPENAI_BASE_URL"] == "http://127.0.0.1:8001/v1"
+    assert env["OPENAI_API_KEY"] == "EMPTY" and "HF_TOKEN" not in env and env["HOME"] == str(tmp_path)
+
+    a.prepare(tmp_path, tmp_path, ["-m", "reins.mcp_server"], ["probe", "read"])
+    cmd = a.command(tmp_path, "drive", "qwen3.8-27b", "")
+    assert "--bare" in cmd and "run_shell_command" in cmd and "get_goal" in cmd
+    assert cmd[cmd.index("--allowed-tools") + 1:cmd.index("--approval-mode")] == [
+        "mcp__carla__probe", "mcp__carla__read"]
+    mcp = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
+    assert list(mcp) == ["carla"] and mcp["carla"]["includeTools"] == ["probe", "read"]
