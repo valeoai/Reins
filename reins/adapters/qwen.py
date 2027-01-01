@@ -81,6 +81,9 @@ class Qwen(Agent):
             # then replaces every image with a text placeholder: declare vision and the served context.
             "model": {"generationConfig": {
                 "modalities": {"image": True}, "splitToolMedia": True,
+                # A local server may queue a request while another drive holds the KV cache: wait for
+                # it rather than time out (the default idle guard ends a queued stream).
+                "timeout": 1_800_000, "streamIdleTimeoutMs": 1_200_000, "maxRetries": 10,
                 "contextWindowSize": int(os.environ.get("REINS_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW))}},
             # Deliver documents and probe replies whole, as the other families get them (the default
             # persists outputs over 25k characters to a file the agent may not read).
