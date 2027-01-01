@@ -38,7 +38,7 @@ BUILTIN_TOOLS = (
 class Qwen(Agent):
     name = "qwen"
     cli = "qwen"
-    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script")}
+    tool_names = {t: PREFIX + t for t in ("probe", "read", "write_script", "run_script", "write_mission_log")}
 
     def __init__(self):
         self._calls = {}
@@ -131,3 +131,24 @@ class Qwen(Agent):
 
     def final_text(self, row):
         return row.get("result") if row.get("type") == "result" else None
+
+    # Token accounting for the stateless mission-log mode (--max-context): Qwen Code reports the turn's
+    # prompt size on the first assistant row of a turn and cumulative totals on the result row.
+    def usage(self, row):
+        if row.get("type") == "result":
+            u = row.get("usage")
+            if isinstance(u, dict) and u:
+                return {
+                    "input_tokens": int(u.get("input_tokens", 0) or 0),
+                    "cache_read_input_tokens": int(u.get("cache_read_input_tokens", 0) or 0),
+                    "output_tokens": int(u.get("output_tokens", 0) or 0),
+                }
+        return None
+
+    def context_tokens(self, row):
+        if row.get("type") == "assistant":
+            u = (row.get("message") or {}).get("usage") or {}
+            ctx = int(u.get("input_tokens", 0) or 0) + int(u.get("cache_read_input_tokens", 0) or 0)
+            if ctx > 0:
+                return ctx
+        return None

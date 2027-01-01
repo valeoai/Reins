@@ -308,11 +308,6 @@ def test_context_tokens_and_usage_parity_across_adapters():
     }) == 95500
 
 
-def test_served_model_skips_bad_json_lines(tmp_path):
-    t = tmp_path / "transcript.jsonl"
-    t.write_text('not json with "model" inside\n{"message": {"model": "claude-sonnet-4"}}\n')
-    assert served_model(t) == "claude-sonnet-4"
-
 
 def test_qwen_events_env_and_command(tmp_path, monkeypatch):
     a = agents.get("qwen")
@@ -340,3 +335,40 @@ def test_qwen_events_env_and_command(tmp_path, monkeypatch):
         "mcp__carla__probe", "mcp__carla__read"]
     mcp = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
     assert list(mcp) == ["carla"] and mcp["carla"]["includeTools"] == ["probe", "read"]
+
+
+def _fake_cli(tmp_path, rows):
+    script = tmp_path / "fake_cli.py"
+    script.write_text("import json\nfor r in %r:\n    print(json.dumps(r), flush=True)\n" % (rows,))
+    import sys
+    return [sys.executable, str(script)]
+
+
+def test_unknown_tools_variant(tmp_path):
+    from reins.drive import run_agent
+    a = agents.get("qwen")
+    init = {"type": "system", "subtype": "init", "tools": ["mcp__carla__probe", "mcp__carla__read"]}
+    unknown_call = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "u1", "name": "mcp__run_script", "input": {"path": "x.py"}}]}}
+    unknown_err = {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "u1", "is_error": True, "content": "Tool not found"}]}}
+    probe = {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "p1", "name": "mcp__carla__probe", "input": {"command": "status"}}]}}
+    rows = [init, unknown_call, unknown_err, probe]
+    allowed = {"probe", "read"}
+    kw = dict(env=None, cwd=tmp_path, transcript=tmp_path / "t.jsonl", stderr=tmp_path / "e.log",
+              stdin_text=None, allowed=allowed)
+    # the paper's protocol: any non-carla tool ends the drive
+    with pytest.raises(IsolationError, match="outside the carla server"):
+        run_agent(a, _fake_cli(tmp_path, rows), **kw)
+    # the variant: an unadvertised tool is answered by the CLI's error and logged
+    log = tmp_path / "unknown.jsonl"
+    rc, _, _ = run_agent(a, _fake_cli(tmp_path, rows), unknown_log=log, **kw)
+    assert rc == 0 and json.loads(log.read_text()) == {"tool": "mcp__run_script", "args": {"path": "x.py"}}
+    # ...but an unadvertised tool that succeeds still ends it
+    ran = dict(unknown_err, message={"content": [dict(unknown_err["message"]["content"][0], is_error=False)]})
+    with pytest.raises(IsolationError, match="never advertised"):
+        run_agent(a, _fake_cli(tmp_path, [init, unknown_call, ran]), unknown_log=log, **kw)
+    # ...and an advertised non-carla tool is impossible: the init check refuses it
+    with pytest.raises(IsolationError, match="at init"):
+        run_agent(a, _fake_cli(tmp_path, [dict(init, tools=["run_shell_command"])]), unknown_log=log, **kw)

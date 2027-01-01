@@ -31,9 +31,16 @@ class IsolationError(RuntimeError):
 
 
 def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin_text, allowed, timeout=None,
-              usage_out=None, context_file: Path | None = None):
-    """Stream the agent's events to `transcript`; return (exit code, tool results, final text)."""
+              usage_out=None, context_file: Path | None = None, unknown_log: Path | None = None):
+    """Stream the agent's events to `transcript`; return (exit code, tool results, final text).
+
+    unknown_log: the --unknown-tools error variant (not the paper's protocol). A call to a tool the
+    CLI's init tool list never advertised cannot execute, so the CLI answers it with its own error and
+    the call is logged there instead of ending the drive. The init list itself must then hold only
+    carla tools; a CLI without an init list stays strict; an unadvertised call that succeeds ends the
+    drive."""
     results, final = [], None
+    advertised = None
     with transcript.open("w") as out, stderr.open("w") as err, subprocess.Popen(
             cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=err, cwd=cwd, env=env, text=True) as process:
@@ -47,6 +54,13 @@ def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin
                 row = agent.parse(line)
                 if row is None:
                     continue
+                if (unknown_log is not None and row.get("type") == "system" and row.get("subtype") == "init"
+                        and isinstance(row.get("tools"), list)):
+                    expected = {agent.tool_names[t] for t in allowed if t in agent.tool_names}
+                    extra = [t for t in row["tools"] if t not in expected]
+                    if extra:
+                        raise IsolationError(f"{agent.name} exposed disallowed tool(s) at init: {extra}")
+                    advertised = set(row["tools"])
                 final = agent.final_text(row) or final
                 if context_file is not None:
                     ctx = agent.context_tokens(row)
@@ -58,6 +72,15 @@ def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin
                         usage_out.update(u)
                 for event in agent.events(row):
                     if event.tool not in allowed and not event.allowed_extra:
+                        raw = event.tool[len("external:"):] if event.tool.startswith("external:") else event.tool
+                        if unknown_log is not None and advertised is not None and raw not in advertised:
+                            if event.text is None:  # the call: log it
+                                with unknown_log.open("a") as f:
+                                    f.write(json.dumps({"tool": raw, "args": event.args}) + "\n")
+                                continue
+                            if not event.ok:  # its result: the CLI's own "no such tool" error
+                                continue
+                            raise IsolationError(f"{agent.name} ran a tool it never advertised: {raw}")
                         raise IsolationError(f"{agent.name} used a tool outside the carla server: {event.tool}")
                     if event.text is not None and event.tool in allowed:
                         results.append(event)
@@ -100,7 +123,7 @@ def preflight(agent: Agent, home: Path, work: Path, env, session: Path, addr: st
 
 
 def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, model: str,
-          effort: str, prompt: str) -> int:
+          effort: str, prompt: str, unknown_tools: str = "end") -> int:
     session, code = session.resolve(), code.resolve()
     with tempfile.TemporaryDirectory(prefix=f"reins-{agent.name}-") as temp:
         home = Path(temp)
@@ -113,7 +136,7 @@ def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, m
         meta_path = session / "driver.json"
         meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         meta.update(agent=agent.name, agent_cli=agent.version(), model=model,
-                    reasoning_effort=effort or "model-default", isolation_check="passed",
+                    reasoning_effort=effort or "model-default", isolation_check="passed", unknown_tools=unknown_tools,
                     prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                     driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
                                         for k, p in mcp_server.DOCS.items()})
@@ -122,7 +145,8 @@ def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, m
 
         rc, _, final = run_agent(agent, agent.command(home, prompt, model, effort), env, work,
                                  session / "driver_transcript.jsonl", session / "driver_stderr.log",
-                                 agent.stdin(prompt), set(mcp_server.TOOLS))
+                                 agent.stdin(prompt), set(mcp_server.TOOLS),
+                                 unknown_log=(session / "unknown_tool_calls.jsonl") if unknown_tools == "error" else None)
         if not model:  # the CLI's default model: record the one it reports, if it does
             meta["model"] = served_model(session / "driver_transcript.jsonl") or "cli-default"
             meta_path.write_text(json.dumps(meta, indent=1))
@@ -195,7 +219,7 @@ def _prerun_analyze(session: Path, code: Path, perception: str, frames_dir: str)
 
 def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, perception: str, model: str,
                     effort: str, prefix: str, continuation_prefix: str = "", reset_every: int = 0,
-                    max_context: int = 0, max_spawns: int = 500) -> int:
+                    max_context: int = 0, max_spawns: int = 500, unknown_tools: str = "end") -> int:
     """Drive a route by spawning a fresh agent per chunk (decision cap and/or context-token cap) with mission_log.md."""
     session, code = session.resolve(), code.resolve()
     ticks_dir = session / "ticks"
@@ -235,6 +259,7 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
             agent=agent.name, agent_cli=agent.version(), model=model,
             reasoning_effort=effort or "model-default", isolation_check="passed",
             mode="stateless_mission_log_v3", reset_every=reset_every, max_context=max_context,
+            unknown_tools=unknown_tools,
             static_prefix_sha256=hashlib.sha256(prefix.encode()).hexdigest(),
             continuation_prefix_sha256=hashlib.sha256(cont_prefix.encode()).hexdigest(),
             driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -283,6 +308,7 @@ def drive_stateless(agent: Agent, session: Path, addr: str, code: Path, percepti
                 agent, agent.command(home, full_prompt, model, effort), env, work,
                 t_jsonl, t_stderr, agent.stdin(full_prompt), allowed,
                 usage_out=tick_usage, context_file=context_file_path,
+                unknown_log=(session / "unknown_tool_calls.jsonl") if unknown_tools == "error" else None,
             )
             last_rc = rc
             with combined_transcript.open("a") as ct:

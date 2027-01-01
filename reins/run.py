@@ -101,6 +101,9 @@ def main(argv=None):
     p.add_argument("--agent", required=True, help=f"{', '.join(agents.AGENTS)}, or none (route follower)")
     p.add_argument("--model", default="", help="the agent's model id (default: the agent CLI's own default model)")
     p.add_argument("--effort", default="", help="reasoning effort, if the agent CLI supports it")
+    p.add_argument("--unknown-tools", choices=("end", "error"), default="end",
+                   help="a call to a tool the CLI never advertised: end the drive (the paper's protocol) or "
+                        "let the CLI answer it with an error (a variant, recorded in driver.json)")
     p.add_argument("--config", choices=CONFIGS, default="bev")
     p.add_argument("--benchmark", choices=LEADERBOARD, default="bench2drive")
     p.add_argument("--perception-addr", default=os.environ.get("REINS_PERCEPTION_ADDR", "127.0.0.1:8795"))
@@ -230,9 +233,9 @@ def main(argv=None):
         if chunked:
             rc = drive_stateless(agent, session, addr, code, perception, a.model, a.effort, text,
                                  continuation_prefix=cont_text, reset_every=a.reset_every,
-                                 max_context=a.max_context)
+                                 max_context=a.max_context, unknown_tools=a.unknown_tools)
         else:
-            rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
+            rc = drive(agent, session, addr, code, perception, a.model, a.effort, text, a.unknown_tools)
     except IsolationError as e:
         meta = json.loads((session / "driver.json").read_text())
         meta["isolation"] = f"failed: {e}"
