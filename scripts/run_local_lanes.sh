@@ -7,7 +7,7 @@
 #
 # Lanes: LANES="port:gpu ..." (vLLM port : CARLA GPU), default "8000:6 8001:6 8002:7".
 set -uo pipefail
-ROUTES=$1; OUT=$2; CONFIG=${3:-cam}; BENCH=${4:-bench2drive}
+ROUTES=$(realpath "$1"); OUT=$(realpath -m "$2"); CONFIG=${3:-cam}; BENCH=${4:-bench2drive}  # absolute: runs cd into the repo
 MODEL=${MODEL:-qwen3.8-27b}
 LANES=${LANES:-"8000:6 8001:6 8002:7"}
 REINS=${REINS:-$(cd "$(dirname "$0")/.." && pwd)}
