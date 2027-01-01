@@ -94,6 +94,7 @@ You need Linux, an NVIDIA GPU and ~40 GB of disk.
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | the setup procedure, step by step with checks, written for coding agents (and people) |
 | [`docs/USAGE.md`](docs/USAGE.md) | commands, configurations, agent families, rules for comparable results, licenses |
+| [`docs/OPEN_MODELS.md`](docs/OPEN_MODELS.md) | driving with an open-weights model (Qwen3.8-27B) served locally with vLLM |
 | [`docs/ADDING_AN_AGENT.md`](docs/ADDING_AN_AGENT.md) | support another agent CLI with one small adapter |
 | [`prompts/`](prompts) | exactly what the driving agent reads: the driving loop, the operator guide, the protocol |
 
