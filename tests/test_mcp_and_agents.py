@@ -335,7 +335,7 @@ def test_qwen_events_env_and_command(tmp_path, monkeypatch):
 
     a.prepare(tmp_path, tmp_path, ["-m", "reins.mcp_server"], ["probe", "read"])
     cmd = a.command(tmp_path, "drive", "qwen3.8-27b", "")
-    assert "--bare" in cmd and "run_shell_command" in cmd and "get_goal" in cmd
+    assert "--bare" not in cmd and "run_shell_command" in cmd and "get_goal" in cmd
     assert cmd[cmd.index("--allowed-tools") + 1:cmd.index("--approval-mode")] == [
         "mcp__carla__probe", "mcp__carla__read"]
     mcp = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
