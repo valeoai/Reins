@@ -6,6 +6,11 @@
    connect, read `protocol` and call `status`, and use nothing else.
 3. The drive: every tool event in the agent's stream is checked against the four carla tools; any
    other tool ends the drive (an agent failure, never rerun).
+
+   Variant (not the paper's protocol; recorded as unknown_tools="error" in driver.json): with
+   --unknown-tools error, a call to a tool the CLI never advertised (its init tool list, which must be
+   carla tools only) cannot run, so it does not end the drive: the CLI answers it with its own error,
+   and the call is counted in unknown_tool_calls.jsonl. CLIs that emit no init tool list stay strict.
 """
 
 from __future__ import annotations
@@ -36,8 +41,10 @@ class IsolationError(RuntimeError):
 _ALLOWED_INIT_META_TOOLS = frozenset({"ToolSearch"})
 
 
-def _check_init_tools(agent: Agent, row: dict, allowed) -> None:
-    """If the CLI emits an init tool list (e.g. Claude system/init), verify no extra tools are exposed."""
+def _check_init_tools(agent: Agent, row: dict, allowed):
+    """If the CLI emits an init tool list (e.g. Claude system/init), verify no extra tools are exposed.
+
+    Returns the advertised tool names (None if this row is not an init list)."""
     if row.get("type") == "system" and row.get("subtype") == "init":
         advertised = row.get("tools")
         if isinstance(advertised, list) and agent.tool_names:
@@ -49,11 +56,23 @@ def _check_init_tools(agent: Agent, row: dict, allowed) -> None:
                 raise IsolationError(
                     f"{agent.name} exposed disallowed tool(s) at init: {disallowed}"
                 )
+            return {t for t in advertised if isinstance(t, str)}
+    return None
 
 
-def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin_text, allowed, timeout=None):
-    """Stream the agent's events to `transcript`; return (exit code, tool results, final text)."""
+def _raw_tool_name(agent: Agent, tool: str) -> str:
+    """The name the CLI used, from an adapter's generic event name ("external:<name>" for non-carla tools)."""
+    return tool[len("external:"):] if tool.startswith("external:") else tool
+
+
+def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin_text, allowed, timeout=None,
+              unknown_log: Path = None):
+    """Stream the agent's events to `transcript`; return (exit code, tool results, final text).
+
+    unknown_log: the --unknown-tools error variant (see the module docstring): calls to tools the CLI's
+    init list did not advertise are appended there instead of ending the drive."""
     results, final = [], None
+    advertised = None
     deadline = time.monotonic() + timeout if timeout is not None else None
     with transcript.open("w") as out, stderr.open("w") as err, subprocess.Popen(
             cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
@@ -72,10 +91,22 @@ def run_agent(agent: Agent, cmd, env, cwd, transcript: Path, stderr: Path, stdin
             row = agent.parse(line)
             if row is None:
                 return
-            _check_init_tools(agent, row, allowed)
+            nonlocal advertised
+            listed = _check_init_tools(agent, row, allowed)
+            if listed is not None:
+                advertised = listed
             final = agent.final_text(row) or final
             for event in agent.events(row):
                 if event.tool not in allowed and not event.allowed_extra:
+                    raw = _raw_tool_name(agent, event.tool)
+                    if unknown_log is not None and advertised is not None and raw not in advertised:
+                        if event.text is None:  # the call: log it
+                            with unknown_log.open("a") as f:
+                                f.write(json.dumps({"tool": raw, "args": event.args}) + "\n")
+                            continue
+                        if not event.ok:  # its result: the CLI's own "no such tool" error
+                            continue
+                        raise IsolationError(f"{agent.name} ran a tool it never advertised: {raw}")
                     raise IsolationError(f"{agent.name} used a tool outside the carla server: {event.tool}")
                 if event.text is not None and event.tool in allowed:
                     results.append(event)
@@ -181,7 +212,7 @@ def preflight(agent: Agent, home: Path, work: Path, env, session: Path, addr: st
 
 
 def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, model: str,
-          effort: str, prompt: str) -> int:
+          effort: str, prompt: str, unknown_tools: str = "end") -> int:
     session, code = session.resolve(), code.resolve()
     with tempfile.TemporaryDirectory(prefix=f"reins-{agent.name}-") as temp:
         home = Path(temp)
@@ -195,6 +226,7 @@ def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, m
         meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
         meta.update(agent=agent.name, agent_cli=agent.version(), model=model,
                     reasoning_effort=effort or "model-default", isolation_check="passed",
+                    unknown_tools=unknown_tools,
                     prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                     driver_docs_sha256={k: hashlib.sha256(p.read_bytes()).hexdigest()
                                         for k, p in mcp_server.DOCS.items()})
@@ -203,7 +235,8 @@ def drive(agent: Agent, session: Path, addr: str, code: Path, perception: str, m
 
         rc, _, final = run_agent(agent, agent.command(home, prompt, model, effort), env, work,
                                  session / "driver_transcript.jsonl", session / "driver_stderr.log",
-                                 agent.stdin(prompt), set(mcp_server.TOOLS))
+                                 agent.stdin(prompt), set(mcp_server.TOOLS),
+                                 unknown_log=(session / "unknown_tool_calls.jsonl") if unknown_tools == "error" else None)
         if not model:  # the CLI's default model: record the one it reports, if it does
             meta["model"] = served_model(session / "driver_transcript.jsonl") or "cli-default"
             meta_path.write_text(json.dumps(meta, indent=1))
