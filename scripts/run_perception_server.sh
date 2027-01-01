@@ -23,9 +23,10 @@ TFV6_ARGS=()
 if [ "${BEV:-0}" = 1 ]; then
     BPY="$REPO_ROOT/.venv-bev/bin/python"
     [ -x "$BPY" ] || { echo "ERROR: run scripts/setup_bev.sh first" >&2; exit 1; }
+    TFV6_CKPT="${TFV6_CHECKPOINT:-$REPO_ROOT/third_party/lead/outputs/checkpoints/visiononly_resnet34}"
     env -u LD_LIBRARY_PATH PYTHONPATH="$REPO_ROOT/third_party/lead" \
         "$BPY" "$REPO_ROOT/reins/tfv6_server.py" \
-        --checkpoint "$REPO_ROOT/third_party/lead/outputs/checkpoints/visiononly_resnet34" \
+        --checkpoint "$TFV6_CKPT" \
         --host 127.0.0.1 --port "${BEV_PORT:-8785}" --device "$DEV" &
     BEV_PID=$!
     TFV6_ARGS=(--tfv6-addr "127.0.0.1:${BEV_PORT:-8785}")

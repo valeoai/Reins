@@ -314,15 +314,25 @@ def make_handler(models, tfv6_addr: Optional[str] = None):
                     payload["scene_ok"] = scene_ok
                     payload["scene_model"] = scene_model
                 self._send(200, payload)
+            elif self.path == "/tfv6_health":
+                addr = self._tfv6_addr()
+                if not addr:
+                    return self._send(404, {"ok": False, "error": "no TransFuser service in this session"})
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    with opener.open(f"http://{addr}/health", timeout=10) as r:
+                        self._send(200, json.loads(r.read()))
+                except Exception as e:
+                    self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
             else:
                 self._send(404, {"ok": False, "error": "unknown path"})
 
         def do_POST(self):
             t0 = time.time()
-            if self.path == "/scene":
-                # TransFuser v6 perception (reins/tfv6_server.py), forwarded so the driver's
-                # code tool still talks to exactly one address.
-                return self._forward_scene(t0)
+            if self.path in ("/scene", "/plan"):
+                # TransFuser v6 perception/planning (reins/tfv6_server.py), forwarded so the
+                # session talks to one perception address.
+                return self._forward_tfv6(self.path, t0)
             if self.path not in ("/depth", "/segment"):
                 return self._send(404, {"ok": False, "error": "unknown path"})
             try:
@@ -371,8 +381,7 @@ def make_handler(models, tfv6_addr: Optional[str] = None):
                     except Exception:
                         pass
                 self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc(limit=3)})
-
-        def _forward_scene(self, t0: float) -> None:
+        def _forward_tfv6(self, path: str, t0: float) -> None:
             addr = self._tfv6_addr()
             if not addr:
                 return self._send(404, {"ok": False, "error": "no TransFuser scene service in this session"})
@@ -381,7 +390,7 @@ def make_handler(models, tfv6_addr: Optional[str] = None):
             except _BadRequest as e:
                 return self._send(e.code, {"ok": False, "error": str(e)})
             try:
-                req = urllib.request.Request(f"http://{addr}/scene", data=raw, headers={"Content-Type": "application/json"})
+                req = urllib.request.Request(f"http://{addr}{path}", data=raw, headers={"Content-Type": "application/json"})
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 with opener.open(req, timeout=120) as r:
                     out = json.loads(r.read())

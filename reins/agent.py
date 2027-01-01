@@ -52,6 +52,7 @@ from reins import privileged_extras as px  # noqa: E402
 from reins.motion_model import MotionModel, box_corners, poly_distance  # noqa: E402
 from reins.pid import PIDController  # noqa: E402
 from reins.server import CommandServer  # noqa: E402
+from reins import tfv6_control, tfv6_guard, tfv6_sensors  # noqa: E402
 
 # dense = the sensors view plus ground-truth depth + instance segmentation arrays (reins/gt_dense.py).
 # Not Bench2Drive-eligible: an upper bound for pixel-level perception, its own result bucket.
@@ -94,17 +95,19 @@ HELP: Dict[str, str] = {
     "dump_frame": "state.json + cameras + bev.png into frames/frame_<step>/",
     "apply_plan waypoints ticks [target_speed] [stop_on_collision]":
         "track ego-frame [[fwd,left],...] (>=2 pts, plan_interval_s apart) for ticks",
+    "tfv6_cruise [max_ticks] [max_speed] [wake_on_signal] [wake_on_maneuver] [wake_on_hazard] [max_speed_std] [max_route_spread] [stall_ticks]":
+        "guarded closed-loop TransFuser v6 autopilot (10 Hz); stops early and returns control on hazards, signals, maneuvers, ensemble uncertainty, or stall",
     "set_control steer throttle brake ticks [stop_on_collision]": "raw control for ticks",
-    "hold [ticks]": "brake; with ticks, also advance",
+    "hold [ticks] [wake_on_green]": "brake; with ticks, also advance (with wake_on_green=true under --guarded-cruise, polls TFv6 BEV every 1 s and wakes as soon as a red light turns green or an emergency vehicle appears)",
     "record on [every]": "toggle camera frame logging to camera_log/ (for tools/make_video.py)",
     "shutdown": "abort the route (scored as an agent failure)",
-    "why": "justification string, REQUIRED on every driving command (apply_plan, set_control, hold, tick, "
+    "why": "justification string, REQUIRED on every driving command (apply_plan, tfv6_cruise, set_control, hold, tick, "
            "run_until_*, shutdown): what you observed and why this command follows from it",
 }
 _PRIVILEGED_EVENTS = ("collision", "infraction")
 # Commands that decide what the ego does. With require_justification they must carry why="...", and
 # every accepted one is logged to decisions.jsonl / decisions.txt with its outcome.
-_DRIVING_COMMANDS = ("apply_plan", "set_control", "hold", "tick", "run_until_frame", "run_until_event", "shutdown")
+_DRIVING_COMMANDS = ("apply_plan", "tfv6_cruise", "set_control", "hold", "tick", "run_until_frame", "run_until_event", "shutdown")
 _ADVANCE_EVENTS = ("stopped", "plan_done") + _PRIVILEGED_EVENTS
 
 
@@ -265,12 +268,41 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         self._truth_rig = None
         self._truth_rig_step = -1
         self._truth_traj = None
-        self._tfv6_cameras = TFV6_CAMERAS if os.environ.get("TFV6_CAMERAS", "0") == "1" else []
+        self._tfv6_lidar = os.environ.get("TFV6_LIDAR", "0") == "1"
+        self._tfv6_radar = os.environ.get("TFV6_RADAR", "1" if self._tfv6_lidar else "0") == "1"
+        self._tfv6_num_cams = int(os.environ.get("TFV6_NUM_CAMERAS", "3" if self._tfv6_lidar else "6"))
+        if os.environ.get("TFV6_CAMERAS", "0") == "1":
+            self._tfv6_cameras = (
+                [dict(c) for c in tfv6_sensors.TFV6_3CAMERAS]
+                if self._tfv6_num_cams == 3
+                else [dict(c) for c in TFV6_CAMERAS]
+            )
+        else:
+            self._tfv6_cameras = []
+        self._tfv6_cruise_addr = os.environ.get("TFV6_CRUISE_ADDR", "").strip()
+        mode = os.environ.get("TFV6_GUARD_MODE", "strict").strip().lower()
+        self._tfv6_guard_mode = mode if mode in tfv6_guard.GUARD_MODES else "strict"
+        self._tfv6_state: Optional[Dict[str, Any]] = None
+        self._tfv6_ego_wps: Optional[np.ndarray] = None
+        self._tfv6_route_planner: Optional[tfv6_control.LeadRoutePlanner] = None
+        self._tfv6_ctrl: Optional[tfv6_control.LeadClosedLoopController] = (
+            tfv6_control.LeadClosedLoopController(
+                enable_stop_sign=True,
+                enable_creeping=os.environ.get("TFV6_CREEPING", "0") == "1",
+            )
+            if self._tfv6_cruise_addr
+            else None
+        )
+        self._lidar_buf = tfv6_sensors.LidarRadarBuffer(stack_size=5) if self._tfv6_lidar else None
         if self._tfv6_cameras:
-            self._cameras = [c for c in self._cameras if c["id"] in ("CAM_FRONT", "CAM_BACK")] + \
-                [dict(c) for c in self._tfv6_cameras]
+            if len(self._tfv6_cameras) == 3:
+                # 4 stock driver cameras + 3 TFv6 front cameras = 7 RGB (within the 8-camera limit).
+                self._cameras = [dict(c) for c in self._cameras] + [dict(c) for c in self._tfv6_cameras]
+            else:
+                self._cameras = [c for c in self._cameras if c["id"] in ("CAM_FRONT", "CAM_BACK")] + \
+                    [dict(c) for c in self._tfv6_cameras]
         self._percept_cams = list(cfg["percept"]["cams"])
-        if self._tfv6_cameras:
+        if self._tfv6_cameras and len(self._tfv6_cameras) != 3:
             self._percept_cams = ["CAM_FRONT", "TFV6_1", "TFV6_3", "CAM_BACK"]
         self._percept_scale = float(cfg["percept"]["scale"])
         self._percept_on_advance = bool(cfg["percept"]["on_advance"])
@@ -365,6 +397,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
              "roll": 0.0, "pitch": 0.0, "yaw": 0.0, "sensor_tick": 0.01},
             {"type": "sensor.speedometer", "id": "SPEED", "reading_frequency": 20},
         ]
+        if self._tfv6_lidar:
+            specs += [dict(s) for s in tfv6_sensors.TFV6_LIDAR_SPECS]
+            if self._tfv6_radar:
+                specs += [dict(s) for s in tfv6_sensors.TFV6_RADAR_SPECS]
         return specs
 
     def set_global_plan(self, global_plan_gps, global_plan_world_coord) -> None:
@@ -402,6 +438,7 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             self._route = np.asarray(pts, dtype=np.float64)
             self._route_options = opts
             self._route_cum = geo.cumulative_arclength(self._route)
+            self._tfv6_route_planner = tfv6_control.LeadRoutePlanner(self._route, self._route_options)
 
     def set_scenario(self, scenario) -> None:
         """Called by the patched evaluator before the first tick: enables the live score."""
@@ -468,6 +505,16 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         if self._want_gt_dense and self._dense_rig is None:
             self._start_dense_rig()
         self._advance_track_pose(speed)
+        if self._lidar_buf is not None and self._ego is not None:
+            l1 = input_data["TFV6_LIDAR_1"][1] if "TFV6_LIDAR_1" in input_data else None
+            l2 = input_data["TFV6_LIDAR_2"][1] if "TFV6_LIDAR_2" in input_data else None
+            rads = [input_data[f"TFV6_RADAR_{i}"][1] if f"TFV6_RADAR_{i}" in input_data else None for i in range(1, 5)]
+            self._lidar_buf.push(l1, l2, rads, self._ego["speed"], self._ego["yaw"], self._sim_time)
+        if self._ego is not None:
+            if self._tfv6_route_planner is not None:
+                self._tfv6_route_planner.update((self._ego["x"], self._ego["y"]))
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.update_ego_motion(self._ego["speed"], self._ego["yaw"], self._sim_time)
         self._last_t = self._sim_time
         self._update_route_progress()
         self._stopped_run = self._stopped_run + 1 if speed < self._stopped_speed else 0
@@ -655,6 +702,10 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             return "collision"
         if a["kind"] == "ticks":
             return "ticks" if a["ticks"] >= a["n"] else None
+        if a["kind"] == "tfv6":
+            return self._tfv6_step_reason(a)
+        if a["kind"] == "tfv6_wait":
+            return self._tfv6_wait_reason(a)
         if a["kind"] == "frame":
             return "frame" if self.step >= a["target"] else None
         if a.get("max_ticks") and a["ticks"] >= a["max_ticks"]:
@@ -675,6 +726,21 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         assert a is not None
         try:
             result: Dict[str, Any] = {"reason": reason, "ticks_advanced": a["ticks"]}
+            if a["kind"] in ("tfv6", "tfv6_wait") and self._tfv6_state is not None:
+                st = self._tfv6_state
+                result["tfv6_cruise"] = {
+                    "replan_calls": st["replan_calls"],
+                    "min_speed_mps": _r(st["min_speed"], 2),
+                    "max_speed_mps": _r(st["max_speed"], 2),
+                    "last_target_speed_mps": _r(st["last_target_speed"], 2),
+                    "last_brake_prob": _r(st["last_brake_prob"], 3),
+                    "max_speed_std_mps": _r(st["max_speed_std"], 2),
+                    "max_route_spread_m": _r(st["max_route_spread"], 2),
+                    "trigger": st.get("trigger"),
+                    "trigger_detail": st.get("trigger_detail", ""),
+                }
+                self._tfv6_state = None
+                self._mode = "hold"
             if a.get("notices"):
                 result["notices"] = a["notices"]
             if not self._sensors_only:
@@ -830,9 +896,56 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                 self._pred_log.write(json.dumps({"step": self.step, "decision": self._decision_i + 1, "ticks": ticks,
                                                  "ego_world": [e["x"], e["y"], e["yaw"]], "poses": pred["poses"]}) + "\n")
                 self._pred_log.flush()
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.reset_lateral()
             self._plan_done = False
+            self._tfv6_state = None
             self._mode = "plan"
             self._start_advance("ticks", cmd, n=ticks)
+            return None
+        if name == "tfv6_cruise":
+            if not self._tfv6_cruise_addr or not self._tfv6_cameras:
+                return {"ok": False, "error": "tfv6_cruise is not enabled in this session (requires --guarded-cruise with --config bev)"}
+            is_exc = self._tfv6_guard_mode == "exception"
+            default_ticks = 600 if is_exc else 200
+            max_ticks = max(1, min(1200, int(cmd.get("max_ticks", default_ticks))))
+            if cmd.get("max_speed") is None:
+                max_speed = None if is_exc else 10.0
+            else:
+                max_speed = max(0.0, float(cmd["max_speed"]))
+            gcfg = dict(tfv6_guard.GUARD_MODES.get(self._tfv6_guard_mode, tfv6_guard.DEFAULT_GUARD_CFG))
+            for k in ("wake_on_signal", "wake_on_maneuver", "wake_on_hazard", "wake_on_emergency"):
+                if k in cmd and cmd[k] is not None:
+                    gcfg[k] = bool(cmd[k])
+            for k in ("signal_dist_m", "maneuver_dist_m", "hazard_dist_m", "emergency_dist_m", "max_speed_std", "max_route_spread"):
+                if k in cmd and cmd[k] is not None:
+                    gcfg[k] = float(cmd[k])
+            for k in ("stall_ticks", "stall_ticks_red"):
+                if k in cmd and cmd[k] is not None:
+                    gcfg[k] = max(0, int(cmd[k]))
+            spd0 = float((self._ego or {}).get("speed", 0.0))
+            default_replan = max(1, int(os.environ.get("TFV6_REPLAN_EVERY", "1")))
+            if self._tfv6_ctrl is not None and bool(cmd.get("creeping", False)) and self._tfv6_ctrl.force_move is None:
+                self._tfv6_ctrl.force_move = tfv6_control.LeadForceMovePostProcessor()
+            state: Dict[str, Any] = {
+                "guard_cfg": gcfg,
+                "max_speed_cap": max_speed,
+                "replan_every": max(1, int(cmd.get("replan_every", default_replan))),
+                "replan_calls": 0,
+                "min_speed": spd0,
+                "max_speed": spd0,
+                "cruise_stall_ticks": 0,
+                "max_speed_std": 0.0,
+                "max_route_spread": 0.0,
+                "last_target_speed": 0.0,
+                "last_brake_prob": 0.0,
+                "trigger": None,
+                "trigger_detail": "",
+            }
+            self._tfv6_replan(state)
+            self._tfv6_state = state
+            self._mode = "tfv6"
+            self._start_advance("tfv6", cmd, max_ticks=max_ticks)
             return None
         if name == "set_control":
             raw = {k: float(cmd[k]) for k in ("steer", "throttle", "brake")}
@@ -848,7 +961,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "throttle below 0 is applied as 0: this car has no reverse (the leaderboard keeps the gearbox "
                     "automatic). To get unstuck, steer away from the contact and use positive throttle; do not "
                     "steer hard while stopped against something")
-            self._raw, self._mode = raw, "raw"
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.reset_lateral()
+            self._raw, self._mode, self._tfv6_state = raw, "raw", None
             self._start_advance("ticks", cmd, n=ticks)
             return None
         if name == "hold":
@@ -861,11 +976,32 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
                     "collision_sensor is off in config"
                 if cmd.get("percept", self._percept_on_advance):
                     self._validate_percept_args(cmd)
-            self._mode, self._plan_world, self._plan_speed = "hold", None, None
+            if self._tfv6_ctrl is not None:
+                self._tfv6_ctrl.reset_lateral()
+            self._mode, self._plan_world, self._plan_speed, self._tfv6_state = "hold", None, None, None
             self._plan_start_world, self._plan_spacing_speed, self._plan_seg = None, None, 0
             self._track_pose = None
             if ticks is not None:
-                self._start_advance("ticks", cmd, n=ticks)
+                if bool(cmd.get("wake_on_green", False)):
+                    if not self._tfv6_cruise_addr or not self._tfv6_cameras:
+                        return {"ok": False, "error": "hold(wake_on_green=true) requires --guarded-cruise with --config bev"}
+                    spd0 = float((self._ego or {}).get("speed", 0.0))
+                    self._tfv6_state = {
+                        "replan_every": max(5, int(cmd.get("poll_every", 20))),
+                        "signal_dist_m": float(cmd.get("signal_dist_m", 26.0)),
+                        "replan_calls": 0,
+                        "min_speed": spd0,
+                        "max_speed": spd0,
+                        "max_speed_std": 0.0,
+                        "max_route_spread": 0.0,
+                        "last_target_speed": 0.0,
+                        "last_brake_prob": 1.0,
+                        "trigger": None,
+                        "trigger_detail": "",
+                    }
+                    self._start_advance("tfv6_wait", cmd, max_ticks=max(1, min(2000, ticks)))
+                else:
+                    self._start_advance("ticks", cmd, n=ticks)
                 return None
             return {"ok": True}
         if name == "record":
@@ -887,7 +1023,27 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             control.throttle = float(np.clip(self._raw["throttle"], 0.0, 1.0))
             control.brake = float(np.clip(self._raw["brake"], 0.0, 1.0))
             return control
-        if self._mode != "plan" or self._plan_world is None:
+        if self._mode not in ("plan", "tfv6") or self._plan_world is None:
+            control.brake = 1.0
+            return control
+
+        if self._mode == "tfv6" and self._tfv6_ctrl is not None:
+            replan_every = int((self._tfv6_state or {}).get("replan_every", 1))
+            if replan_every == 1 and self._tfv6_ego_wps is not None and len(self._tfv6_ego_wps) >= 2:
+                plan_ego = self._tfv6_ego_wps
+            elif self._plan_world is not None:
+                p = self._track_pose or e
+                plan_ego = geo.world_to_ego((p["x"], p["y"]), p["yaw"], self._plan_world)
+            else:
+                control.brake = 1.0
+                return control
+            latest_lidar = self._lidar_buf.latest_lidar_xyz() if self._lidar_buf is not None else None
+            ts = float(self._plan_speed) if self._plan_speed is not None else 0.0
+            steer, throttle, brake = self._tfv6_ctrl.step(plan_ego, ts, e["speed"], latest_lidar_xyz=latest_lidar)
+            control.steer, control.throttle, control.brake = steer, throttle, brake
+            return control
+
+        if self._mode == "tfv6" and self._plan_speed is not None and self._plan_speed < 0.05:
             control.brake = 1.0
             return control
 
@@ -915,9 +1071,9 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         remaining_s = float(cum[-1] - s_ego)
         on_final_seg = seg >= len(track_ego) - 2
         last = plan_ego[-1]
-        if remaining_s < 1.5 or (on_final_seg and float(np.hypot(last[0], last[1])) < 1.5):
+        if self._mode == "plan" and (remaining_s < 1.5 or (on_final_seg and float(np.hypot(last[0], last[1])) < 1.5)):
             self._plan_done = True
-        if self._plan_done:
+        if self._mode == "plan" and self._plan_done:
             control.brake = 1.0
             return control
         if self.pid.steer_mode == "fixed":
@@ -935,14 +1091,165 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
             control.manual_gear_shift, control.gear = True, gear
         return control
 
+    # ------------------------------------------------------------------ guarded TFv6 cruise
+    def _encode_tfv6_jpeg(self) -> bytes:
+        assert self._last_input is not None
+        imgs = [np.ascontiguousarray(self._last_input[c["id"]][1][:, :, :3]) for c in self._tfv6_cameras]
+        ok, buf = cv2.imencode(".jpg", np.concatenate(imgs, axis=1), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            raise RuntimeError("failed to JPEG-encode TFV6_rgb frame")
+        return buf.tobytes()
+
+    def _tfv6_lidar_radar_b64(self) -> Tuple[Optional[str], Optional[str]]:
+        if self._lidar_buf is None:
+            return None, None
+        lidar_f16, radar_f32 = self._lidar_buf.accumulated()
+        return tfv6_sensors.encode_npy_b64(lidar_f16), (
+            tfv6_sensors.encode_npy_b64(radar_f32) if self._tfv6_radar else None
+        )
+
+    def _tfv6_replan(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Run one sensors-only TFv6 /plan query and update the active local plan."""
+        e = self._ego
+        assert e is not None
+        if self._tfv6_route_planner is not None:
+            tp_prev, tp_curr, tp_next, cmd, next_cmd = self._tfv6_route_planner.select_target_points(
+                (e["x"], e["y"]), e["yaw"],
+            )
+        else:
+            tp_prev, tp_curr, tp_next, cmd, next_cmd = tfv6_guard.select_target_points(
+                self._route, self._route_options, self._route_cum, self._route_s,
+                (e["x"], e["y"]), e["yaw"],
+            )
+        lidar_b64, radar_b64 = self._tfv6_lidar_radar_b64()
+        resp = tfv6_guard.request_plan(
+            self._tfv6_cruise_addr, self._encode_tfv6_jpeg(), e["speed"],
+            tp_prev, tp_curr, tp_next, cmd, next_cmd,
+            lidar_npy_b64=lidar_b64, radar_npy_b64=radar_b64,
+        )
+        wps = np.asarray(resp.get("waypoints") or [], dtype=np.float64)
+        if wps.ndim == 2 and wps.shape[1] == 2 and len(wps) >= 2:
+            self._tfv6_ego_wps = wps
+            self._plan_world = geo.ego_to_world((e["x"], e["y"]), e["yaw"], wps)
+            # Dead-reckon inter-replan tracking (zero GNSS wander) when replan_every > 1.
+            self._track_pose = {"x": e["x"], "y": e["y"], "yaw": e["yaw"]} if self._sensors_only else None
+            self._plan_done = False
+        if self._tfv6_ctrl is not None:
+            self._tfv6_ctrl.ingest_plan_boxes(resp.get("boxes") or [])
+        ts = float(resp.get("target_speed_mps", 0.0))
+        if state["max_speed_cap"] is not None:
+            ts = min(ts, state["max_speed_cap"])
+        self._plan_speed = max(0.0, ts)
+        state["replan_calls"] += 1
+        state["last_target_speed"] = self._plan_speed
+        state["last_brake_prob"] = float(resp.get("brake_prob", 0.0))
+        state["max_speed_std"] = max(state["max_speed_std"], float(resp.get("speed_std_mps", 0.0)))
+        state["max_route_spread"] = max(state["max_route_spread"], float(resp.get("route_spread_m", 0.0)))
+        return resp
+
+    def _tfv6_step_reason(self, a: Dict[str, Any]) -> Optional[str]:
+        """Tick update & sensors-only watchdog check during `tfv6_cruise`."""
+        st = self._tfv6_state
+        if st is None:
+            return "ticks"
+        spd = float((self._ego or {}).get("speed", 0.0))
+        st["min_speed"] = min(st["min_speed"], spd)
+        st["max_speed"] = max(st["max_speed"], spd)
+        st["cruise_stall_ticks"] = st["cruise_stall_ticks"] + 1 if spd < 0.3 else 0
+
+        if a["ticks"] >= a["max_ticks"]:
+            return "ticks"
+        if a["ticks"] % st["replan_every"] != 0:
+            return None
+
+        try:
+            resp = self._tfv6_replan(st)
+        except Exception as e:
+            st["trigger"] = "server_error"
+            st["trigger_detail"] = f"{type(e).__name__}: {e}"
+            self._mode = "hold"
+            return "tfv6_guard:server_error"
+
+        gcfg = st["guard_cfg"]
+        nav_maneuver = (
+            tfv6_guard.next_maneuver_ahead(
+                self._route_options, self._route_cum, self._route_s,
+                route_idx=self._route_idx, max_dist_m=float(gcfg.get("maneuver_dist_m", 22.0)),
+            )
+            if gcfg.get("wake_on_maneuver", True)
+            else None
+        )
+        trigger, detail = tfv6_guard.evaluate_guards(
+            resp, speed_mps=spd, cruise_stall_ticks=st["cruise_stall_ticks"],
+            nav_maneuver=nav_maneuver, cfg=gcfg,
+        )
+        if trigger is not None:
+            st["trigger"] = trigger
+            st["trigger_detail"] = detail
+            return f"tfv6_guard:{trigger}"
+        return None
+
+    def _tfv6_wait_reason(self, a: Dict[str, Any]) -> Optional[str]:
+        """Sensors-only red-light/hazard watcher while stopped in `hold(..., wake_on_green=True)`."""
+        st = self._tfv6_state
+        if st is None:
+            return "ticks"
+        spd = float((self._ego or {}).get("speed", 0.0))
+        st["min_speed"] = min(st["min_speed"], spd)
+        st["max_speed"] = max(st["max_speed"], spd)
+        if a["ticks"] >= a["max_ticks"]:
+            return "ticks"
+        if a["ticks"] % st["replan_every"] != 0:
+            return None
+        e = self._ego
+        assert e is not None
+        try:
+            if self._tfv6_route_planner is not None:
+                tp_prev, tp_curr, tp_next, cmd, next_cmd = self._tfv6_route_planner.select_target_points(
+                    (e["x"], e["y"]), e["yaw"],
+                )
+            else:
+                tp_prev, tp_curr, tp_next, cmd, next_cmd = tfv6_guard.select_target_points(
+                    self._route, self._route_options, self._route_cum, self._route_s,
+                    (e["x"], e["y"]), e["yaw"],
+                )
+            lidar_b64, radar_b64 = self._tfv6_lidar_radar_b64()
+            resp = tfv6_guard.request_plan(
+                self._tfv6_cruise_addr, self._encode_tfv6_jpeg(), spd,
+                tp_prev, tp_curr, tp_next, cmd, next_cmd,
+                lidar_npy_b64=lidar_b64, radar_npy_b64=radar_b64,
+            )
+        except Exception as exc:
+            st["trigger"] = "server_error"
+            st["trigger_detail"] = f"{type(exc).__name__}: {exc}"
+            return "tfv6_guard:server_error"
+        st["replan_calls"] += 1
+        st["last_target_speed"] = float(resp.get("target_speed_mps", 0.0))
+        st["last_brake_prob"] = float(resp.get("brake_prob", 1.0))
+        st["max_speed_std"] = max(st["max_speed_std"], float(resp.get("speed_std_mps", 0.0)))
+        st["max_route_spread"] = max(st["max_route_spread"], float(resp.get("route_spread_m", 0.0)))
+        trigger, detail = tfv6_guard.evaluate_wait_guards(resp, signal_dist_m=st["signal_dist_m"])
+        if trigger is not None:
+            st["trigger"] = trigger
+            st["trigger_detail"] = detail
+            return f"tfv6_guard:{trigger}"
+        return None
+
     # ------------------------------------------------------------------ route + score
     def _update_route_progress(self) -> None:
         if self._route is None or self._ego is None:
             return
+        # Keep the projection search strictly within 60 m ahead (or anchored near the sequential
+        # LeadRoutePlanner head) so looping LB2 routes like Town03 route 16 cannot snap to the finish.
+        hint = self._route_idx
+        if self._tfv6_route_planner is not None:
+            head = self._tfv6_route_planner.head_idx
+            if abs(hint - head) > 2:
+                hint = head
         self._route_idx, self._route_s, self._route_lat = geo.project_on_route(
             self._route, (self._ego["x"], self._ego["y"]),
-            hint_idx=self._route_idx, window=self._route_window,
-            max_ahead_m=150.0, max_behind_m=30.0, cum=self._route_cum,
+            hint_idx=hint, window=self._route_window,
+            max_ahead_m=60.0, max_behind_m=30.0, cum=self._route_cum,
         )
 
     def _route_ahead_distance(self, xy: Tuple[float, float], yaw_deg: Optional[float], max_offset_m: float) -> Optional[float]:
@@ -1158,11 +1465,14 @@ class ProbeAgent(autonomous_agent.AutonomousAgent):
         return files
 
     def _write_tfv6(self, out_dir: Path) -> None:
-        """TransFuser's 6 cameras stitched left to right (its training order), for the TransFuser
-        perception service. Not listed in the percept's files."""
+        """TransFuser's cameras stitched left to right (its training order), plus accumulated LiDAR/Radar
+        when TFV6_LIDAR=1, for the TransFuser service. Not listed in the percept's files."""
         assert self._last_input is not None
         imgs = [np.ascontiguousarray(self._last_input[c["id"]][1][:, :, :3]) for c in self._tfv6_cameras]
         cv2.imwrite(str(out_dir / "TFV6_rgb.jpg"), np.concatenate(imgs, axis=1), [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if self._lidar_buf is not None:
+            lidar_f16, radar_f32 = self._lidar_buf.accumulated()
+            np.savez_compressed(out_dir / "TFV6_lidar.npz", lidar=lidar_f16, radar=radar_f32)
 
     def _write_ego_state(self, out_dir: Path) -> None:
         st = self._sensor_state()
