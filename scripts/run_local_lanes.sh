@@ -9,6 +9,7 @@
 set -uo pipefail
 ROUTES=$(realpath "$1"); OUT=$(realpath -m "$2"); CONFIG=${3:-cam}; BENCH=${4:-bench2drive}  # absolute: runs cd into the repo
 MODEL=${MODEL:-qwen3.8-27b}
+UNKNOWN_TOOLS=${UNKNOWN_TOOLS:-end}   # end (paper protocol) or error (variant; see reins run --help)
 LANES=${LANES:-"8000:6 8001:6 8002:7"}
 REINS=${REINS:-$(cd "$(dirname "$0")/.." && pwd)}
 export CARLA_ROOT=${CARLA_ROOT:-$HOME/carla}
@@ -27,7 +28,7 @@ lane() {
         echo "$(date -Is) lane$idx vllm:$vport gpu:$gpu route $r" | tee -a "$OUT/logs/lanes.log"
         sess="$OUT/sessions/$(date +%Y%m%d_%H%M%S)_route_${r}_${CONFIG}"
         (cd "$REINS" && REINS_OPENAI_BASE_URL="http://127.0.0.1:$vport/v1" .venv/bin/reins run "$r" \
-            --agent qwen --model "$MODEL" --config "$CONFIG" --benchmark "$BENCH" --session "$sess" \
+            --agent qwen --model "$MODEL" --unknown-tools "$UNKNOWN_TOOLS" --config "$CONFIG" --benchmark "$BENCH" --session "$sess" \
             --gpu "$gpu" --carla-port "$cport" --probe-port "$pport") > "$OUT/logs/route_${r}.log" 2>&1
         rc=$?
         bash "$REINS/scripts/clean_carla.sh" "$cport" >/dev/null 2>&1
