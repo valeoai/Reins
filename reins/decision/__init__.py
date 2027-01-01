@@ -15,6 +15,7 @@ from reins.decision.base import (
     QuestionSpec,
 )
 from reins.decision.gemini_decision import GeminiDecisionBackend
+from reins.decision.openai_logprob import OpenAILogprobBackend
 
 
 class MockDecisionBackend:
@@ -46,6 +47,7 @@ class MockDecisionBackend:
 
 BACKENDS: Dict[str, Callable[..., DecisionBackend]] = {
     "gemini_decision": GeminiDecisionBackend,
+    "openai_logprob": OpenAILogprobBackend,
     "mock": MockDecisionBackend,
 }
 
@@ -69,6 +71,7 @@ __all__ = [
     "DecisionRequest",
     "GeminiDecisionBackend",
     "MockDecisionBackend",
+    "OpenAILogprobBackend",
     "QuestionSpec",
     "create",
     "register",
