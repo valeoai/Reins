@@ -204,8 +204,10 @@ def main(argv=None):
                    help="spawn a fresh agent with mission_log.md once active context reaches this many tokens (0 = off)")
     p.add_argument("--guarded-cruise", action="store_true",
                    help="enable guarded closed-loop TransFuser v6 autopilot (`tfv6_cruise`) with LLM fallback (requires --config bev)")
-    p.add_argument("--guard-mode", choices=("strict", "exception"), default="strict",
-                   help="watchdog profile for --guarded-cruise: strict (wake on signal/maneuver/hazard) or exception (wake only on emergency/uncertainty/stall, unconstrained speed)")
+    p.add_argument("--guard-mode", choices=("strict", "exception", "decision"), default="strict",
+                   help="watchdog profile for --guarded-cruise: strict, exception, or decision (adds System-1.5 multimodal watchdog)")
+    p.add_argument("--decision-addr", default=os.environ.get("REINS_DECISION_ADDR", "127.0.0.1:8786"),
+                   help="localhost address of the System-1.5 decision_server.py microservice (used with --guard-mode decision)")
     a = p.parse_args(argv)
     if a.hpc_pool and not (os.environ.get("HPC_HOST") and os.environ.get("HPC_CODE")):
         sys.exit("--hpc-pool needs HPC_HOST (an ssh alias for the cluster) and HPC_CODE (this repository there)")
@@ -235,6 +237,8 @@ def main(argv=None):
                  if alpasim else "TransFuser (reins/tfv6_server.py) on CARLA, not FlexFuser"))
     if a.guarded_cruise and not has_plan(perception):
         sys.exit(f"the perception service at {perception} has no TFv6 /plan endpoint (restart perception & tfv6 servers)")
+    if a.guarded_cruise and a.guard_mode == "decision" and not healthy(a.decision_addr):
+        sys.exit(f"no System-1.5 decision service at {a.decision_addr}: start bash scripts/start_decision.sh")
 
     agent = agents.get(a.agent) if a.agent != "none" else None
     if agent and not agent.available():
@@ -257,8 +261,11 @@ def main(argv=None):
            "TFV6_RADAR": "1" if use_radar and not alpasim else "0",
            "TFV6_NUM_CAMERAS": str(num_tf_cams),
            "TFV6_CRUISE_ADDR": (os.environ.get("TFV6_CRUISE_ADDR") or perception) if a.guarded_cruise else "",
-           "TFV6_GUARD_MODE": a.guard_mode if a.guarded_cruise else "strict"}
+           "TFV6_GUARD_MODE": a.guard_mode if a.guarded_cruise else "strict",
+           "REINS_DECISION_ADDR": a.decision_addr if (a.guarded_cruise and a.guard_mode == "decision") else ""}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
+    # Security: never expose the System-1.5 API key to CARLA or driving agent subprocesses.
+    env.pop("REINS_DECISION_API_KEY", None)
     hpc_name = ""
     if a.hpc_pool:
         # The relay answers on the probe port as the daemon would. The session's own launcher.log comes back
@@ -360,6 +367,7 @@ def main(argv=None):
                     perception_addr=perception, simulator=f"{os.environ['HPC_HOST']}:{a.hpc_pool}" if a.hpc_pool else "local",
                     guarded_cruise=bool(a.guarded_cruise),
                     guard_mode=a.guard_mode if a.guarded_cruise else "",
+                    decision_addr=a.decision_addr if (a.guarded_cruise and a.guard_mode == "decision") else "",
                     tfv6_checkpoint=tf_info.get("checkpoint", ""), tfv6_lidar=use_lidar, tfv6_radar=use_radar,
                     env_overrides=env_overrides,
                     started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
