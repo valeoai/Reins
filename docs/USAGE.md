@@ -61,6 +61,7 @@ with official Leaderboard 2.0 rules (200 m route spacing, 180 s blocked timeout,
 | `claude` | [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`) | your `claude` login, or `ANTHROPIC_API_KEY` |
 | `codex` | [Codex CLI](https://github.com/openai/codex) (`codex`) | `$CODEX_HOME/auth.json` (`~/.codex/auth.json`), or `OPENAI_API_KEY` |
 | `gemini` | Antigravity CLI (`agy`) | `$AGY_HOME` (`~/.gemini/antigravity-cli`), or `GEMINI_API_KEY` |
+| `qwen` | [Qwen Code](https://github.com/QwenLM/qwen-code) (`qwen`) against a local OpenAI-compatible server | none: `REINS_OPENAI_BASE_URL` (see [OPEN_MODELS.md](OPEN_MODELS.md)) |
 
 **How it works for any family.** The agent's CLI starts with **all of its built-in tools
 disabled** (no shell, no file access, no web) and one MCP server, `carla`

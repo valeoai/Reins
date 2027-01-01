@@ -96,6 +96,7 @@ You need Linux, an NVIDIA GPU and ~40 GB of disk.
 | [`docs/USAGE.md`](docs/USAGE.md) | commands, configurations, agent families, rules for comparable results, licenses |
 | [`docs/ALPASIM.md`](docs/ALPASIM.md) | driving reconstructed real-world AlpaSim scenes with FlexFuser |
 | [`docs/HPC.md`](docs/HPC.md) | running CARLA or AlpaSim in a SLURM job on an HPC cluster while the agent stays local |
+| [`docs/OPEN_MODELS.md`](docs/OPEN_MODELS.md) | driving with an open-weights model (Qwen3.8-27B) served locally with vLLM |
 | [`docs/ADDING_AN_AGENT.md`](docs/ADDING_AN_AGENT.md) | support another agent CLI with one small adapter |
 | [`prompts/`](prompts) | exactly what the driving agent reads: the driving loop, the operator guide, the protocol |
 
