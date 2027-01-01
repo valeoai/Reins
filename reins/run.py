@@ -32,7 +32,7 @@ from typing import Any, Dict, Optional
 
 from reins import adapters as agents, prompt
 from reins.client import ProbeClient
-from reins.drive import IsolationError, drive
+from reins.drive import IsolationError, drive, drive_stateless
 from reins.hpc_mailbox import NAME
 
 _TRACKED_ENV = (
@@ -177,6 +177,10 @@ def main(argv=None):
     p.add_argument("--hpc-pool", default=os.environ.get("HPC_POOL", ""),
                    help="run CARLA in this pool of a job on an HPC cluster (docs/HPC.md); needs HPC_HOST and HPC_CODE")
     p.add_argument("--hpc-lane", type=int, default=int(os.environ.get("HPC_LANE", 0)), help="the pool's lane to use")
+    p.add_argument("--reset-every", type=int, default=0,
+                   help="spawn a fresh agent every N advancing decisions with persistent mission_log.md (0 = off)")
+    p.add_argument("--max-context", type=int, default=0,
+                   help="spawn a fresh agent with mission_log.md once active context reaches this many tokens (0 = off)")
     a = p.parse_args(argv)
     if a.hpc_pool and not (os.environ.get("HPC_HOST") and os.environ.get("HPC_CODE")):
         sys.exit("--hpc-pool needs HPC_HOST (an ssh alias for the cluster) and HPC_CODE (this repository there)")
@@ -333,13 +337,32 @@ def main(argv=None):
             if alpasim:
                 install_alpasim_library(code / "lib")
         body = yaml_ego(session / "config.yaml") if alpasim else None
-        text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
-                            cfg["bev"], cfg["track"] == "privileged", alpasim_body=body)
-        (session / "prompt.txt").write_text(text)
+        chunked = a.reset_every > 0 or a.max_context > 0
+        if chunked:
+            text = prompt.build_stateless_prefix(
+                agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
+                cfg["library"], cfg["bev"], cfg["track"] == "privileged",
+                reset_every=a.reset_every, max_context=a.max_context,
+            )
+            cont_text = prompt.build_stateless_continuation_prefix(
+                agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
+                cfg["library"], cfg["bev"], cfg["track"] == "privileged",
+                reset_every=a.reset_every, max_context=a.max_context,
+            )
+        else:
+            text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
+                                cfg["bev"], cfg["track"] == "privileged", alpasim_body=body)
+            cont_text = ""
+            (session / "prompt.txt").write_text(text)
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
         confinement_check(session, code, perception, alpasim=alpasim) or abort("the code tool is not confined")
         try:
-            rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
+            if chunked:
+                rc = drive_stateless(agent, session, addr, code, perception, a.model, a.effort, text,
+                                     continuation_prefix=cont_text, reset_every=a.reset_every,
+                                     max_context=a.max_context)
+            else:
+                rc = drive(agent, session, addr, code, perception, a.model, a.effort, text)
         except IsolationError as e:
             meta = json.loads((session / "driver.json").read_text())
             meta["isolation"] = f"failed: {e}"
