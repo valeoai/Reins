@@ -393,12 +393,46 @@ class LeadForceMovePostProcessor:
         return float(throttle), float(brake)
 
 
+def curvature_speed_limit(
+    waypoints_fwd_left: np.ndarray,
+    *,
+    max_lat_accel: float = 4.2,
+    min_curvature: float = 0.045,
+    min_speed_mps: float = 4.5,
+) -> Optional[float]:
+    """Compute a physics-based lateral-acceleration speed ceiling from TFv6's planned path.
+
+    Returns ``None`` on straight roads and gentle highway bends (``curvature < min_curvature``,
+    i.e. turn radius > ~22 m) so normal cruising and highway speeds are completely untouched.
+    On sharp urban turns and hairpins (R <= 22 m), returns ``max(min_speed_mps, sqrt(a_lat / kappa))``
+    to prevent high-speed cornering understeer and give reactive conflict guards margin.
+    """
+    if max_lat_accel <= 0.0:
+        return None
+    wps = np.asarray(waypoints_fwd_left, dtype=np.float64).reshape(-1, 2)
+    if len(wps) < 3:
+        return None
+    kappas: List[float] = []
+    for pt in wps:
+        x, y = float(pt[0]), float(pt[1])
+        r2 = x * x + y * y
+        if x < 1.0 or r2 < 9.0 or r2 > 121.0:  # 3 m .. 11 m lookahead chord
+            continue
+        kappas.append(2.0 * abs(y) / r2)
+    if not kappas:
+        return None
+    kappa = float(np.median(kappas))
+    if kappa < min_curvature:
+        return None
+    return max(float(min_speed_mps), math.sqrt(float(max_lat_accel) / kappa))
+
+
 class LeadClosedLoopController:
     """Combines LEAD lateral PID, longitudinal regression, and optional stop-sign / creeping heuristics."""
 
     def __init__(
         self,
-        enable_stop_sign: bool = True,
+        enable_stop_sign: bool = False,
         enable_creeping: bool = False,
     ) -> None:
         self.lateral = LeadLateralPID()

@@ -5,6 +5,10 @@ __pycache__/
 /.venv/
 /.venv-perception/
 /.venv-bev/
+/.venv-decision/
+.env
+.env.*
+secrets.*
 # fetched by the setup scripts (Bench2Drive is CC BY-NC-ND: fetched and patched, never redistributed)
 /third_party/*
 !/third_party/fail2drive/

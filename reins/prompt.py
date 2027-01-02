@@ -118,9 +118,11 @@ GUARDED_CRUISE_SHORT = """- **Guarded Autopilot (`tfv6_cruise` & `hold(wake_on_g
 GUARDED_CRUISE_EXCEPTION = """
 ## Dual-System Autopilot with Exception Fallback (`tfv6_cruise`)
 This session provides a high-capability System-1 closed-loop autopilot command: `tfv6_cruise` (powered
-by the full 3-seed TransFuser v6 ensemble running at 5 Hz on live sensors + speedometer + sparse GPS).
-It autonomously handles lane following, car following, traffic lights, stop signs, turns, merges, and
-highway speeds with **no artificial speed cap**.
+by the full 3-seed TransFuser v6 LiDAR+Radar+camera ensemble running at **20 Hz** with LEAD's native
+controller, sequential route planner, and stop-sign post-processor). It autonomously handles lane
+following, car following, traffic lights, stop signs, turns, merges, and highway speeds with **no
+artificial speed cap** — and is significantly safer and smoother than open-loop manual `apply_plan`
+in routine moving traffic.
 - **Default to `tfv6_cruise` immediately:** Whenever the current scene is normal (including at the start
   of the route or after a `ticks` wakeup on an open road), call:
   `probe(command="tfv6_cruise", arguments={"max_ticks": 600, "percept": true, "why": "..."})`.
@@ -133,31 +135,83 @@ highway speeds with **no artificial speed cap**.
     relevant) and engage `tfv6_cruise(max_ticks=600, percept=true)`. Only write/run scripts when an
     exception wakes you and you need quantitative geometry for a manual maneuver.
 - **Automatic exception-only System-2 fallback:** `tfv6_cruise` monitors sensors-only exception watchdogs
-  at 5 Hz and immediately pauses and returns control (`reason: "tfv6_guard:<trigger>"` plus
+  at 20 Hz and immediately pauses and returns control (`reason: "tfv6_guard:<trigger>"` plus
   `result.tfv6_cruise`) ONLY when System 1 needs human-level reasoning:
   - `hazard_ahead` (emergency/`special` vehicle within 40 m front or rear — System 1 stays in lane and
     cannot pull over; you must yield cleanly into the right lane/shoulder until it passes!).
-  - `ensemble_uncertain` (the 3 TransFuser checkpoints significantly disagree on speed or path — common
-    when an emergency vehicle is closing rapidly from behind, at a high-conflict unprotected turn/merge,
-    or near an unusual obstacle).
+  - `route_uncertain` (the 3 TransFuser checkpoints disagree sharply on path, >= 2.5 m — e.g. an
+    ambiguous highway fork or sharp turn; check `nav.route_points_ego` and guide cleanly onto the
+    intended fork, then hand right back!).
+  - `ensemble_uncertain` (the 3 TransFuser checkpoints disagree on speed or path).
   - `stalled` (speed < 0.3 m/s for 3 s without a red light ahead, or 30 s at a red light — e.g. blocked
     lane behind a double-parked car/construction or yield deadlock).
-- **How to resolve an exception (System 2):**
-  1. First check `CAM_FRONT.jpg` and **`CAM_BACK.jpg`** (especially on `ensemble_uncertain` or
-     `special` triggers — look for flashing police/ambulance lights approaching from behind!).
+- **How to resolve an exception (1-shot surgical intervention + immediate handback):**
+  1. First check `CAM_FRONT.jpg` and **`CAM_BACK.jpg`** to verify whether a genuine exception exists.
+     **If the wake was a false alarm in normal moving traffic (no emergency vehicle, no OOD obstacle,
+     no blocked lane, no wrong fork), do NOT switch to manual `apply_plan` — immediately resume
+     `tfv6_cruise(max_ticks=600, percept=true)`!**
   2. If an emergency vehicle is approaching, yield decisively into the adjacent right lane/shoulder
-     with `apply_plan` / `hold` until it clears, then return to `tfv6_cruise`.
+     with `apply_plan` / `hold` until it passes, then immediately resume `tfv6_cruise`.
   3. If `stalled` behind a lane blocker (double-parked car, cones, accident), use `lib/scene.py` /
      `lib/lanes.py` to check oncoming clearance and overtake manually with `apply_plan`, then hand back
-     to `tfv6_cruise(max_ticks=600, percept=true)` once back in lane.
-  4. If woken on `ensemble_uncertain` at a high-conflict merge/turn or near an unusual hazard, judge the
-     gap carefully with `apply_plan` (or `hold(ticks=1500, wake_on_green=true)` if stopped at a red
-     light), then hand back to `tfv6_cruise(max_ticks=600, percept=true)` immediately once clear!
-  5. If `ensemble_uncertain` was a brief harmless hesitation on an open road with no emergency vehicle
-     and no conflict, simply resume `tfv6_cruise(max_ticks=600, percept=true)`.
+     to `tfv6_cruise(max_ticks=600, percept=true)` the moment you are back in the driving lane.
+  4. If woken on `route_uncertain` at a fork or turn, compare `CAM_FRONT` with `nav.route_points_ego`,
+     issue ONE clean guiding `apply_plan` onto the correct branch if needed, and hand right back to
+     `tfv6_cruise(max_ticks=600, percept=true)`.
+  5. **Never chain multi-turn manual `apply_plan` bursts through open traffic, intersections, or curves**
+     after the specific exception has cleared — System 1 at 20 Hz tracks moving traffic and lane
+     geometry far more reliably than open-loop manual plans.
 """
 
-GUARDED_CRUISE_EXCEPTION_SHORT = """- **Exception-Only Autopilot (`tfv6_cruise`):** Default immediately to `tfv6_cruise(max_ticks=600, percept=true, why=...)` with NO `max_speed` cap and NO extra wake flags. System 1 handles routine driving, signals, and turns autonomously, waking you only on emergency vehicles (`special`), 3-seed `ensemble_uncertain`, or `stalled` deadlocks. On any wake, check `CAM_FRONT` + `CAM_BACK` (yield for emergency vehicles!), resolve the exception cleanly with `apply_plan`/`hold`, and hand back to `tfv6_cruise(max_ticks=600, percept=true)` immediately once clear.
+GUARDED_CRUISE_EXCEPTION_SHORT = """- **Exception-Only Autopilot (`tfv6_cruise`):** Default immediately to `tfv6_cruise(max_ticks=600, percept=true, why=...)` with NO `max_speed` cap. System 1 runs at 20 Hz with native stop-sign/traffic handling and is safer than manual `apply_plan` in moving traffic. On any wake (`hazard_ahead`, `route_uncertain`, `ensemble_uncertain`, `stalled`), check `CAM_FRONT` + `CAM_BACK`: if no genuine exception exists, immediately resume `tfv6_cruise`; otherwise resolve ONLY that exception and hand back to `tfv6_cruise(max_ticks=600, percept=true)` on the very first clear tick.
+"""
+
+GUARDED_CRUISE_DECISION = """
+## 3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog)
+This session provides a 3-tier driving stack:
+- **System 1 (`tfv6_cruise`):** Full 3-seed TransFuser v6 LiDAR+Radar+camera ensemble running at **20 Hz**
+  with LEAD's native controller, sequential route planner, sharp-turn lateral-acceleration speed protection,
+  and 20 Hz TTC protective yield braking. It handles lane following, car following, traffic lights, stop
+  signs, turns, merges, and highway speeds far more reliably than open-loop manual `apply_plan` in moving
+  traffic.
+- **System 1.5 (Multimodal Watchdog):** Monitors `CAM_FRONT` + `CAM_BACK` at 1 Hz (plus immediate checks on
+  ensemble uncertainty or persistent TTC conflicts). It trims excessive speed in tight corridors without
+  waking you, and wakes you (`reason: "tfv6_guard:decision_wake"`) ONLY for high-confidence semantic
+  exceptions (emergency vehicles, OOD obstacles/animals, physically blocked lanes, or unusual detour/road-closed
+  message boards). Local 20 Hz guards also wake you on `hazard_ahead` (close emergency vehicle), `stalled`
+  (stopped >= 12 s without a red light, or 30 s at a red light), or `off_route` (missed turn or wrong fork).
+
+### Hard Operating Rules (CRITICAL)
+1. **ALWAYS default to long, event-driven `tfv6_cruise(max_ticks=1800, percept=true)`:**
+   - **NEVER shorten `max_ticks` to 100–250 ticks to "check in" before intersections, red lights, stop signs,
+     turns, or merges!** System 1 and System 1.5 already monitor continuously at 20 Hz / 1 Hz. Passing short
+     `max_ticks` wastes tokens and causes unnecessary manual takeovers.
+   - **Do NOT cap `max_speed`** for routine driving (leave `max_speed` unset so highway speeds match traffic).
+   - **Do NOT override `wake_on_signal`, `wake_on_maneuver`, or `wake_on_hazard` to `true`.**
+   - **Defer writing `analyze.py` until an exception wakes you:** On routine starts, inspect `CAM_FRONT.jpg`
+     (and `CAM_BACK.jpg` if relevant) and engage `tfv6_cruise(max_ticks=1800, percept=true)` immediately.
+2. **On a routine `reason="ticks"` wakeup (no guard trigger):**
+   - **Do NOT switch to manual `apply_plan`, `set_control`, or `hold` for normal intersections, stop signs,
+     red lights, or routine traffic!** Immediately call `tfv6_cruise(max_ticks=1800, percept=true)` unless
+     there is an unmistakable emergency vehicle, OOD/static lane blocker, or off-route error (`|lateral_offset_m| > 8 m`).
+3. **On a guard wake — match the tool to the hazard (Static/OOD vs. Dynamic Traffic):**
+   - First check `CAM_FRONT.jpg` and **`CAM_BACK.jpg`** to verify `trigger_detail`. If it is a false alarm in
+     normal moving traffic, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)`.
+   - **Static / OOD / Blocked-Lane / Emergency-Yield exceptions** (animals, walls, debris, stalled behind a
+     double-parked car/construction zone, or yielding to a flashing emergency vehicle): inspect clearance
+     with `lib/scene.py` / `lib/lanes.py`, execute a clean surgical `apply_plan` (or `hold` while yielding),
+     and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` the very first tick you are clear!
+   - **Moving dynamic traffic** (unprotected turns, busy 4-way stops, merging cars): **NEVER chain multi-turn
+     manual `apply_plan` or raw `set_control` through moving vehicles!** Instead use a brief `hold(ticks=20..40)`
+     to let a fast conflict pass, or a temporary speed-capped `tfv6_cruise(max_ticks=200, max_speed=5.0)`,
+     then return to unconstrained `tfv6_cruise(max_ticks=1800, percept=true)`.
+   - **Off-route (`off_route`) or physically wedged recovery:** Check `nav.route_points_ego` and cameras,
+     rejoin the route cleanly, and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)`.
+     **Never use raw `set_control` at speed (`> 1 m/s`)**; use `set_control(..., reverse=true)` ONLY at
+     speed ≈ 0 if wedged nose-first against a curb/pole/barrier to back out cleanly in 15–30 ticks.
+"""
+
+GUARDED_CRUISE_DECISION_SHORT = """- **3-Tier Event-Driven Autopilot (`tfv6_cruise` + System-1.5 Watchdog):** Always use `tfv6_cruise(max_ticks=1800, percept=true, why=...)` with NO `max_speed` cap — **NEVER shorten `max_ticks` to 100–250 to check in before turns/lights/stop signs**. On routine `reason="ticks"` wakeups, immediately resume `tfv6_cruise(max_ticks=1800, percept=true)` unless there is an unmistakable OOD/static blocker, emergency vehicle, or off-route error. On guard wakes (`decision_wake`, `hazard_ahead`, `stalled`, `off_route`), verify `CAM_FRONT` + `CAM_BACK`: use `apply_plan` ONLY for static/OOD/blocked-lane/emergency-yield/off-route recovery (and `set_control(..., reverse=true)` ONLY at speed ≈ 0 if wedged), never chain manual plans in moving traffic (use short `hold` or temporary `tfv6_cruise(max_speed=5.0)`), and hand straight back to `tfv6_cruise(max_ticks=1800, percept=true)` immediately once clear.
 """
 
 PRIVILEGED = """
@@ -186,7 +240,12 @@ def build(agent, leaderboard: str, track: str, perception_addr: str = "", librar
     if alpasim_body:
         text += ALPASIM.format(**alpasim_body)
     if guarded_cruise:
-        text += GUARDED_CRUISE_EXCEPTION if guard_mode == "exception" else GUARDED_CRUISE
+        if guard_mode == "decision":
+            text += GUARDED_CRUISE_DECISION
+        elif guard_mode == "exception":
+            text += GUARDED_CRUISE_EXCEPTION
+        else:
+            text += GUARDED_CRUISE
     return text
 
 
@@ -319,7 +378,12 @@ def build_stateless_prefix(agent, leaderboard: str, track: str, perception_addr:
     if bev:
         text += BEV
     if guarded_cruise:
-        text += GUARDED_CRUISE_EXCEPTION if guard_mode == "exception" else GUARDED_CRUISE
+        if guard_mode == "decision":
+            text += GUARDED_CRUISE_DECISION
+        elif guard_mode == "exception":
+            text += GUARDED_CRUISE_EXCEPTION
+        else:
+            text += GUARDED_CRUISE
 
     sections = [
         ("driving_loop.md", DOCS["driving_loop"]),
@@ -358,7 +422,12 @@ def build_stateless_continuation_prefix(agent, leaderboard: str, track: str, per
         only=only, addr=perception_addr or "127.0.0.1:8795",
     )
     if guarded_cruise:
-        text += GUARDED_CRUISE_EXCEPTION_SHORT if guard_mode == "exception" else GUARDED_CRUISE_SHORT
+        if guard_mode == "decision":
+            text += GUARDED_CRUISE_DECISION_SHORT
+        elif guard_mode == "exception":
+            text += GUARDED_CRUISE_EXCEPTION_SHORT
+        else:
+            text += GUARDED_CRUISE_SHORT
     if privileged:
         text += PRIVILEGED
     return text
