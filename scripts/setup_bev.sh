@@ -37,4 +37,12 @@ ad4e36f4371a1dfb063b412de39927bb1b929c6e38e1438b960e76b629fc8bd8  model_0030_1.p
 2fc6cf012f6278e76a5ee7f6e3ca62137208a6d573e5bcd61e376315cf947500  model_0030_2.pth
 SUMS
 )
+if [ "${1:-}" = "--lidar" ] || [ "${TFV6_LIDAR_CKPT:-0}" = "1" ]; then
+    CK_LIDAR="$TP/lead/outputs/checkpoints/tfv6_regnety032"
+    if [ ! -f "$CK_LIDAR/model_0030_2.pth" ]; then
+        uv pip install --python "$V/bin/python" huggingface_hub >/dev/null
+        "$V/bin/python" -c "from huggingface_hub import snapshot_download as s; s('ln2697/tfv6', revision='$TFV6_REVISION', allow_patterns=['tfv6_regnety032/*'], local_dir='$TP/lead/outputs/checkpoints')"
+    fi
+    echo "Full LiDAR+Radar TFv6 ready: checkpoint $CK_LIDAR"
+fi
 echo "BEV segmentation service ready: checkpoint $CK"

@@ -135,6 +135,27 @@ def is_flexfuser(addr):
         return False
 
 
+def has_plan(addr):
+    req = urllib.request.Request(f"http://{addr}/plan", data=b"{}", method="POST")
+    try:
+        with _no_proxy_opener().open(req, timeout=10):
+            return True
+    except urllib.error.HTTPError as e:
+        return e.code != 404
+    except OSError:
+        return False
+
+
+def tfv6_info(addr) -> dict:
+    """Query /tfv6_health on the perception service to discover checkpoint, LiDAR/Radar and camera count."""
+    try:
+        with _no_proxy_opener().open(f"http://{addr}/tfv6_health", timeout=5) as r:
+            out = json.loads(r.read())
+            return out if isinstance(out, dict) and out.get("ok") else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _safe_probe(addr, *args, timeout=30):
     try:
         return probe(addr, *args, timeout=timeout)
@@ -181,6 +202,10 @@ def main(argv=None):
                    help="spawn a fresh agent every N advancing decisions with persistent mission_log.md (0 = off)")
     p.add_argument("--max-context", type=int, default=0,
                    help="spawn a fresh agent with mission_log.md once active context reaches this many tokens (0 = off)")
+    p.add_argument("--guarded-cruise", action="store_true",
+                   help="enable guarded closed-loop TransFuser v6 autopilot (`tfv6_cruise`) with LLM fallback (requires --config bev)")
+    p.add_argument("--guard-mode", choices=("strict", "exception"), default="strict",
+                   help="watchdog profile for --guarded-cruise: strict (wake on signal/maneuver/hazard) or exception (wake only on emergency/uncertainty/stall, unconstrained speed)")
     a = p.parse_args(argv)
     if a.hpc_pool and not (os.environ.get("HPC_HOST") and os.environ.get("HPC_CODE")):
         sys.exit("--hpc-pool needs HPC_HOST (an ssh alias for the cluster) and HPC_CODE (this repository there)")
@@ -189,6 +214,8 @@ def main(argv=None):
     alpasim = a.benchmark == "alpasim"
     if alpasim and cfg["track"] != "sensors":
         sys.exit("AlpaSim scenes are on the sensors track only: configs cam, depseg, bev")
+    if a.guarded_cruise and not cfg["bev"]:
+        sys.exit("--guarded-cruise requires --config bev (TransFuser v6 camera ring and /plan service)")
 
     route_label = Path(a.route).stem
     session = (a.session or REPO / "sessions" /
@@ -206,17 +233,31 @@ def main(argv=None):
     if cfg["bev"] and alpasim != is_flexfuser(perception):
         sys.exit(f"the scene service behind {perception} must be " + ("reins/flexfuser_server.py on AlpaSim"
                  if alpasim else "TransFuser (reins/tfv6_server.py) on CARLA, not FlexFuser"))
+    if a.guarded_cruise and not has_plan(perception):
+        sys.exit(f"the perception service at {perception} has no TFv6 /plan endpoint (restart perception & tfv6 servers)")
 
     agent = agents.get(a.agent) if a.agent != "none" else None
     if agent and not agent.available():
         sys.exit(f"{agent.cli} is not on PATH")
 
-    print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}\n    session: {session}")
+    tf_info = tfv6_info(perception) if cfg["bev"] else {}
+    use_lidar = bool(tf_info.get("use_lidar", False))
+    use_radar = bool(tf_info.get("use_radar", False))
+    num_tf_cams = int(tf_info.get("num_cameras", 6))
+    print(f"=== {a.benchmark} route {a.route}, config {a.config}, agent {a.agent} {a.model}"
+          + (f" [tfv6={tf_info.get('checkpoint', '?')} lidar={int(use_lidar)} radar={int(use_radar)}]" if cfg["bev"] else "")
+          + f"\n    session: {session}")
     env = {**os.environ, "BENCHMARK": a.benchmark, "ACCESS": cfg["track"], "GPU_RANK": str(a.gpu),
            "CARLA_PORT": str(a.carla_port), "TM_PORT": str(a.carla_port + 20000),
            "PROBE_PORT": str(a.probe_port), "PID_PRESET": "plus",
            "CODE_FULL_RES": "1", "PRIV_EXTRAS": "1" if cfg["track"] == "privileged" else "0",
-           "TFV6_CAMERAS": "1" if cfg["bev"] and not alpasim else "0", "FLEXFUSER": "1" if cfg["bev"] and alpasim else "0"}
+           "TFV6_CAMERAS": "1" if cfg["bev"] and not alpasim else "0",
+           "FLEXFUSER": "1" if cfg["bev"] and alpasim else "0",
+           "TFV6_LIDAR": "1" if use_lidar and not alpasim else "0",
+           "TFV6_RADAR": "1" if use_radar and not alpasim else "0",
+           "TFV6_NUM_CAMERAS": str(num_tf_cams),
+           "TFV6_CRUISE_ADDR": (os.environ.get("TFV6_CRUISE_ADDR") or perception) if a.guarded_cruise else "",
+           "TFV6_GUARD_MODE": a.guard_mode if a.guarded_cruise else "strict"}
     env.pop("CARLA_PROBE_EXTRA_READ", None)
     hpc_name = ""
     if a.hpc_pool:
@@ -317,13 +358,17 @@ def main(argv=None):
         env_overrides = {k: env[k] for k in _TRACKED_ENV if env.get(k) not in (None, "")}
         meta = dict(benchmark=a.benchmark, route=a.route, config=a.config, track=cfg["track"],
                     perception_addr=perception, simulator=f"{os.environ['HPC_HOST']}:{a.hpc_pool}" if a.hpc_pool else "local",
+                    guarded_cruise=bool(a.guarded_cruise),
+                    guard_mode=a.guard_mode if a.guarded_cruise else "",
+                    tfv6_checkpoint=tf_info.get("checkpoint", ""), tfv6_lidar=use_lidar, tfv6_radar=use_radar,
                     env_overrides=env_overrides,
                     started=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
         if agent is None:
-            meta.update(agent="none (route follower)")
+            policy = "tfv6" if a.guarded_cruise else "route"
+            meta.update(agent=f"none ({'pure tfv6' if policy == 'tfv6' else 'route follower'})")
             (session / "driver.json").write_text(json.dumps(meta, indent=1))
             with (session / "driver_stdout.log").open("w") as out:
-                res = subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", "route"],
+                res = subprocess.run([sys.executable, "-m", "reins.baseline_driver", addr, "--policy", policy],
                                      stdout=out, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONPATH": str(REPO)})
             ret = finish(launcher, session, addr, res.returncode, benchmark=a.benchmark)
             finished = True
@@ -343,15 +388,18 @@ def main(argv=None):
                 agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
                 cfg["library"], cfg["bev"], cfg["track"] == "privileged",
                 reset_every=a.reset_every, max_context=a.max_context,
+                guarded_cruise=a.guarded_cruise, guard_mode=a.guard_mode,
             )
             cont_text = prompt.build_stateless_continuation_prefix(
                 agent, LEADERBOARD[a.benchmark], cfg["track"], perception,
                 cfg["library"], cfg["bev"], cfg["track"] == "privileged",
                 reset_every=a.reset_every, max_context=a.max_context,
+                guarded_cruise=a.guarded_cruise, guard_mode=a.guard_mode,
             )
         else:
             text = prompt.build(agent, LEADERBOARD[a.benchmark], cfg["track"], perception, cfg["library"],
-                                cfg["bev"], cfg["track"] == "privileged", alpasim_body=body)
+                                cfg["bev"], cfg["track"] == "privileged", alpasim_body=body,
+                                guarded_cruise=a.guarded_cruise, guard_mode=a.guard_mode)
             cont_text = ""
             (session / "prompt.txt").write_text(text)
         (session / "driver.json").write_text(json.dumps(meta, indent=1))
